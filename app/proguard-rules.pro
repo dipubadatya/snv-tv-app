@@ -1,0 +1,3 @@
+-keep class com.snv.ottplayer.domain.model.** { *; }
+-keep class com.snv.ottplayer.data.remote.** { *; }
+-dontwarn org.videolan.libvlc.**
