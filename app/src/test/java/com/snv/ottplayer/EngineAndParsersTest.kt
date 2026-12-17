@@ -1,0 +1,236 @@
+package com.snv.ottplayer
+
+import androidx.media3.common.C
+import androidx.media3.common.audio.AudioProcessor.AudioFormat
+import com.snv.ottplayer.data.parser.M3uParser
+import com.snv.ottplayer.data.parser.XmltvEpgParser
+import com.snv.ottplayer.data.remote.StalkerPortalClient
+import com.snv.ottplayer.data.remote.XtreamApiClient
+import com.snv.ottplayer.domain.model.CatchupType
+import com.snv.ottplayer.domain.model.DrmScheme
+import com.snv.ottplayer.domain.model.MediaKind
+import com.snv.ottplayer.domain.model.StreamFormat
+import com.snv.ottplayer.player.codec.AudioDelayProcessor
+import com.snv.ottplayer.player.config.BufferTiers
+import com.snv.ottplayer.player.network.StreamHeaderParser
+import kotlinx.coroutines.test.runTest
+import okhttp3.OkHttpClient
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.zip.GZIPOutputStream
+
+class EngineAndParsersTest {
+
+    @Test
+    fun `buffer tiers match exact decompiled values and heap budget clamping`() {
+        assertEquals(listOf(15_000, 30_000, 60_000, 250_000, 1_500), BufferTiers.MIN_MAX_BUFFER_MS.toList())
+        assertEquals(listOf(1_250, 5_000, 10_000, 45_000, 1_000), BufferTiers.PLAYBACK_REBUFFER_MS.toList())
+
+        val t2 = BufferTiers.getSpec(2)
+        assertEquals(60_000, t2.minBufferMs)
+        assertEquals(60_000, t2.maxBufferMs)
+        assertEquals(10_000, t2.bufferForPlaybackMs)
+        assertEquals(10_000, t2.bufferForPlaybackAfterRebufferMs)
+
+        // VOD override takes precedence when >= 0
+        assertEquals(3, BufferTiers.resolveTierIndex(MediaKind.VOD, liveTierIndex = 0, vodTierIndex = 3))
+        assertEquals(0, BufferTiers.resolveTierIndex(MediaKind.LIVE, liveTierIndex = 0, vodTierIndex = 3))
+
+        // Bitrate cap: max(1500, min(tierMs, bitrate * 8000 / 8_000_000))
+        assertEquals(4_000L, BufferTiers.computeBitrateCappedBufferMs(0, 4_000_000L))
+        assertEquals(15_000L, BufferTiers.computeBitrateCappedBufferMs(0, 50_000_000L))
+        assertEquals(1_500L, BufferTiers.computeBitrateCappedBufferMs(0, 500_000L))
+
+        // Heap budget: 8 GiB RAM, 512 MiB largeHeap -> min(512/3=170.6MiB, 512MiB) -> clamped to 144 MiB (150_994_944)
+        val normalBudget = BufferTiers.computeHeapBufferBudgetBytes(
+            totalMemBytes = 8L * 1024L * 1024L * 1024L,
+            largeMemoryClassMb = 512,
+            isLowRamDevice = false,
+        )
+        assertEquals(150_994_944, normalBudget)
+
+        val lowRamBudget = BufferTiers.computeHeapBufferBudgetBytes(
+            totalMemBytes = 8L * 1024L * 1024L * 1024L,
+            largeMemoryClassMb = 512,
+            isLowRamDevice = true,
+        )
+        assertEquals(150_994_944 / 2, lowRamBudget)
+    }
+
+    @Test
+    fun `pipe syntax header parser extracts User-Agent, Referer, Origin, Cookie, Basic Auth`() {
+        val raw = "https://user:pass@cdn.example.com/live/ch1.m3u8|User-Agent=CustomPlayer%2F2.0&Referer=https%3A%2F%2Fref.tv&orig=https://origin.tv&http-h=%7B%22X-Token%22%3A%22abc123%22%7D&postdata=%7B%22hello%22%3A1%7D"
+        val parsed = StreamHeaderParser.parse(raw)
+
+        assertEquals("https://user:pass@cdn.example.com/live/ch1.m3u8", parsed.cleanUrl)
+        assertEquals("CustomPlayer/2.0", parsed.userAgent)
+        assertEquals("https://ref.tv", parsed.referer)
+        assertEquals("https://origin.tv", parsed.origin)
+        assertEquals("abc123", parsed.headers["X-Token"])
+        assertEquals("Basic dXNlcjpwYXNz", parsed.headers["Authorization"])
+        assertEquals("application/json", parsed.postContentType)
+    }
+
+    @Test
+    fun `m3u parser handles BOM, attributes, EXTGRP, EXTVLCOPT, KODIPROP, and includes`() = runTest {
+        val childPlaylist = """
+            #EXTM3U
+            #EXTINF:-1 tvg-id="child1",Child Channel
+            https://cdn.example.com/child.ts
+        """.trimIndent()
+
+        val rootPlaylist = "\uFEFF" + """
+            #EXTM3U url-tvg="https://epg.example.com/guide.xml.gz" tvg-shift="2.5"
+            #EXTINF:-1 tvg-id="sports.1" tvg-chno="101" catchup="flussonic" catchup-days="7" catchup-source="https://catchup.tv/{utc}",[color yellow]Sports, HD[/color]
+            #EXTGRP:Sports;HD Feeds
+            #EXTVLCOPT:http-user-agent=VlcCustom/3.0
+            #EXTVLCOPT:http-referrer=https://sports.ref/
+            #KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha
+            #KODIPROP:inputstream.adaptive.license_key=https://lic.drm.tv/wv|X-Api-Key=secret
+            #KODIPROP:inputstream.adaptive.manifest_type=mpd
+            https://cdn.example.com/sports/manifest.mpd
+
+            #EXTINF:-1 type="playlist",Included List
+            https://cdn.example.com/sub.m3u8
+        """.trimIndent()
+
+        val parser = M3uParser { url, _ ->
+            if (url == "https://cdn.example.com/sub.m3u8") childPlaylist else null
+        }
+
+        val result = parser.parseRecursive(rootPlaylist, providerId = "prov1")
+        assertEquals(listOf("https://epg.example.com/guide.xml.gz"), result.epgUrls)
+        assertEquals(2, result.channels.size)
+
+        val ch = result.channels[0]
+        assertEquals("Sports, HD", ch.name)
+        assertEquals("sports.1", ch.tvgId)
+        assertEquals(101, ch.number)
+        assertEquals(2.5, ch.tvgShiftHours, 0.001)
+        assertEquals("Sports", ch.categoryName)
+        assertEquals("VlcCustom/3.0", ch.userAgent)
+        assertEquals("https://sports.ref/", ch.referer)
+        assertEquals(StreamFormat.DASH, ch.streamFormat)
+        assertEquals(CatchupType.FLUSSONIC, ch.catchup.type)
+        assertEquals(7, ch.catchup.days)
+        assertNotNull(ch.drmConfig)
+        assertEquals(DrmScheme.WIDEVINE, ch.drmConfig?.scheme)
+        assertEquals("https://lic.drm.tv/wv", ch.drmConfig?.licenseUrlOrKey)
+        assertEquals("secret", ch.drmConfig?.licenseHeaders?.get("X-Api-Key"))
+
+        assertEquals("Child Channel", result.channels[1].name)
+    }
+
+    @Test
+    fun `xmltv parser handles gzip compression, Ljn1 timestamps, and filters invalid durations`() {
+        val parser = XmltvEpgParser()
+
+        // Timestamp tests: epoch & timezone
+        assertEquals(1_700_000_000_000L, parser.parseXmltvTimestamp("1700000000"))
+        val utcNoOffset = parser.parseXmltvTimestamp("20261204120000 +0000")
+        val utcPlusTwo = parser.parseXmltvTimestamp("20261204140000 +02:00")
+        assertEquals(utcNoOffset, utcPlusTwo)
+
+        val xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <tv>
+              <channel id="ch.one"><display-name>Channel One</display-name></channel>
+              <programme start="20261204100000 +0000" stop="20261204113000 +0000" channel="ch.one" catchup-id="c99">
+                <title>Morning News</title>
+                <sub-title>Daily Briefing</sub-title>
+                <desc>Live coverage</desc>
+                <category>News</category>
+                <date>2026</date>
+                <episode-num system="themoviedb.org">movie/550</episode-num>
+              </programme>
+              <programme start="20261204120000 +0000" stop="20261204120030 +0000" channel="ch.one">
+                <title>Too Short Bumper</title>
+              </programme>
+            </tv>
+        """.trimIndent()
+
+        val gzBytes = ByteArrayOutputStream().use { bos ->
+            GZIPOutputStream(bos).use { it.write(xml.toByteArray(Charsets.UTF_8)) }
+            bos.toByteArray()
+        }
+
+        val nowMs = parser.parseXmltvTimestamp("20261204103000 +0000")
+        val output = parser.parse(gzBytes.inputStream(), nowMs = nowMs, enforceWindowFilter = true)
+
+        assertEquals(1, output.channels.size)
+        assertEquals(1, output.programs.size) // bumper (<59s) filtered out!
+        val prog = output.programs.first()
+        assertEquals("Morning News", prog.title)
+        assertEquals("Daily Briefing", prog.subTitle)
+        assertEquals("c99", prog.catchupId)
+        assertEquals("550", prog.tmdbId)
+        assertEquals(2026, prog.year)
+        assertTrue(prog.isLiveAt(nowMs))
+    }
+
+    @Test
+    fun `xtream and stalker URL builders and MAG generators match extracted conventions`() {
+        val client = OkHttpClient()
+        val xtream = XtreamApiClient(client)
+        assertEquals(
+            "http://iptv.example.com:8080/get.php?username=alice&password=secret&type=m3u_plus&output=ts",
+            xtream.buildM3uPlusUrl("iptv.example.com:8080/", "alice", "secret"),
+        )
+        assertEquals(
+            "http://iptv.example.com:8080/xmltv.php?username=alice&password=secret",
+            xtream.buildXmltvUrl("http://iptv.example.com:8080", "alice", "secret"),
+        )
+        assertEquals(
+            "http://iptv.example.com:8080/player_api.php?username=alice&password=secret&action=get_live_streams",
+            xtream.buildPlayerApiUrl("http://iptv.example.com:8080", "alice", "secret", "get_live_streams"),
+        )
+
+        val stalker = StalkerPortalClient(client)
+        val mac = stalker.generateMagMac("device-seed-1")
+        assertTrue(mac.startsWith("00:1A:79:"))
+        assertEquals(17, mac.length)
+        assertEquals(13, stalker.serialFromMac(mac).length)
+        assertEquals(
+            "http://portal.tv/stalker_portal/server/load.php",
+            stalker.resolvePortalEndpoint("portal.tv/stalker_portal/c/"),
+        )
+        assertEquals(
+            "http://portal.tv/portal.php",
+            stalker.resolvePortalEndpoint("http://portal.tv/c/"),
+        )
+    }
+
+    @Test
+    fun `audio delay processor amplifies 16bit pcm cleanly at 200 and 300 boost without overflow`() {
+        val processor = AudioDelayProcessor()
+        processor.configure(AudioFormat(48_000, 2, C.ENCODING_PCM_16BIT))
+        processor.flush()
+
+        fun processSamples(quietSample: Short, loudSample: Short, boostPct: Int): Pair<Short, Short> {
+            processor.boostPercent = boostPct
+            val input = ByteBuffer.allocateDirect(4).order(ByteOrder.LITTLE_ENDIAN)
+            input.putShort(quietSample)
+            input.putShort(loudSample)
+            input.flip()
+            processor.queueInput(input)
+            val out = processor.output.order(ByteOrder.LITTLE_ENDIAN)
+            return out.getShort() to out.getShort()
+        }
+
+        val (q100, l100) = processSamples(2_000, 20_000, 100)
+        assertEquals(2_000.toShort(), q100)
+        assertEquals(20_000.toShort(), l100)
+
+        val (q200, _) = processSamples(2_000, 20_000, 200)
+        assertTrue("200% boost should exceed 2x quiet gain", q200 > 4_500)
+
+        val (q300, l300) = processSamples(2_000, 25_000, 300)
+        assertTrue("300% boost should amplify quiet samples > 3x", q300 >= 6_800)
+        assertTrue("300% soft limiter must prevent negative overflow", l300 in 28_000..32_767)
+    }
+}
