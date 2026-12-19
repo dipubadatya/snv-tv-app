@@ -4,6 +4,7 @@ import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import com.snv.ottplayer.data.parser.M3uParser
 import com.snv.ottplayer.data.parser.XmltvEpgParser
+import com.snv.ottplayer.data.remote.RemotePlaylistConfigLoader
 import com.snv.ottplayer.data.remote.RemotePlaylistConfigParser
 import com.snv.ottplayer.data.remote.StalkerPortalClient
 import com.snv.ottplayer.data.remote.XtreamApiClient
@@ -335,5 +336,46 @@ class EngineAndParsersTest {
         )
         assertFalse(userM3u.isRemoteManaged())
         assertFalse(userXtream.isRemoteManaged())
+    }
+
+    @Test
+    fun `premium code filters free vs all servers in order and detects code rotation`() {
+        val rawConfig = """
+            {
+              "premium_code": "SNV2025PRO",
+              "playlists": [
+                { "id": "s2", "name": "Server 2 (Ultra)", "url": "https://cdn.example.com/s2.m3u", "enabled": true, "order": 2, "type": "premium" },
+                { "id": "f2", "name": "Free TV+", "url": "https://cdn.example.com/f2.m3u", "enabled": true, "order": 8, "type": "free" },
+                { "id": "s1", "name": "Server 1 (Premium)", "url": "https://cdn.example.com/s1.m3u", "enabled": true, "order": 1, "type": "premium" },
+                { "id": "s3", "name": "Server 3", "url": "https://cdn.example.com/s3.m3u", "enabled": true, "order": 3, "type": "premium" },
+                { "id": "s4", "name": "Server 4", "url": "https://cdn.example.com/s4.m3u", "enabled": true, "order": 4, "type": "premium" },
+                { "id": "s5", "name": "Server 5", "url": "https://cdn.example.com/s5.m3u", "enabled": true, "order": 5, "type": "premium" },
+                { "id": "s6", "name": "Server 6", "url": "https://cdn.example.com/s6.m3u", "enabled": true, "order": 6, "type": "premium" },
+                { "id": "f1", "name": "Free TV", "url": "https://cdn.example.com/f1.m3u", "enabled": true, "order": 7, "type": "free" }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = RemotePlaylistConfigParser.parseConfig(rawConfig)
+        assertEquals("SNV2025PRO", parsed.premiumCode)
+        assertEquals(8, parsed.playlists.size)
+
+        // Default locked view -> ONLY type == "free" servers sorted ascending by order
+        val freeOnly = parsed.playlists.filter { !it.isPremium }
+        assertEquals(listOf("f1", "f2"), freeOnly.map { it.id })
+        assertEquals(listOf("Free TV", "Free TV+"), freeOnly.map { it.name })
+
+        // Unlocked view -> ALL 8 servers strictly sorted ascending by order
+        assertEquals(listOf("s1", "s2", "s3", "s4", "s5", "s6", "f1", "f2"), parsed.playlists.map { it.id })
+
+        // Case-insensitive match & hash invalidation on code change
+        assertEquals(
+            RemotePlaylistConfigLoader.hashPremiumCode("snv2025pro"),
+            RemotePlaylistConfigLoader.hashPremiumCode("SNV2025PRO"),
+        )
+        assertFalse(
+            RemotePlaylistConfigLoader.hashPremiumCode("SNV2025PRO") ==
+                RemotePlaylistConfigLoader.hashPremiumCode("SNV2026PRO"),
+        )
     }
 }

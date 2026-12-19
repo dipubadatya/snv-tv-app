@@ -14,6 +14,8 @@ import com.snv.ottplayer.data.parser.EpgChannelMatcher
 import com.snv.ottplayer.data.remote.AppUpdateInfo
 import com.snv.ottplayer.data.remote.OtaDownloadState
 import com.snv.ottplayer.data.remote.OtaUpdateManager
+import com.snv.ottplayer.data.remote.ParsedRemoteConfig
+import com.snv.ottplayer.data.remote.RemoteConfigLoadResult
 import com.snv.ottplayer.data.remote.RemotePlaylistConfigLoader
 import com.snv.ottplayer.domain.model.AudioExtensionMode
 import com.snv.ottplayer.domain.model.BitratePreference
@@ -175,6 +177,9 @@ data class HomeUiState(
     val statusMessage: String? = null,
     val isMiniPlayer: Boolean = false,
     val providerStatuses: Map<String, ProviderSyncStatus> = emptyMap(),
+    val isPremiumUnlocked: Boolean = false,
+    val hasPremiumServers: Boolean = false,
+    val premiumServerIds: Set<String> = emptySet(),
 )
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
@@ -244,6 +249,15 @@ class OttPlayerViewModel(
 
     private var otaDownloadJob: Job? = null
     private var otaDismissedThisSession: Boolean = false
+
+    private var latestRemoteConfig: ParsedRemoteConfig? = remoteConfigLoader.readCachedConfig()
+    private val isPremiumUnlockedFlow = MutableStateFlow(remoteConfigLoader.isPremiumUnlocked())
+    private val hasPremiumServersFlow = MutableStateFlow(
+        latestRemoteConfig?.let { it.playlists.any { p -> p.isPremium } || it.premiumCode.isNotBlank() } ?: false,
+    )
+    private val premiumServerIdsFlow = MutableStateFlow(
+        latestRemoteConfig?.playlists?.filter { it.isPremium }?.map { it.id }?.toSet().orEmpty(),
+    )
 
     val telemetry: StateFlow<PlaybackTelemetry> = playerController.telemetry
 
@@ -396,12 +410,27 @@ class OttPlayerViewModel(
         )
     }
 
+    private data class PremiumMeta(
+        val unlocked: Boolean,
+        val hasPremiumServers: Boolean,
+        val premiumIds: Set<String>,
+    )
+
+    private val premiumMetaFlow = combine(
+        isPremiumUnlockedFlow,
+        hasPremiumServersFlow,
+        premiumServerIdsFlow,
+    ) { unlocked, hasPremium, premiumIds ->
+        PremiumMeta(unlocked, hasPremium, premiumIds)
+    }
+
     private data class SyncAndMeta(
         val syncing: Boolean,
         val epgSyncing: Boolean,
         val msg: String?,
         val mini: Boolean,
         val statuses: Map<String, ProviderSyncStatus>,
+        val premiumMeta: PremiumMeta,
     )
 
     private val effectiveProviderStatusesFlow = combine(
@@ -426,8 +455,17 @@ class OttPlayerViewModel(
         statusMessage,
         isMiniPlayer,
         effectiveProviderStatusesFlow,
-    ) { syncing, epgSync, msg, mini, statuses ->
-        SyncAndMeta(syncing, epgSync, msg, mini, statuses)
+        premiumMetaFlow,
+    ) { values ->
+        @Suppress("UNCHECKED_CAST")
+        SyncAndMeta(
+            syncing = values[0] as Boolean,
+            epgSyncing = values[1] as Boolean,
+            msg = values[2] as String?,
+            mini = values[3] as Boolean,
+            statuses = values[4] as Map<String, ProviderSyncStatus>,
+            premiumMeta = values[5] as PremiumMeta,
+        )
     }
 
     private data class PrimaryData(
@@ -579,6 +617,9 @@ class OttPlayerViewModel(
             statusMessage = meta.msg,
             isMiniPlayer = meta.mini,
             providerStatuses = meta.statuses,
+            isPremiumUnlocked = meta.premiumMeta.unlocked,
+            hasPremiumServers = meta.premiumMeta.hasPremiumServers,
+            premiumServerIds = meta.premiumMeta.premiumIds,
         )
     }
         .flowOn(Dispatchers.Default)
@@ -720,8 +761,20 @@ class OttPlayerViewModel(
         }
     }
 
-    private suspend fun applyRemoteConfigInternal(): ManagedSyncDiff {
-        val loaded = remoteConfigLoader.loadActivePlaylists()
+    private suspend fun applyRemoteConfigInternal(
+        cachedOverride: ParsedRemoteConfig? = null,
+    ): ManagedSyncDiff {
+        val loaded = if (cachedOverride != null) {
+            RemoteConfigLoadResult(
+                playlists = cachedOverride.playlists,
+                appUpdate = cachedOverride.appUpdate,
+                premiumCode = cachedOverride.premiumCode,
+                fromLiveRemote = false,
+                fetchFailed = false,
+            )
+        } else {
+            remoteConfigLoader.loadActivePlaylists()
+        }
         if (loaded.fetchFailed) {
             val remainingProviders = playlistRepo.observeProviders().first()
             if (remainingProviders.isEmpty()) {
@@ -731,12 +784,34 @@ class OttPlayerViewModel(
         }
 
         statusMessage.value = null
+        latestRemoteConfig = ParsedRemoteConfig(
+            appUpdate = loaded.appUpdate,
+            playlists = loaded.playlists,
+            premiumCode = loaded.premiumCode,
+        )
+
+        // Re-validate premium access against the latest config's `premium_code` (revokes automatically if changed)
+        val premiumUnlocked = remoteConfigLoader.syncUnlockStatusWithConfigCode(loaded.premiumCode)
+        isPremiumUnlockedFlow.value = premiumUnlocked
+        hasPremiumServersFlow.value = loaded.playlists.any { it.isPremium } || loaded.premiumCode.isNotBlank()
+        premiumServerIdsFlow.value = loaded.playlists.filter { it.isPremium }.map { it.id }.toSet()
+
+        // Default view exposes ONLY type == "free"; unlocked view exposes ALL (free + premium) in ascending order
+        val visibleManagedPlaylists = if (premiumUnlocked) {
+            loaded.playlists
+        } else {
+            loaded.playlists.filter { !it.isPremium }
+        }
+
         val prevManaged = remoteConfigLoader.getPreviouslyManagedIds()
-        val diff = playlistRepo.syncManagedProviders(loaded.playlists, prevManaged)
+        val diff = playlistRepo.syncManagedProviders(visibleManagedPlaylists, prevManaged)
         remoteConfigLoader.savePreviouslyManagedIds(loaded.playlists.map { it.id }.toSet())
 
         if (diff.removedIds.isNotEmpty()) {
             providerStatusFlow.value = providerStatusFlow.value - diff.removedIds
+            if (_activeChannel.value?.providerId in diff.removedIds) {
+                stopPlayback()
+            }
             if (selectedProviderId.value in diff.removedIds) {
                 val nextId = playlistRepo.observeProviders().first().firstOrNull()?.id
                 selectedProviderId.value = nextId
@@ -760,6 +835,95 @@ class OttPlayerViewModel(
         }
 
         return diff
+    }
+
+    fun submitPremiumCode(
+        rawCode: String,
+        onResult: (success: Boolean, errorMessage: String?) -> Unit,
+    ) {
+        val normalizedInput = RemotePlaylistConfigLoader.normalizePremiumCode(rawCode)
+        if (normalizedInput.isEmpty()) {
+            onResult(false, "Invalid Premium Code. Please try again.")
+            return
+        }
+
+        viewModelScope.launch {
+            var resolvedConfig = latestRemoteConfig ?: remoteConfigLoader.readCachedConfig()
+            if (resolvedConfig == null || resolvedConfig.premiumCode.isBlank()) {
+                val fresh = runCatching { remoteConfigLoader.loadActivePlaylists() }.getOrNull()
+                if (fresh != null && !fresh.fetchFailed) {
+                    resolvedConfig = ParsedRemoteConfig(
+                        appUpdate = fresh.appUpdate,
+                        playlists = fresh.playlists,
+                        premiumCode = fresh.premiumCode,
+                    )
+                    latestRemoteConfig = resolvedConfig
+                }
+            }
+
+            val expectedCode = RemotePlaylistConfigLoader.normalizePremiumCode(
+                resolvedConfig?.premiumCode.orEmpty(),
+            )
+            if (expectedCode.isNotEmpty() && normalizedInput == expectedCode) {
+                remoteConfigLoader.savePremiumUnlocked(expectedCode)
+                isPremiumUnlockedFlow.value = true
+                val diff = runCatching { applyRemoteConfigInternal(cachedOverride = resolvedConfig) }
+                    .getOrDefault(ManagedSyncDiff())
+                onResult(true, null)
+
+                val allNow = playlistRepo.observeProviders().first()
+                val premiumIds = premiumServerIdsFlow.value
+                val orderedPremium = allNow.filter { it.id in premiumIds }
+                val currentPid = selectedProviderId.value
+                val currentIsCustom = currentPid != null &&
+                    allNow.firstOrNull { it.id == currentPid }?.isRemoteManaged() == false
+
+                // If user was on a Free server, switch automatically to the first working Premium server (e.g. Server 1 or Server 2)
+                var chosenPremiumId: String? = null
+                val checkedIds = mutableSetOf<String>()
+                if (!currentIsCustom && currentPid !in premiumIds && orderedPremium.isNotEmpty()) {
+                    val firstTarget = orderedPremium.first()
+                    selectedProviderId.value = firstTarget.id
+                    prefs.edit().putString(KEY_LAST_PROVIDER_ID, firstTarget.id).apply()
+                    isSyncing.value = true
+
+                    for (candidate in orderedPremium) {
+                        checkedIds += candidate.id
+                        val ok = syncSingleProviderInternal(candidate, silent = false)
+                        if (ok) {
+                            chosenPremiumId = candidate.id
+                            if (selectedProviderId.value != candidate.id) {
+                                selectedProviderId.value = candidate.id
+                                prefs.edit().putString(KEY_LAST_PROVIDER_ID, candidate.id).apply()
+                            }
+                            lastSyncAtMs.value = System.currentTimeMillis()
+                            refreshEpgGuide(candidate.epgUrl)
+                            break
+                        }
+                    }
+                    isSyncing.value = false
+                }
+
+                // Silently sync any remaining newly unlocked or empty servers in background
+                for (p in allNow) {
+                    if (p.id in checkedIds) continue
+                    if (p.id in diff.newlyAddedIds || (providerStatusFlow.value[p.id]?.channelCount ?: 0) == 0) {
+                        val silent = p.id != (chosenPremiumId ?: selectedProviderId.value)
+                        syncSingleProviderInternal(p, silent = silent)
+                    }
+                }
+            } else {
+                onResult(false, "Invalid Premium Code. Please try again.")
+            }
+        }
+    }
+
+    fun lockPremiumAccess() {
+        remoteConfigLoader.revokePremiumAccess()
+        isPremiumUnlockedFlow.value = false
+        viewModelScope.launch {
+            applyRemoteConfigInternal(cachedOverride = latestRemoteConfig ?: remoteConfigLoader.readCachedConfig())
+        }
     }
 
     fun startAppUpdateDownload() {

@@ -16,6 +16,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
@@ -36,6 +38,7 @@ data class RemoteAppUpdateEntry(
 
 @Serializable
 data class RemotePlaylistConfigPayload(
+    val premium_code: String = "",
     val app_update: RemoteAppUpdateEntry? = null,
     val playlists: List<RemotePlaylistEntry> = emptyList(),
 )
@@ -47,6 +50,7 @@ data class RemotePlaylistEntry(
     val url: String = "",
     val enabled: Boolean = true,
     val order: Int = Int.MAX_VALUE,
+    val type: String = "free",
 )
 
 data class AppUpdateInfo(
@@ -63,11 +67,13 @@ data class AppUpdateInfo(
 data class ParsedRemoteConfig(
     val appUpdate: AppUpdateInfo?,
     val playlists: List<ManagedPlaylistSpec>,
+    val premiumCode: String = "",
 )
 
 data class RemoteConfigLoadResult(
     val playlists: List<ManagedPlaylistSpec>,
     val appUpdate: AppUpdateInfo? = null,
+    val premiumCode: String = "",
     val fromLiveRemote: Boolean,
     val fetchFailed: Boolean = false,
 )
@@ -98,6 +104,7 @@ object RemotePlaylistConfigParser {
                     name = entry.name.trim().ifEmpty { cleanId },
                     url = entry.url.trim(),
                     order = entry.order,
+                    isPremium = entry.type.trim().equals("premium", ignoreCase = true),
                 )
             }
             .sortedWith(
@@ -108,6 +115,7 @@ object RemotePlaylistConfigParser {
             )
             .toList()
 
+        val cleanPremiumCode = payload.premium_code.trim()
         val rawUpdate = payload.app_update
         val cleanDownloadUrl = rawUpdate?.download_url?.trim().orEmpty()
         val parsedUpdate = if (rawUpdate != null && cleanDownloadUrl.isNotEmpty() && rawUpdate.latest_version_code > 0) {
@@ -125,6 +133,7 @@ object RemotePlaylistConfigParser {
         return ParsedRemoteConfig(
             appUpdate = parsedUpdate,
             playlists = playlists,
+            premiumCode = cleanPremiumCode,
         )
     }
 
@@ -146,6 +155,19 @@ class RemotePlaylistConfigLoader(
         private const val PREFS_NAME = "snv_remote_config_prefs_v1"
         private const val KEY_CACHED_JSON = "cached_playlist_config_json"
         private const val KEY_MANAGED_IDS = "managed_playlist_ids_v1"
+        private const val KEY_PREMIUM_UNLOCKED = "premium_unlocked_v1"
+        private const val KEY_UNLOCKED_CODE_HASH = "premium_code_hash_v1"
+
+        fun normalizePremiumCode(raw: String): String =
+            raw.trim().uppercase(Locale.US)
+
+        fun hashPremiumCode(raw: String): String {
+            val normalized = normalizePremiumCode(raw)
+            if (normalized.isEmpty()) return ""
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(normalized.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
     }
 
     private val appContext = context.applicationContext
@@ -163,6 +185,54 @@ class RemotePlaylistConfigLoader(
 
     fun savePreviouslyManagedIds(ids: Set<String>) {
         prefs.edit().putStringSet(KEY_MANAGED_IDS, ids.toSet()).apply()
+    }
+
+    fun isPremiumUnlocked(): Boolean = prefs.getBoolean(KEY_PREMIUM_UNLOCKED, false)
+
+    fun savePremiumUnlocked(codeUsed: String) {
+        val hash = hashPremiumCode(codeUsed)
+        if (hash.isEmpty()) return
+        prefs.edit()
+            .putBoolean(KEY_PREMIUM_UNLOCKED, true)
+            .putString(KEY_UNLOCKED_CODE_HASH, hash)
+            .apply()
+    }
+
+    fun revokePremiumAccess() {
+        prefs.edit()
+            .putBoolean(KEY_PREMIUM_UNLOCKED, false)
+            .remove(KEY_UNLOCKED_CODE_HASH)
+            .apply()
+    }
+
+    /**
+     * Re-validates stored premium unlock against the latest remote `premium_code`.
+     * - Persists when `premium_code` matches the stored hash (case-insensitive).
+     * - Revokes automatically whenever `premium_code` changes in remote config.
+     */
+    fun syncUnlockStatusWithConfigCode(configPremiumCode: String): Boolean {
+        val storedUnlocked = isPremiumUnlocked()
+        if (!storedUnlocked) return false
+
+        val cleanConfigCode = configPremiumCode.trim()
+        if (cleanConfigCode.isEmpty()) {
+            revokePremiumAccess()
+            return false
+        }
+
+        val configHash = hashPremiumCode(cleanConfigCode)
+        val savedHash = prefs.getString(KEY_UNLOCKED_CODE_HASH, "").orEmpty()
+        return if (savedHash.isNotEmpty() && savedHash == configHash) {
+            true
+        } else {
+            revokePremiumAccess()
+            false
+        }
+    }
+
+    fun readCachedConfig(): ParsedRemoteConfig? {
+        val cachedJson = prefs.getString(KEY_CACHED_JSON, null) ?: return null
+        return runCatching { RemotePlaylistConfigParser.parseConfig(cachedJson) }.getOrNull()
     }
 
     fun hasCachedConfig(): Boolean = !prefs.getString(KEY_CACHED_JSON, null).isNullOrBlank()
@@ -185,6 +255,7 @@ class RemotePlaylistConfigLoader(
                     return RemoteConfigLoadResult(
                         playlists = parsed.playlists,
                         appUpdate = parsed.appUpdate,
+                        premiumCode = parsed.premiumCode,
                         fromLiveRemote = true,
                         fetchFailed = false,
                     )
@@ -193,24 +264,22 @@ class RemotePlaylistConfigLoader(
         }
 
         // Level 2: Last saved config from local storage
-        val cachedJson = prefs.getString(KEY_CACHED_JSON, null)
-        if (!cachedJson.isNullOrBlank()) {
-            val parsedCached = runCatching { RemotePlaylistConfigParser.parseConfig(cachedJson) }
-                .getOrNull()
-            if (parsedCached != null) {
-                return RemoteConfigLoadResult(
-                    playlists = parsedCached.playlists,
-                    appUpdate = null,
-                    fromLiveRemote = false,
-                    fetchFailed = false,
-                )
-            }
+        val parsedCached = readCachedConfig()
+        if (parsedCached != null) {
+            return RemoteConfigLoadResult(
+                playlists = parsedCached.playlists,
+                appUpdate = null,
+                premiumCode = parsedCached.premiumCode,
+                fromLiveRemote = false,
+                fetchFailed = false,
+            )
         }
 
         // No hardcoded backup playlists exist: surface clean empty/error state with retry
         return RemoteConfigLoadResult(
             playlists = emptyList(),
             appUpdate = null,
+            premiumCode = "",
             fromLiveRemote = false,
             fetchFailed = true,
         )

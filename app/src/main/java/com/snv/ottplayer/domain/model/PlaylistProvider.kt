@@ -5,6 +5,7 @@ data class ManagedPlaylistSpec(
     val name: String,
     val url: String,
     val order: Int,
+    val isPremium: Boolean = false,
 )
 
 data class ManagedSyncDiff(
