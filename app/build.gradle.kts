@@ -80,7 +80,7 @@ dependencies {
     implementation("io.coil-kt:coil-compose:2.7.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
-    // AndroidX Media3 (ExoPlayer Core + Streaming Protocols + OkHttp + RTMP)
+    // AndroidX Media3 (ExoPlayer Core + Streaming Protocols + OkHttp)
     val media3Version = "1.5.1"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
@@ -88,13 +88,9 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-smoothstreaming:$media3Version")
     implementation("androidx.media3:media3-exoplayer-rtsp:$media3Version")
     implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
-    implementation("androidx.media3:media3-datasource-rtmp:$media3Version")
     implementation("androidx.media3:media3-extractor:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
     implementation("androidx.media3:media3-common:$media3Version")
-
-    // Optional LibVLC fallback player engine (mirrors LibVLC 3.x secondary core)
-    implementation("org.videolan.android:libvlc-all:3.6.0")
 
     // Networking: OkHttp + DNS-over-HTTPS + XZ decompression for XMLTV (.xz/.gz)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

@@ -10,4 +10,3 @@
 }
 -keep class androidx.core.content.FileProvider { *; }
 -keepclassmembers class androidx.core.content.FileProvider { *; }
--dontwarn org.videolan.libvlc.**
