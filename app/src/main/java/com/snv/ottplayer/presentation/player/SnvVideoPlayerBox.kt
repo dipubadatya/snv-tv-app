@@ -35,6 +35,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -50,6 +52,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -87,6 +90,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.outlined.Crop169
 import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -753,130 +757,17 @@ fun SnvVideoPlayerBox(
                 }
 
                 telemetry.statusNotice?.let { notice ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.76f))
-                            .padding(16.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Surface(
-                            color = SnvColors.SurfaceSheet,
-                            shape = RoundedCornerShape(18.dp),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                            modifier = Modifier.width(340.dp),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(20.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                Text(
-                                    text = notice,
-                                    color = Color.White,
-                                    fontSize = 15.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    textAlign = TextAlign.Center,
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    text = telemetry.statusDetail
-                                        ?: "Please wait while we reconnect automatically, or switch to another channel.",
-                                    color = Color.White.copy(alpha = 0.62f),
-                                    fontSize = 12.5.sp,
-                                    lineHeight = 18.sp,
-                                    textAlign = TextAlign.Center,
-                                )
-                                Spacer(Modifier.height(14.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(Color.White)
-                                            .tvFocusable(shape = CircleShape)
-                                            .clickable(onClick = onRetryPlayback)
-                                            .padding(horizontal = 16.dp, vertical = 9.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Refresh,
-                                            contentDescription = null,
-                                            tint = SnvColors.ActivePillText,
-                                            modifier = Modifier.size(15.dp),
-                                        )
-                                        Text(
-                                            text = "Try again",
-                                            color = SnvColors.ActivePillText,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                    }
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(Color.White.copy(alpha = 0.08f))
-                                            .border(1.dp, Color.White.copy(alpha = 0.14f), CircleShape)
-                                            .tvFocusable(shape = CircleShape)
-                                            .clickable { onZapChannel(1, surfaceRef) }
-                                            .padding(horizontal = 14.dp, vertical = 9.dp),
-                                    ) {
-                                        Text(
-                                            text = "Next channel",
-                                            color = Color.White,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                        Icon(
-                                            imageVector = Icons.Filled.SkipNext,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(16.dp),
-                                        )
-                                    }
-                                }
-                                if (providers.size > 1) {
-                                    Spacer(Modifier.height(12.dp))
-                                    HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
-                                    Spacer(Modifier.height(10.dp))
-                                    Text(
-                                        text = "Try another server",
-                                        color = Color.White.copy(alpha = 0.44f),
-                                        fontSize = 11.5.sp,
-                                    )
-                                    Spacer(Modifier.height(6.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        providers.filter { it.id != selectedProviderId }.take(3).forEach { srv ->
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                                modifier = Modifier
-                                                    .clip(CircleShape)
-                                                    .background(Color.White.copy(alpha = 0.06f))
-                                                    .border(1.dp, Color.White.copy(alpha = 0.14f), CircleShape)
-                                                    .tvFocusable(shape = CircleShape)
-                                                    .clickable { onSelectProvider(srv.id) }
-                                                    .padding(horizontal = 11.dp, vertical = 6.dp),
-                                            ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(6.dp)
-                                                        .clip(CircleShape)
-                                                        .background(SnvColors.OkGreen),
-                                                )
-                                                Text(
-                                                    text = srv.name,
-                                                    color = Color.White.copy(alpha = 0.85f),
-                                                    fontSize = 11.5.sp,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    StreamOfflineOverlay(
+                        notice = notice,
+                        detail = telemetry.statusDetail
+                            ?: "Please wait while we reconnect automatically, or switch to another channel.",
+                        isFullscreen = isFullscreen,
+                        providers = providers,
+                        selectedProviderId = selectedProviderId,
+                        onRetryPlayback = onRetryPlayback,
+                        onNextChannel = { onZapChannel(1, surfaceRef) },
+                        onSelectProvider = onSelectProvider,
+                    )
                 }
 
                 val osdVisible =
@@ -2594,5 +2485,212 @@ private fun enterPipIfPossible(context: Context, telemetry: PlaybackTelemetry) {
                 .setAspectRatio(rational)
                 .build(),
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StreamOfflineOverlay(
+    notice: String,
+    detail: String,
+    isFullscreen: Boolean,
+    providers: List<PlaylistProvider>,
+    selectedProviderId: String?,
+    onRetryPlayback: () -> Unit,
+    onNextChannel: () -> Unit,
+    onSelectProvider: (String) -> Unit,
+) {
+    val retryRequester = remember { FocusRequester() }
+    val alternateServers = remember(providers, selectedProviderId) {
+        providers.filter { it.id != selectedProviderId }.take(4)
+    }
+
+    LaunchedEffect(notice, isFullscreen) {
+        if (isFullscreen) {
+            delay(50L)
+            runCatching { retryRequester.requestFocus() }
+        }
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xDC05070C))
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        val compactBox = maxHeight < 290.dp
+        val showHeaderBadge = maxHeight >= 240.dp
+
+        Surface(
+            color = Color(0xF5131824),
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.dp, Color(0x30FFFFFF)),
+            shadowElevation = 24.dp,
+            modifier = Modifier
+                .widthIn(min = 260.dp, max = 456.dp)
+                .fillMaxWidth(0.92f),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(
+                        horizontal = if (compactBox) 18.dp else 24.dp,
+                        vertical = if (compactBox) 16.dp else 22.dp,
+                    ),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                if (showHeaderBadge) {
+                    Box(
+                        modifier = Modifier
+                            .size(if (compactBox) 34.dp else 40.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x24F59E0B))
+                            .border(1.dp, Color(0x4DFBBF24), CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.WifiOff,
+                            contentDescription = null,
+                            tint = Color(0xFFFBBF24),
+                            modifier = Modifier.size(if (compactBox) 17.dp else 20.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(if (compactBox) 8.dp else 12.dp))
+                }
+
+                Text(
+                    text = notice,
+                    color = Color.White,
+                    fontSize = if (compactBox) 15.sp else 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.2).sp,
+                    textAlign = TextAlign.Center,
+                )
+
+                Spacer(Modifier.height(6.dp))
+
+                Text(
+                    text = detail,
+                    color = Color(0xFFCBD5E1),
+                    fontSize = if (compactBox) 12.sp else 13.sp,
+                    lineHeight = if (compactBox) 16.5.sp else 18.5.sp,
+                    textAlign = TextAlign.Center,
+                )
+
+                Spacer(Modifier.height(if (compactBox) 12.dp else 16.dp))
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .heightIn(min = 38.dp)
+                            .clip(CircleShape)
+                            .background(Color.White)
+                            .focusRequester(retryRequester)
+                            .tvFocusable(shape = CircleShape, scaleOnFocus = 1.05f)
+                            .clickable(onClick = onRetryPlayback)
+                            .padding(horizontal = 18.dp, vertical = 9.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = null,
+                            tint = Color(0xFF0A0D14),
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "Try again",
+                            color = Color(0xFF0A0D14),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .heightIn(min = 38.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF1F2638))
+                            .border(1.dp, Color(0x38FFFFFF), CircleShape)
+                            .tvFocusable(shape = CircleShape, scaleOnFocus = 1.05f)
+                            .clickable(onClick = onNextChannel)
+                            .padding(horizontal = 16.dp, vertical = 9.dp),
+                    ) {
+                        Text(
+                            text = "Next channel",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                        Icon(
+                            imageVector = Icons.Filled.SkipNext,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+
+                if (alternateServers.isNotEmpty()) {
+                    Spacer(Modifier.height(if (compactBox) 12.dp else 16.dp))
+                    HorizontalDivider(color = Color(0x1EFFFFFF))
+                    Spacer(Modifier.height(if (compactBox) 9.dp else 12.dp))
+                    Text(
+                        text = "Try another server",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.2.sp,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        alternateServers.forEach { srv ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                modifier = Modifier
+                                    .widthIn(max = 190.dp)
+                                    .heightIn(min = 34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color(0xFF1B2130))
+                                    .border(1.dp, Color(0x2EFFFFFF), RoundedCornerShape(10.dp))
+                                    .tvFocusable(shape = RoundedCornerShape(10.dp), scaleOnFocus = 1.04f)
+                                    .clickable { onSelectProvider(srv.id) }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.5.dp)
+                                        .clip(CircleShape)
+                                        .background(SnvColors.OkGreen),
+                                )
+                                Text(
+                                    text = srv.name,
+                                    color = Color(0xFFF1F5F9),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -1,9 +1,6 @@
 package com.snv.ottplayer.presentation.dashboard
 
-import android.app.Activity
 import android.content.Context
-import android.content.ContextWrapper
-import android.content.pm.ActivityInfo
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -36,17 +33,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -187,20 +184,6 @@ fun MainTvDashboardScreen(
     onExitApp: () -> Unit,
 ) {
     val context = LocalContext.current
-    val activity = remember(context) { context.findActivity() }
-
-    // Enforce fixed landscape orientation on TV Dashboard
-    DisposableEffect(activity) {
-        val previousOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        if (activity != null && activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE) {
-            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        }
-        onDispose {
-            if (activity != null) {
-                activity.requestedOrientation = previousOrientation
-            }
-        }
-    }
 
     // Smooth 300ms fade-in from black on mount
     val fadeInAlpha = remember { Animatable(0f) }
@@ -338,122 +321,149 @@ fun MainTvDashboardScreen(
                         ),
                     )
                 }
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
+                .windowInsetsPadding(WindowInsets.safeDrawing),
         ) {
             val screenW = maxWidth
             val screenH = maxHeight
-            val isCompact = screenH < 520.dp
+            val isPortrait = screenH > screenW
+            val isCompact = !isPortrait && screenH < 520.dp
             val topBarHeight = (screenH * 0.095f).coerceIn(50.dp, 82.dp)
-            val outerMargin = (screenW * 0.055f).coerceIn(28.dp, 84.dp)
+            val outerMargin = if (isPortrait) {
+                (screenW * 0.055f).coerceIn(18.dp, 36.dp)
+            } else {
+                (screenW * 0.055f).coerceIn(28.dp, 84.dp)
+            }
 
-            val tileGap = (screenW * 0.014f).coerceIn(10.dp, 18.dp)
-            val tileWidth = (screenW * 0.132f).coerceIn(112.dp, 182.dp)
-            val tileHeight = (tileWidth * 1.12f).coerceIn(124.dp, 204.dp)
+            if (isPortrait) {
+                val portraitTileGap = 14.dp
+                val portraitAvailableW = (screenW - outerMargin * 2 - portraitTileGap).coerceAtLeast(200.dp)
+                val tileWidth = (portraitAvailableW / 2f).coerceIn(136.dp, 220.dp)
+                val tileHeight = (tileWidth * 0.92f).coerceIn(124.dp, 196.dp)
+                val heroHeight = (screenH * 0.31f).coerceIn(190.dp, 280.dp)
 
-            Column(
-                modifier = Modifier.fillMaxSize(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                // =============================================================
-                // MINIMAL TOP BAR (Brand + Clock + Network Pill)
-                // =============================================================
-                MinimalDashboardTopBar(
-                    height = topBarHeight,
-                    horizontalPadding = outerMargin,
-                    isCompact = isCompact,
-                    networkState = networkState,
-                )
-
-                // =============================================================
-                // CENTER HERO STAGE + OVERLAPPING FLOATING LAUNCHER TILE DOCK
-                // =============================================================
-                Box(
+                Column(
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(horizontal = outerMargin),
-                    contentAlignment = Alignment.Center,
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = outerMargin, vertical = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    // Centered 16:9 Cinema Billboard behind the overlapping bottom tile dock
-                    HeroBackdropStage(
-                        activeTile = activeTile,
-                        isCompact = isCompact,
-                        tileHeight = tileHeight,
-                        modifier = Modifier
-                            .fillMaxWidth(0.74f)
-                            .height((screenH * 0.62f).coerceIn(230.dp, 500.dp))
-                            .align(Alignment.TopCenter),
+                    MinimalDashboardTopBar(
+                        height = topBarHeight,
+                        horizontalPadding = 0.dp,
+                        isCompact = true,
+                        isPortrait = true,
+                        networkState = networkState,
                     )
 
-                    // Overlapping Horizontal Floating Tile Dock
-                    Row(
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    HeroBackdropStage(
+                        activeTile = activeTile,
+                        isCompact = true,
+                        isPortrait = true,
+                        tileHeight = tileHeight,
                         modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = if (isCompact) 32.dp else 56.dp),
-                        horizontalArrangement = Arrangement.spacedBy(tileGap),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .fillMaxWidth()
+                            .height(heroHeight),
+                    )
+
+                    Spacer(modifier = Modifier.height(20.dp))
+
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(portraitTileGap),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        launcherTiles.forEachIndexed { index, tile ->
-                            val isFocused = focusedTileIndex == index
-                            CinemaLauncherTile(
-                                item = tile,
-                                width = tileWidth,
-                                height = tileHeight,
-                                isCompact = isCompact,
-                                isFocused = isFocused,
-                                modifier = Modifier
-                                    .zIndex(if (isFocused) 1f else 0f)
-                                    .focusRequester(tileRequesters[index])
-                                    .focusProperties {
-                                        left = if (index == 0) FocusRequester.Cancel else tileRequesters[index - 1]
-                                        right = if (index == launcherTiles.lastIndex) FocusRequester.Cancel else tileRequesters[index + 1]
-                                        up = FocusRequester.Cancel
-                                        down = FocusRequester.Cancel
-                                    }
-                                    .onFocusChanged { state ->
-                                        if (state.isFocused) {
-                                            focusedTileIndex = index
-                                        }
-                                    }
-                                    .onPreviewKeyEvent { ev ->
-                                        val native = ev.nativeKeyEvent
-                                        if (native.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
-                                        when (native.keyCode) {
-                                            KeyEvent.KEYCODE_DPAD_LEFT -> {
-                                                if (index > 0) {
-                                                    runCatching { tileRequesters[index - 1].requestFocus() }
-                                                }
-                                                true
-                                            }
-                                            KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                                                if (index < launcherTiles.lastIndex) {
-                                                    runCatching { tileRequesters[index + 1].requestFocus() }
-                                                }
-                                                true
-                                            }
-                                            KeyEvent.KEYCODE_DPAD_UP,
-                                            KeyEvent.KEYCODE_DPAD_DOWN,
-                                                -> true
-                                            KeyEvent.KEYCODE_DPAD_CENTER,
-                                            KeyEvent.KEYCODE_ENTER,
-                                            KeyEvent.KEYCODE_NUMPAD_ENTER,
-                                            KeyEvent.KEYCODE_BUTTON_SELECT,
-                                            KeyEvent.KEYCODE_BUTTON_A,
-                                                -> {
-                                                tile.onActivate()
-                                                true
-                                            }
-                                            KeyEvent.KEYCODE_BACK,
-                                            KeyEvent.KEYCODE_ESCAPE,
-                                                -> {
-                                                exitDialogOpen = true
-                                                true
-                                            }
-                                            else -> false
-                                        }
-                                    }
-                                    .focusable(),
-                            )
+                        for (rowIndex in 0..1) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(portraitTileGap),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                for (colIndex in 0..1) {
+                                    val index = rowIndex * 2 + colIndex
+                                    DashboardLauncherTileSlot(
+                                        tile = launcherTiles[index],
+                                        index = index,
+                                        isPortrait = true,
+                                        isCompact = true,
+                                        tileWidth = tileWidth,
+                                        tileHeight = tileHeight,
+                                        isFocused = focusedTileIndex == index,
+                                        tileRequesters = tileRequesters,
+                                        onFocused = { focusedTileIndex = index },
+                                        onRequestExit = { exitDialogOpen = true },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(18.dp))
+                }
+            } else {
+                val tileGap = (screenW * 0.014f).coerceIn(10.dp, 18.dp)
+                val tileWidth = (screenW * 0.132f).coerceIn(112.dp, 182.dp)
+                val tileHeight = (tileWidth * 1.12f).coerceIn(124.dp, 204.dp)
+
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    // =============================================================
+                    // MINIMAL TOP BAR (Brand + Clock + Network Pill)
+                    // =============================================================
+                    MinimalDashboardTopBar(
+                        height = topBarHeight,
+                        horizontalPadding = outerMargin,
+                        isCompact = isCompact,
+                        isPortrait = false,
+                        networkState = networkState,
+                    )
+
+                    // =============================================================
+                    // CENTER HERO STAGE + OVERLAPPING FLOATING LAUNCHER TILE DOCK
+                    // =============================================================
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = outerMargin),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        // Centered 16:9 Cinema Billboard behind the overlapping bottom tile dock
+                        HeroBackdropStage(
+                            activeTile = activeTile,
+                            isCompact = isCompact,
+                            isPortrait = false,
+                            tileHeight = tileHeight,
+                            modifier = Modifier
+                                .fillMaxWidth(0.74f)
+                                .height((screenH * 0.62f).coerceIn(230.dp, 500.dp))
+                                .align(Alignment.TopCenter),
+                        )
+
+                        // Overlapping Horizontal Floating Tile Dock
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = if (isCompact) 32.dp else 56.dp),
+                            horizontalArrangement = Arrangement.spacedBy(tileGap),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            launcherTiles.forEachIndexed { index, tile ->
+                                DashboardLauncherTileSlot(
+                                    tile = tile,
+                                    index = index,
+                                    isPortrait = false,
+                                    isCompact = isCompact,
+                                    tileWidth = tileWidth,
+                                    tileHeight = tileHeight,
+                                    isFocused = focusedTileIndex == index,
+                                    tileRequesters = tileRequesters,
+                                    onFocused = { focusedTileIndex = index },
+                                    onRequestExit = { exitDialogOpen = true },
+                                )
+                            }
                         }
                     }
                 }
@@ -472,62 +482,224 @@ fun MainTvDashboardScreen(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun DashboardLauncherTileSlot(
+    tile: LauncherTileItem,
+    index: Int,
+    isPortrait: Boolean,
+    isCompact: Boolean,
+    tileWidth: Dp,
+    tileHeight: Dp,
+    isFocused: Boolean,
+    tileRequesters: List<FocusRequester>,
+    onFocused: () -> Unit,
+    onRequestExit: () -> Unit,
+) {
+    val lastIndex = tileRequesters.lastIndex
+    val leftTarget = when {
+        isPortrait -> if (index % 2 == 0) FocusRequester.Cancel else tileRequesters[index - 1]
+        index == 0 -> FocusRequester.Cancel
+        else -> tileRequesters[index - 1]
+    }
+    val rightTarget = when {
+        isPortrait -> if (index % 2 == 1) FocusRequester.Cancel else tileRequesters[index + 1]
+        index == lastIndex -> FocusRequester.Cancel
+        else -> tileRequesters[index + 1]
+    }
+    val upTarget = when {
+        isPortrait && index >= 2 -> tileRequesters[index - 2]
+        else -> FocusRequester.Cancel
+    }
+    val downTarget = when {
+        isPortrait && index < 2 -> tileRequesters[index + 2]
+        else -> FocusRequester.Cancel
+    }
+
+    CinemaLauncherTile(
+        item = tile,
+        width = tileWidth,
+        height = tileHeight,
+        isCompact = isCompact,
+        isFocused = isFocused,
+        modifier = Modifier
+            .zIndex(if (isFocused) 1f else 0f)
+            .focusRequester(tileRequesters[index])
+            .focusProperties {
+                left = leftTarget
+                right = rightTarget
+                up = upTarget
+                down = downTarget
+            }
+            .onFocusChanged { state ->
+                if (state.isFocused) {
+                    onFocused()
+                }
+            }
+            .onPreviewKeyEvent { ev ->
+                val native = ev.nativeKeyEvent
+                if (native.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
+                when (native.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        if (isPortrait) {
+                            if (index % 2 == 1) runCatching { tileRequesters[index - 1].requestFocus() }
+                        } else if (index > 0) {
+                            runCatching { tileRequesters[index - 1].requestFocus() }
+                        }
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        if (isPortrait) {
+                            if (index % 2 == 0) runCatching { tileRequesters[index + 1].requestFocus() }
+                        } else if (index < lastIndex) {
+                            runCatching { tileRequesters[index + 1].requestFocus() }
+                        }
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_UP -> {
+                        if (isPortrait && index >= 2) {
+                            runCatching { tileRequesters[index - 2].requestFocus() }
+                        }
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (isPortrait && index < 2) {
+                            runCatching { tileRequesters[index + 2].requestFocus() }
+                        }
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_CENTER,
+                    KeyEvent.KEYCODE_ENTER,
+                    KeyEvent.KEYCODE_NUMPAD_ENTER,
+                    KeyEvent.KEYCODE_BUTTON_SELECT,
+                    KeyEvent.KEYCODE_BUTTON_A,
+                        -> {
+                        tile.onActivate()
+                        true
+                    }
+                    KeyEvent.KEYCODE_BACK,
+                    KeyEvent.KEYCODE_ESCAPE,
+                        -> {
+                        onRequestExit()
+                        true
+                    }
+                    else -> false
+                }
+            }
+            .focusable(),
+    )
+}
+
 @Composable
 private fun MinimalDashboardTopBar(
     height: Dp,
     horizontalPadding: Dp,
     isCompact: Boolean,
+    isPortrait: Boolean,
     networkState: NetworkTransportState,
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(height)
-            .padding(horizontal = horizontalPadding),
-        contentAlignment = Alignment.Center,
-    ) {
-        // LEFT: Clean SNV TV Brand Wordmark with Magenta TV Badge
-        Row(
-            modifier = Modifier.align(Alignment.CenterStart),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+    if (isPortrait) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = horizontalPadding),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = "SNV",
-                color = CinemaLauncherPalette.TextPrimary,
-                fontSize = if (isCompact) 19.sp else 23.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = (-0.4).sp,
-            )
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(CinemaLauncherPalette.MagentaPrimary)
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                contentAlignment = Alignment.Center,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "TV",
-                    color = Color.White,
-                    fontSize = if (isCompact) 11.sp else 12.5.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 1.1.sp,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "SNV",
+                        color = CinemaLauncherPalette.TextPrimary,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = (-0.4).sp,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(CinemaLauncherPalette.MagentaPrimary)
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "TV",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 1.1.sp,
+                        )
+                    }
+                }
+
+                NetworkStatusPill(
+                    networkState = networkState,
+                    isCompact = true,
                 )
             }
+
+            DashboardClockText(
+                isCompact = true,
+                modifier = Modifier.align(Alignment.Start),
+            )
         }
+    } else {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(height)
+                .padding(horizontal = horizontalPadding),
+            contentAlignment = Alignment.Center,
+        ) {
+            // LEFT: Clean SNV TV Brand Wordmark with Magenta TV Badge
+            Row(
+                modifier = Modifier.align(Alignment.CenterStart),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "SNV",
+                    color = CinemaLauncherPalette.TextPrimary,
+                    fontSize = if (isCompact) 19.sp else 23.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.4).sp,
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(CinemaLauncherPalette.MagentaPrimary)
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "TV",
+                        color = Color.White,
+                        fontSize = if (isCompact) 11.sp else 12.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 1.1.sp,
+                    )
+                }
+            }
 
-        // CENTER: Real-Time Digital Clock & Date
-        DashboardClockText(
-            isCompact = isCompact,
-            modifier = Modifier.align(Alignment.Center),
-        )
+            // CENTER: Real-Time Digital Clock & Date
+            DashboardClockText(
+                isCompact = isCompact,
+                modifier = Modifier.align(Alignment.Center),
+            )
 
-        // RIGHT: Network Connectivity Status Pill
-        NetworkStatusPill(
-            networkState = networkState,
-            isCompact = isCompact,
-            modifier = Modifier.align(Alignment.CenterEnd),
-        )
+            // RIGHT: Network Connectivity Status Pill
+            NetworkStatusPill(
+                networkState = networkState,
+                isCompact = isCompact,
+                modifier = Modifier.align(Alignment.CenterEnd),
+            )
+        }
     }
 }
 
@@ -535,6 +707,7 @@ private fun MinimalDashboardTopBar(
 private fun HeroBackdropStage(
     activeTile: LauncherTileItem,
     isCompact: Boolean,
+    isPortrait: Boolean,
     tileHeight: Dp,
     modifier: Modifier = Modifier,
 ) {
@@ -600,10 +773,10 @@ private fun HeroBackdropStage(
                 shape = stageShape,
             )
             .padding(
-                start = if (isCompact) 28.dp else 46.dp,
-                end = if (isCompact) 24.dp else 42.dp,
-                top = if (isCompact) 20.dp else 32.dp,
-                bottom = (tileHeight * 0.54f).coerceAtLeast(72.dp),
+                start = if (isPortrait) 22.dp else if (isCompact) 28.dp else 46.dp,
+                end = if (isPortrait) 20.dp else if (isCompact) 24.dp else 42.dp,
+                top = if (isPortrait) 20.dp else if (isCompact) 20.dp else 32.dp,
+                bottom = if (isPortrait) 20.dp else (tileHeight * 0.54f).coerceAtLeast(72.dp),
             ),
     ) {
         AnimatedContent(
@@ -620,13 +793,13 @@ private fun HeroBackdropStage(
                 contentAlignment = Alignment.CenterStart,
             ) {
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(if (isCompact) 4.dp else 7.dp),
-                    modifier = Modifier.fillMaxWidth(0.62f),
+                    verticalArrangement = Arrangement.spacedBy(if (isCompact || isPortrait) 4.dp else 7.dp),
+                    modifier = Modifier.fillMaxWidth(if (isPortrait) 0.78f else 0.62f),
                 ) {
                     Text(
                         text = tile.eyebrow,
                         color = Color.White.copy(alpha = 0.78f),
-                        fontSize = if (isCompact) 9.5.sp else 11.sp,
+                        fontSize = if (isCompact || isPortrait) 9.5.sp else 11.sp,
                         fontWeight = FontWeight.Medium,
                         letterSpacing = 1.8.sp,
                         maxLines = 1,
@@ -635,7 +808,7 @@ private fun HeroBackdropStage(
                     Text(
                         text = tile.title.uppercase(Locale.ENGLISH),
                         color = CinemaLauncherPalette.TextPrimary,
-                        fontSize = if (isCompact) 28.sp else 40.sp,
+                        fontSize = if (isPortrait) 25.sp else if (isCompact) 28.sp else 40.sp,
                         fontWeight = FontWeight.ExtraBold,
                         letterSpacing = 0.6.sp,
                         maxLines = 1,
@@ -645,10 +818,10 @@ private fun HeroBackdropStage(
                     Text(
                         text = tile.subtitle,
                         color = CinemaLauncherPalette.TextSecondary.copy(alpha = 0.84f),
-                        fontSize = if (isCompact) 11.5.sp else 14.sp,
+                        fontSize = if (isCompact || isPortrait) 11.5.sp else 14.sp,
                         fontWeight = FontWeight.Normal,
-                        lineHeight = if (isCompact) 16.sp else 20.sp,
-                        maxLines = 2,
+                        lineHeight = if (isCompact || isPortrait) 16.sp else 20.sp,
+                        maxLines = if (isPortrait) 3 else 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
@@ -656,12 +829,12 @@ private fun HeroBackdropStage(
                 // Subtle oversized architectural watermark emblem on the right (no neon slop)
                 TileSectionVectorIcon(
                     kind = tile.kind,
-                    tint = Color.White.copy(alpha = 0.11f),
+                    tint = Color.White.copy(alpha = if (isPortrait) 0.085f else 0.11f),
                     strokeDp = 1.4.dp,
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .padding(end = if (isCompact) 12.dp else 28.dp)
-                        .size(if (isCompact) 88.dp else 128.dp),
+                        .padding(end = if (isPortrait) 2.dp else if (isCompact) 12.dp else 28.dp)
+                        .size(if (isPortrait) 72.dp else if (isCompact) 88.dp else 128.dp),
                 )
             }
         }
@@ -1256,10 +1429,4 @@ private fun readCurrentNetworkState(context: Context): NetworkTransportState {
         caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NetworkTransportState.CELLULAR
         else -> NetworkTransportState.WIFI
     }
-}
-
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
 }

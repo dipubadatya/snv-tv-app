@@ -55,6 +55,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -130,7 +131,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
-import com.snv.ottplayer.domain.model.BuiltInPlaylistSources
 import com.snv.ottplayer.domain.model.Channel
 import com.snv.ottplayer.domain.model.PlaylistProvider
 import com.snv.ottplayer.domain.model.ProviderSyncStatus
@@ -233,10 +233,10 @@ fun SnvTopNavbar(
     val shortProviderLabel = remember(activeProvider, isAllServers) {
         when {
             isAllServers -> "ALL"
-            else -> BuiltInPlaylistSources.findById(activeProvider?.id)?.label ?: run {
-                val raw = activeProvider?.name?.trim().orEmpty()
+            else -> {
+                val raw = activeProvider?.id?.trim().orEmpty()
                 when {
-                    raw.isEmpty() -> "S1"
+                    raw.isEmpty() -> "Sources"
                     raw.length > 14 -> raw.take(13) + "…"
                     else -> raw
                 }
@@ -674,9 +674,14 @@ private fun SnvChooseServerDialog(
     val intFmt = remember { NumberFormat.getIntegerInstance(Locale.US) }
 
     val maxDialogHeight = (LocalConfiguration.current.screenHeightDp * 0.78f).coerceIn(260f, 520f).dp
+    val serverListState = rememberLazyListState()
     val selectedServerRequester = remember { FocusRequester() }
     val refreshServerRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) {
+        val selectedIdx = providers.indexOfFirst { it.id == selectedProviderId }
+        if (selectedIdx > 0) {
+            runCatching { serverListState.scrollToItem(selectedIdx) }
+        }
         delay(50L)
         val ok = runCatching { selectedServerRequester.requestFocus() }.isSuccess
         if (!ok) {
@@ -792,64 +797,99 @@ private fun SnvChooseServerDialog(
 
                     HorizontalDivider(color = CinemaChromePalette.Hairline)
 
-                    // Server Rows
-                    LazyColumn(
-                        contentPadding = PaddingValues(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier.weight(1f, fill = false),
-                    ) {
-                        itemsIndexed(providers, key = { _, p -> p.id }) { idx, p ->
-                            val selected = p.id == selectedProviderId
-                            val builtIn = BuiltInPlaylistSources.findById(p.id)
-                            val st = providerStatuses[p.id]
-                            val cachedCount = st?.channelCount ?: 0
-                            val effectiveCount = if (selected && totalChannelsCount > 0) totalChannelsCount else cachedCount
-                            val isOnline = st?.online == true || effectiveCount > 0
-                            val isChecking = st?.isSyncing == true || (selected && isSyncing && effectiveCount == 0)
-
-                            val shortTag = builtIn?.label ?: when (p.type) {
-                                ProviderType.XTREAM_CODES -> "XC"
-                                ProviderType.STALKER_PORTAL -> "MAG"
-                                else -> "S${idx + 1}"
-                            }
-                            val prefixSub = builtIn?.subtitle
-                            val statusPart = when {
-                                isChecking -> "Checking…"
-                                isOnline && effectiveCount > 0 -> "Online · ${intFmt.format(effectiveCount)} channels"
-                                st?.online == false -> "Offline"
-                                else -> "Ready"
-                            }
-                            val subText = if (!prefixSub.isNullOrBlank()) "$prefixSub · $statusPart" else statusPart
-
-                            ServerChoiceRow(
-                                name = builtIn?.name ?: p.name,
-                                badgeTag = shortTag,
-                                subtitle = subText,
-                                selected = selected,
-                                online = isOnline,
-                                checking = isChecking,
-                                modifier = if (selected) Modifier.focusRequester(selectedServerRequester) else Modifier,
-                                onClick = { onSelectProvider(p.id) },
-                            )
-                        }
-
-                        if (providers.size > 1) {
-                            item(key = "all_servers_row") {
-                                val selected = selectedProviderId == "all"
-                                val subText = if (allCombinedCount > 0) {
-                                    "Online · ${intFmt.format(allCombinedCount)} channels"
+                    // Server Rows (virtualized LazyColumn supports 100+ servers smoothly with D-Pad & scroll)
+                    if (providers.isEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = if (isSyncing) {
+                                    "Loading playlists..."
                                 } else {
-                                    "All active sources combined"
+                                    "Unable to load playlists. Please check your connection."
+                                },
+                                color = CinemaChromePalette.TextSecondary,
+                                fontSize = 13.sp,
+                            )
+                            if (!isSyncing) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(Color.White)
+                                        .tvFocusable(shape = CircleShape)
+                                        .clickable(onClick = onRefresh)
+                                        .padding(horizontal = 16.dp, vertical = 7.dp),
+                                ) {
+                                    Text(
+                                        text = "Retry",
+                                        color = CinemaChromePalette.PlatinumInk,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
                                 }
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            state = serverListState,
+                            contentPadding = PaddingValues(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.weight(1f, fill = false),
+                        ) {
+                            itemsIndexed(providers, key = { _, p -> p.id }) { idx, p ->
+                                val selected = p.id == selectedProviderId
+                                val st = providerStatuses[p.id]
+                                val cachedCount = st?.channelCount ?: 0
+                                val effectiveCount = if (selected && totalChannelsCount > 0) totalChannelsCount else cachedCount
+                                val isOnline = st?.online == true || effectiveCount > 0
+                                val isChecking = st?.isSyncing == true || (selected && isSyncing && effectiveCount == 0)
+
+                                val shortTag = when (p.type) {
+                                    ProviderType.XTREAM_CODES -> "XC"
+                                    ProviderType.STALKER_PORTAL -> "MAG"
+                                    else -> "S${idx + 1}"
+                                }
+                                val subText = when {
+                                    isChecking -> "Checking…"
+                                    isOnline && effectiveCount > 0 -> "Online · ${intFmt.format(effectiveCount)} channels"
+                                    st?.online == false -> "Offline"
+                                    else -> "Ready"
+                                }
+
                                 ServerChoiceRow(
-                                    name = "All servers",
-                                    badgeTag = "ALL",
+                                    name = p.name,
+                                    badgeTag = shortTag,
                                     subtitle = subText,
                                     selected = selected,
-                                    online = allCombinedCount > 0 || onlineCount > 0,
-                                    checking = isSyncing && selected,
-                                    onClick = { onSelectProvider("all") },
+                                    online = isOnline,
+                                    checking = isChecking,
+                                    modifier = if (selected) Modifier.focusRequester(selectedServerRequester) else Modifier,
+                                    onClick = { onSelectProvider(p.id) },
                                 )
+                            }
+
+                            if (providers.size > 1) {
+                                item(key = "all_servers_row") {
+                                    val selected = selectedProviderId == "all"
+                                    val subText = if (allCombinedCount > 0) {
+                                        "Online · ${intFmt.format(allCombinedCount)} channels"
+                                    } else {
+                                        "All active sources combined"
+                                    }
+                                    ServerChoiceRow(
+                                        name = "All servers",
+                                        badgeTag = "ALL",
+                                        subtitle = subText,
+                                        selected = selected,
+                                        online = allCombinedCount > 0 || onlineCount > 0,
+                                        checking = isSyncing && selected,
+                                        onClick = { onSelectProvider("all") },
+                                    )
+                                }
                             }
                         }
                     }

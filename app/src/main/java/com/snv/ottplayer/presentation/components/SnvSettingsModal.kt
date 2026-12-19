@@ -130,7 +130,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.snv.ottplayer.domain.model.BuiltInPlaylistSources
 import com.snv.ottplayer.domain.model.Channel
 import com.snv.ottplayer.domain.model.PlayerConfig
 import com.snv.ottplayer.domain.model.PlayerEngineKind
@@ -1151,9 +1150,8 @@ private fun SettingsInspectorPanel(
     )
     val activeProviderName = remember(state.selectedProviderId, state.providers) {
         if (state.selectedProviderId == "all") "All Working Servers"
-        else BuiltInPlaylistSources.findById(state.selectedProviderId)?.name
-            ?: state.providers.firstOrNull { it.id == state.selectedProviderId }?.name
-            ?: "SNV Server"
+        else state.providers.firstOrNull { it.id == state.selectedProviderId }?.name
+            ?: "Remote Playlists"
     }
     val previewChannel = remember(state.history, state.allChannels) {
         val recentId = state.history.firstOrNull()?.channelId
@@ -1919,57 +1917,75 @@ private fun AnimatedSettingsPane(
                     )
 
                     SettingsListContainer {
-                        state.providers.forEachIndexed { idx, p ->
-                            if (idx > 0) HorizontalDivider(color = RowDividerColor)
-                            val selected = p.id == state.selectedProviderId
-                            val spec = BuiltInPlaylistSources.findById(p.id)
-                            val st = state.providerStatuses[p.id]
-                            val cachedCount = st?.channelCount ?: 0
-                            val effectiveCount = if (selected && state.allChannels.isNotEmpty()) state.allChannels.size else cachedCount
-                            val isOnline = st?.online == true || effectiveCount > 0
-                            val badge = spec?.label ?: when (p.type) {
-                                ProviderType.XTREAM_CODES -> "XC"
-                                ProviderType.STALKER_PORTAL -> "MAG"
-                                else -> "M3U"
+                        if (state.providers.isEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 18.dp, vertical = 22.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    text = if (state.isSyncing) {
+                                        "Loading playlists..."
+                                    } else {
+                                        "Unable to load playlists. Please check your connection."
+                                    },
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    fontSize = 14.sp,
+                                    textAlign = TextAlign.Center,
+                                )
                             }
-                            val subLine = when {
-                                spec != null && st?.isSyncing == true -> "${spec.subtitle} · Checking…"
-                                spec != null && isOnline && effectiveCount > 0 ->
-                                    "${spec.subtitle} · ${numberFormat.format(effectiveCount)} channels"
-                                spec != null && st?.online == false -> "${spec.subtitle} · Offline"
-                                spec != null -> "${spec.subtitle} · ${p.url}"
-                                st?.isSyncing == true -> "Syncing · ${p.url}"
-                                isOnline && effectiveCount > 0 -> "Working · ${numberFormat.format(effectiveCount)} channels"
-                                else -> p.url
+                        } else {
+                            state.providers.forEachIndexed { idx, p ->
+                                if (idx > 0) HorizontalDivider(color = RowDividerColor)
+                                val selected = p.id == state.selectedProviderId
+                                val isManaged = p.isRemoteManaged()
+                                val st = state.providerStatuses[p.id]
+                                val cachedCount = st?.channelCount ?: 0
+                                val effectiveCount = if (selected && state.allChannels.isNotEmpty()) state.allChannels.size else cachedCount
+                                val isOnline = st?.online == true || effectiveCount > 0
+                                val badge = when (p.type) {
+                                    ProviderType.XTREAM_CODES -> "XC"
+                                    ProviderType.STALKER_PORTAL -> "MAG"
+                                    else -> if (isManaged) "S${idx + 1}" else "M3U"
+                                }
+                                val subLine = when {
+                                    st?.isSyncing == true -> "Checking…"
+                                    isOnline && effectiveCount > 0 -> "Online · ${numberFormat.format(effectiveCount)} channels"
+                                    st?.online == false -> "Offline"
+                                    isManaged -> "Remote playlist"
+                                    else -> p.url
+                                }
+                                SourceRadioRow(
+                                    selected = selected,
+                                    name = p.name,
+                                    badgeTag = badge,
+                                    sub = subLine,
+                                    ok = isOnline || st?.online == null,
+                                    locked = false,
+                                    onDelete = if (!isManaged) {
+                                        { onDeleteProvider(p.id) }
+                                    } else {
+                                        null
+                                    },
+                                    onSelect = { onSelectProvider(p.id) },
+                                )
                             }
-                            SourceRadioRow(
-                                selected = selected,
-                                name = spec?.name ?: p.name,
-                                badgeTag = badge,
-                                sub = subLine,
-                                ok = isOnline || st?.online == null,
-                                locked = false,
-                                onDelete = if (spec == null) {
-                                    { onDeleteProvider(p.id) }
-                                } else {
-                                    null
-                                },
-                                onSelect = { onSelectProvider(p.id) },
-                            )
-                        }
 
-                        if (state.providers.size > 1) {
-                            HorizontalDivider(color = RowDividerColor)
-                            SourceRadioRow(
-                                selected = state.selectedProviderId == "all",
-                                name = "All servers",
-                                badgeTag = "ALL",
-                                sub = "Every working server in one channel list",
-                                ok = true,
-                                locked = false,
-                                onDelete = null,
-                                onSelect = { onSelectProvider("all") },
-                            )
+                            if (state.providers.size > 1) {
+                                HorizontalDivider(color = RowDividerColor)
+                                SourceRadioRow(
+                                    selected = state.selectedProviderId == "all",
+                                    name = "All servers",
+                                    badgeTag = "ALL",
+                                    sub = "Every working server in one channel list",
+                                    ok = true,
+                                    locked = false,
+                                    onDelete = null,
+                                    onSelect = { onSelectProvider("all") },
+                                )
+                            }
                         }
                     }
 
@@ -2451,9 +2467,9 @@ private fun AccessCodeSection(
     SettingsGroupTitle(
         title = "Access Code",
         desc = if (accessUnlocked) {
-            "Server 1, 2 & 3 are unlocked on this device."
+            "Premium sources are unlocked on this device."
         } else {
-            "Enter access code to watch Server 1, 2 & 3."
+            "Enter access code to unlock premium sources."
         },
         isWideScreen = isWideScreen,
     )

@@ -97,6 +97,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -553,6 +554,7 @@ fun HomeScreen(
                                         onSelectProvider = onSelectProvider,
                                         onToggleTheater = onToggleTheater,
                                         onToggleFullscreen = onToggleFullscreen,
+                                        onRetryLoadPlaylists = onRefreshChannelsAndGuide,
                                     )
                                 } else if (isWideScreen) {
                                     DesktopLiveTvView(
@@ -600,6 +602,7 @@ fun HomeScreen(
                                         onTriggerSearch = { searchTriggerCount++ },
                                         topBarEntryRequester = topBarEntryRequester,
                                         contentReturnRequester = contentReturnRequester,
+                                        onRetryLoadPlaylists = onRefreshChannelsAndGuide,
                                     )
                                 } else {
                                     MobileLiveTvView(
@@ -644,6 +647,7 @@ fun HomeScreen(
                                         onToggleFullscreen = onToggleFullscreen,
                                         onOpenFullGuide = { onSelectTab(NavTab.GUIDE) },
                                         onToggleReminder = onToggleReminder,
+                                        onRetryLoadPlaylists = onRefreshChannelsAndGuide,
                                     )
                                 }
                             }
@@ -1052,6 +1056,7 @@ private fun DesktopLiveTvView(
     onTriggerSearch: () -> Unit = {},
     topBarEntryRequester: FocusRequester? = null,
     contentReturnRequester: FocusRequester? = null,
+    onRetryLoadPlaylists: () -> Unit = {},
 ) {
     val _keepDockAndFilter = dockChannels.isNotEmpty() || onSetSubFilter.toString().isNotEmpty()
 
@@ -1220,6 +1225,7 @@ private fun DesktopLiveTvView(
                 onMoveLeft = { requestCol1Focus() },
                 onMoveRight = { requestCol3Focus() },
                 onMoveUpToTopBar = { topBarEntryRequester?.let { runCatching { it.requestFocus() } } },
+                onRetryLoadPlaylists = onRetryLoadPlaylists,
                 modifier = Modifier
                     .weight(0.36f)
                     .fillMaxHeight(),
@@ -1489,6 +1495,7 @@ private fun IptvChannelListColumn(
     onMoveLeft: () -> Unit,
     onMoveRight: () -> Unit,
     onMoveUpToTopBar: () -> Unit = {},
+    onRetryLoadPlaylists: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val targetChannelId = previewFocusChannel?.id ?: activeChannel?.id
@@ -1541,9 +1548,21 @@ private fun IptvChannelListColumn(
 
             when {
                 state.isSyncing && state.channels.isEmpty() -> {
-                    SnvChannelSkeletonList(modifier = Modifier.weight(1f))
+                    Column(modifier = Modifier.weight(1f)) {
+                        if (state.providers.isEmpty()) {
+                            Text(
+                                text = "Loading playlists...",
+                                color = CinemaPalette.TextSecondary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            )
+                        }
+                        SnvChannelSkeletonList(modifier = Modifier.weight(1f))
+                    }
                 }
                 state.channels.isEmpty() -> {
+                    val isRemoteUnavailable = state.providers.isEmpty() || state.statusMessage != null
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -1553,20 +1572,20 @@ private fun IptvChannelListColumn(
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(
-                            text = if (state.activeCategory.type == SnvCategoryType.FAVORITES) {
-                                "No favourites saved yet"
-                            } else if (state.activeCategory.type == SnvCategoryType.RECENT) {
-                                "No recently watched channels"
-                            } else {
-                                "No channels match your filter"
+                            text = when {
+                                isRemoteUnavailable -> state.statusMessage ?: "Unable to load playlists. Please check your connection."
+                                state.activeCategory.type == SnvCategoryType.FAVORITES -> "No favourites saved yet"
+                                state.activeCategory.type == SnvCategoryType.RECENT -> "No recently watched channels"
+                                else -> "No channels match your filter"
                             },
                             color = CinemaPalette.TextSecondary,
                             fontSize = 13.5.sp,
                             fontWeight = FontWeight.Medium,
+                            textAlign = TextAlign.Center,
                         )
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            text = "Browse All Channels",
+                            text = if (isRemoteUnavailable) "Retry" else "Browse All Channels",
                             color = CinemaPalette.DeepSlate,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
@@ -1574,7 +1593,9 @@ private fun IptvChannelListColumn(
                                 .clip(CircleShape)
                                 .background(Color.White)
                                 .tvFocusable(shape = CircleShape)
-                                .clickable { onResetCategory() }
+                                .clickable {
+                                    if (isRemoteUnavailable) onRetryLoadPlaylists() else onResetCategory()
+                                }
                                 .padding(horizontal = 14.dp, vertical = 7.dp),
                         )
                     }
@@ -2326,6 +2347,7 @@ private fun MobileLiveTvView(
     onToggleFullscreen: () -> Unit,
     onOpenFullGuide: () -> Unit,
     onToggleReminder: (Channel, EpgProgram) -> Unit,
+    onRetryLoadPlaylists: () -> Unit = {},
 ) {
     val nowProg = remember(nowNextEpg, nowMs) { nowNextEpg.firstOrNull { it.isLiveAt(nowMs) } }
     val nextProg = remember(nowNextEpg, nowMs, nowProg) {
@@ -2564,23 +2586,52 @@ private fun MobileLiveTvView(
                         )
                     }
                 } else if (state.isSyncing && state.channels.isEmpty()) {
-                    SnvChannelSkeletonGrid(cols = gridCols, bottomPad = mobileBottomScrollPad)
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        if (state.providers.isEmpty()) {
+                            Text(
+                                text = "Loading playlists...",
+                                color = CinemaPalette.TextSecondary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            )
+                        }
+                        SnvChannelSkeletonGrid(cols = gridCols, bottomPad = mobileBottomScrollPad)
+                    }
                 } else if (state.channels.isEmpty()) {
-                    Box(
+                    val isRemoteUnavailable = state.providers.isEmpty() || state.statusMessage != null
+                    Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(start = 24.dp, end = 24.dp, bottom = mobileBottomScrollPad),
-                        contentAlignment = Alignment.Center,
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         Text(
-                            text = if (state.activeCategory.type == SnvCategoryType.FAVORITES) {
-                                "No favourites yet. Star any channel to pin it here."
-                            } else {
-                                "No channels match your filter."
+                            text = when {
+                                isRemoteUnavailable -> state.statusMessage ?: "Unable to load playlists. Please check your connection."
+                                state.activeCategory.type == SnvCategoryType.FAVORITES -> "No favourites yet. Star any channel to pin it here."
+                                else -> "No channels match your filter."
                             },
                             color = CinemaPalette.TextSecondary,
                             fontSize = 13.sp,
+                            textAlign = TextAlign.Center,
                         )
+                        if (isRemoteUnavailable) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = "Retry",
+                                color = CinemaPalette.DeepSlate,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.White)
+                                    .tvFocusable(shape = CircleShape)
+                                    .clickable { onRetryLoadPlaylists() }
+                                    .padding(horizontal = 18.dp, vertical = 8.dp),
+                            )
+                        }
                     }
                 } else {
                     LazyVerticalGrid(
@@ -3011,6 +3062,7 @@ private fun MobileLandscapeLiveTvView(
     onSelectProvider: (String) -> Unit,
     onToggleTheater: () -> Unit,
     onToggleFullscreen: () -> Unit,
+    onRetryLoadPlaylists: () -> Unit = {},
 ) {
     val gridCols = if (containerWidth >= 780.dp) 4 else 3
     val showMiniVideo = activeChannel != null && !state.theaterMode
@@ -3069,21 +3121,52 @@ private fun MobileLandscapeLiveTvView(
             }
 
             if (state.isSyncing && state.channels.isEmpty()) {
-                SnvChannelSkeletonGrid(cols = gridCols)
+                Column(modifier = Modifier.weight(1f)) {
+                    if (state.providers.isEmpty()) {
+                        Text(
+                            text = "Loading playlists...",
+                            color = CinemaPalette.TextSecondary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                        )
+                    }
+                    SnvChannelSkeletonGrid(cols = gridCols)
+                }
             } else if (state.channels.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
+                val isRemoteUnavailable = state.providers.isEmpty() || state.statusMessage != null
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
-                        text = if (state.activeCategory.type == SnvCategoryType.FAVORITES) {
-                            "No favourites yet. Star any channel to pin it here."
-                        } else {
-                            "No channels match your filter."
+                        text = when {
+                            isRemoteUnavailable -> state.statusMessage ?: "Unable to load playlists. Please check your connection."
+                            state.activeCategory.type == SnvCategoryType.FAVORITES -> "No favourites yet. Star any channel to pin it here."
+                            else -> "No channels match your filter."
                         },
                         color = CinemaPalette.TextSecondary,
                         fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
                     )
+                    if (isRemoteUnavailable) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "Retry",
+                            color = CinemaPalette.DeepSlate,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color.White)
+                                .tvFocusable(shape = CircleShape)
+                                .clickable { onRetryLoadPlaylists() }
+                                .padding(horizontal = 16.dp, vertical = 7.dp),
+                        )
+                    }
                 }
             } else {
                 LazyVerticalGrid(
