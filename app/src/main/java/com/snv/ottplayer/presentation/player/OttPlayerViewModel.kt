@@ -8,16 +8,21 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.snv.ottplayer.AppContainer
+import com.snv.ottplayer.BuildConfig
 import com.snv.ottplayer.data.filter.IndianChannelProcessor
 import com.snv.ottplayer.data.parser.EpgChannelMatcher
+import com.snv.ottplayer.data.remote.AppUpdateInfo
+import com.snv.ottplayer.data.remote.OtaDownloadState
+import com.snv.ottplayer.data.remote.OtaUpdateManager
+import com.snv.ottplayer.data.remote.RemotePlaylistConfigLoader
 import com.snv.ottplayer.domain.model.AudioExtensionMode
 import com.snv.ottplayer.domain.model.BitratePreference
-import com.snv.ottplayer.domain.model.BuiltInPlaylistSources
 import com.snv.ottplayer.domain.model.Category
 import com.snv.ottplayer.domain.model.Channel
 import com.snv.ottplayer.domain.model.DohProvider
 import com.snv.ottplayer.domain.model.EpgProgram
 import com.snv.ottplayer.domain.model.ExtractorQualityMode
+import com.snv.ottplayer.domain.model.ManagedSyncDiff
 import com.snv.ottplayer.domain.model.PlaybackTelemetry
 import com.snv.ottplayer.domain.model.PlaybackTrackInfo
 import com.snv.ottplayer.domain.model.PlayerConfig
@@ -179,8 +184,6 @@ class OttPlayerViewModel(
 ) : AndroidViewModel(application) {
 
     companion object {
-        val DEFAULT_INDIAN_M3U_URL: String = BuiltInPlaylistSources.PLAYLIST_SOURCES.first().url
-        val DEFAULT_INDIAN_PROVIDER_NAME: String = BuiltInPlaylistSources.PLAYLIST_SOURCES.first().name
         private const val PREFS_NAME = "snv_ui_prefs_v1"
         private const val KEY_REMINDERS = "reminders_json"
         private const val KEY_LAST_CHANNEL_ID = "last_channel_id"
@@ -192,6 +195,8 @@ class OttPlayerViewModel(
     private val playlistRepo = container.playlistRepository
     private val epgRepo = container.epgRepository
     private val watchRepo = container.watchStateRepository
+    private val remoteConfigLoader = RemotePlaylistConfigLoader(application, container.baseHttpClient)
+    private val otaUpdateManager = OtaUpdateManager(application, container.baseHttpClient)
     val playerController = container.createPlayerController(application)
 
     private val selectedProviderId = MutableStateFlow(prefs.getString(KEY_LAST_PROVIDER_ID, null))
@@ -230,6 +235,15 @@ class OttPlayerViewModel(
 
     private val _activeChannel = MutableStateFlow<Channel?>(null)
     val activeChannel: StateFlow<Channel?> = _activeChannel.asStateFlow()
+
+    private val _availableAppUpdate = MutableStateFlow<AppUpdateInfo?>(null)
+    val availableAppUpdate: StateFlow<AppUpdateInfo?> = _availableAppUpdate.asStateFlow()
+
+    private val _otaDownloadState = MutableStateFlow<OtaDownloadState>(OtaDownloadState.Idle)
+    val otaDownloadState: StateFlow<OtaDownloadState> = _otaDownloadState.asStateFlow()
+
+    private var otaDownloadJob: Job? = null
+    private var otaDismissedThisSession: Boolean = false
 
     val telemetry: StateFlow<PlaybackTelemetry> = playerController.telemetry
 
@@ -599,18 +613,18 @@ class OttPlayerViewModel(
             }
         }
 
-        // Auto-seed all 5 built-in SNV server URLs & JioTV/TVEPG fallback guide without blocking cached UI
+        // Load remote playlist-config.json (or saved local cache) + EPG without blocking cached UI
         viewModelScope.launch {
-            runCatching {
-                playlistRepo.ensureBuiltInProviders(BuiltInPlaylistSources.PLAYLIST_SOURCES)
+            if (providersFlow.value.isEmpty()) {
+                isSyncing.value = true
             }
+            runCatching { applyRemoteConfigInternal() }
             val allProviders = playlistRepo.observeProviders().first()
             val savedPid = selectedProviderId.value
             val initialTarget = if (savedPid == "all" && allProviders.isNotEmpty()) {
                 allProviders.first()
             } else {
                 allProviders.firstOrNull { it.id == savedPid }
-                    ?: allProviders.firstOrNull { it.id == "s1" }
                     ?: allProviders.firstOrNull()
             }
 
@@ -635,6 +649,8 @@ class OttPlayerViewModel(
                         }
                     }
                 }
+            } else if (statusMessage.value.isNullOrBlank()) {
+                statusMessage.value = "Unable to load playlists. Please check your connection."
             }
             isSyncing.value = false
 
@@ -655,17 +671,23 @@ class OttPlayerViewModel(
             }
         }
 
-        // Silent automatic background playlist & token refresh (zero UI interruption, zero spinner)
+        // Silent automatic background config, playlist & token refresh (zero UI interruption, zero spinner)
         viewModelScope.launch {
             while (isActive) {
                 delay(18L * 60_000L)
                 if (DeviceCapabilityDetector.detectNetworkSpeed(getApplication()) == NetworkSpeedClass.OFFLINE) {
                     continue
                 }
-                val providers = providersFlow.value
+                val diff = runCatching { applyRemoteConfigInternal() }.getOrDefault(ManagedSyncDiff())
+                val providers = playlistRepo.observeProviders().first()
                 if (providers.isEmpty()) continue
                 val activePid = selectedProviderId.value
-                val ordered = providers.sortedBy { if (it.id == activePid) 0 else 1 }
+                val ordered = providers.sortedWith(
+                    compareBy<PlaylistProvider>(
+                        { if (it.id == activePid) 0 else 1 },
+                        { if (it.id in diff.urlChangedIds || it.id in diff.newlyAddedIds) 0 else 1 },
+                    ),
+                )
                 for (p in ordered) {
                     if (!isActive) break
                     if (p.type != com.snv.ottplayer.domain.model.ProviderType.M3U_TEXT) {
@@ -696,6 +718,92 @@ class OttPlayerViewModel(
                 }
             }
         }
+    }
+
+    private suspend fun applyRemoteConfigInternal(): ManagedSyncDiff {
+        val loaded = remoteConfigLoader.loadActivePlaylists()
+        if (loaded.fetchFailed) {
+            val remainingProviders = playlistRepo.observeProviders().first()
+            if (remainingProviders.isEmpty()) {
+                statusMessage.value = "Unable to load playlists. Please check your connection."
+            }
+            return ManagedSyncDiff()
+        }
+
+        statusMessage.value = null
+        val prevManaged = remoteConfigLoader.getPreviouslyManagedIds()
+        val diff = playlistRepo.syncManagedProviders(loaded.playlists, prevManaged)
+        remoteConfigLoader.savePreviouslyManagedIds(loaded.playlists.map { it.id }.toSet())
+
+        if (diff.removedIds.isNotEmpty()) {
+            providerStatusFlow.value = providerStatusFlow.value - diff.removedIds
+            if (selectedProviderId.value in diff.removedIds) {
+                val nextId = playlistRepo.observeProviders().first().firstOrNull()?.id
+                selectedProviderId.value = nextId
+                if (nextId != null) {
+                    prefs.edit().putString(KEY_LAST_PROVIDER_ID, nextId).apply()
+                }
+            }
+        }
+
+        // Evaluate app_update from the already-fetched remote config (zero duplicate network calls)
+        val candidateUpdate = loaded.appUpdate
+        if (candidateUpdate != null && candidateUpdate.shouldPromptForVersion(BuildConfig.VERSION_CODE)) {
+            if (!otaDismissedThisSession || candidateUpdate.forceUpdate) {
+                _availableAppUpdate.value = candidateUpdate
+            }
+        } else if (_otaDownloadState.value !is OtaDownloadState.Downloading &&
+            _otaDownloadState.value !is OtaDownloadState.NeedsInstallPermission &&
+            _otaDownloadState.value !is OtaDownloadState.Installing
+        ) {
+            _availableAppUpdate.value = null
+        }
+
+        return diff
+    }
+
+    fun startAppUpdateDownload() {
+        val update = _availableAppUpdate.value ?: return
+        if (_otaDownloadState.value is OtaDownloadState.Downloading) return
+        otaDownloadJob?.cancel()
+        otaDownloadJob = viewModelScope.launch {
+            otaUpdateManager.downloadAndInstall(update, _otaDownloadState)
+        }
+    }
+
+    fun retryAppUpdateDownload() {
+        _otaDownloadState.value = OtaDownloadState.Idle
+        startAppUpdateDownload()
+    }
+
+    fun openUnknownSourcesSettings() {
+        otaUpdateManager.openUnknownSourcesSettings()
+    }
+
+    fun resumePendingApkInstall() {
+        val apkFile = when (val st = _otaDownloadState.value) {
+            is OtaDownloadState.NeedsInstallPermission -> st.apkFile
+            is OtaDownloadState.Installing -> st.apkFile
+            else -> return
+        }
+        if (!otaUpdateManager.canRequestPackageInstalls()) return
+        viewModelScope.launch {
+            _otaDownloadState.value = OtaDownloadState.Installing(apkFile)
+            kotlinx.coroutines.delay(250L)
+            if (!otaUpdateManager.launchApkInstaller(apkFile)) {
+                _otaDownloadState.value = OtaDownloadState.Error("Download failed. Check connection.")
+            }
+        }
+    }
+
+    fun dismissAppUpdateForSession() {
+        if (_availableAppUpdate.value?.forceUpdate == true) return
+        if (_otaDownloadState.value is OtaDownloadState.Downloading) return
+        otaDownloadJob?.cancel()
+        otaDownloadJob = null
+        otaDismissedThisSession = true
+        _otaDownloadState.value = OtaDownloadState.Idle
+        _availableAppUpdate.value = null
     }
 
     private suspend fun syncSingleProviderInternal(
@@ -734,10 +842,9 @@ class OttPlayerViewModel(
     fun refreshDefaultIndianPlaylist() {
         viewModelScope.launch {
             isSyncing.value = true
-            runCatching { playlistRepo.ensureBuiltInProviders(BuiltInPlaylistSources.PLAYLIST_SOURCES) }
+            runCatching { applyRemoteConfigInternal() }
             val providers = playlistRepo.observeProviders().first()
             val primary = providers.firstOrNull { it.id == selectedProviderId.value }
-                ?: providers.firstOrNull { it.id == "s1" }
                 ?: providers.firstOrNull()
             if (primary != null) {
                 syncSingleProviderInternal(primary)
@@ -762,29 +869,40 @@ class OttPlayerViewModel(
         if (isSyncing.value) return
         viewModelScope.launch {
             isSyncing.value = true
+            statusMessage.value = null
+            runCatching { applyRemoteConfigInternal() }
             val providers = playlistRepo.observeProviders().first()
+            if (providers.isEmpty()) {
+                statusMessage.value = "Unable to load playlists. Please check your connection."
+                isSyncing.value = false
+                return@launch
+            }
             val current = providers.firstOrNull { it.id == selectedProviderId.value }
             if (current != null) {
                 syncSingleProviderInternal(current)
                 refreshEpgGuide(current.epgUrl)
             } else {
-                refreshEpgGuide(null)
+                val fallbackFirst = providers.firstOrNull()
+                if (fallbackFirst != null) syncSingleProviderInternal(fallbackFirst)
+                refreshEpgGuide(fallbackFirst?.epgUrl)
             }
             isSyncing.value = false
             for (p in providers) {
                 if (p.id != current?.id) {
-                    syncSingleProviderInternal(p)
+                    syncSingleProviderInternal(p, silent = true)
                 }
             }
         }
     }
 
     fun deleteCustomProvider(providerId: String) {
-        if (BuiltInPlaylistSources.isBuiltIn(providerId)) return
+        val target = providersFlow.value.firstOrNull { it.id == providerId }
+        if (target?.isRemoteManaged() == true) return
         viewModelScope.launch {
             playlistRepo.deleteProvider(providerId)
             if (selectedProviderId.value == providerId) {
-                selectProvider("s1")
+                val fallback = playlistRepo.observeProviders().first().firstOrNull()?.id
+                if (fallback != null) selectProvider(fallback)
             }
         }
     }
@@ -1231,6 +1349,7 @@ class OttPlayerViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        otaDownloadJob?.cancel()
         playerController.destroy()
     }
 

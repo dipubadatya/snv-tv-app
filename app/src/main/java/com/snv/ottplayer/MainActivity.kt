@@ -25,9 +25,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.snv.ottplayer.presentation.components.OtaUpdateDialog
 import com.snv.ottplayer.presentation.components.SnvIntroOverlay
 import com.snv.ottplayer.presentation.components.SnvIntroSession
 import com.snv.ottplayer.presentation.components.SnvSettingsModal
@@ -79,6 +81,8 @@ class MainActivity : ComponentActivity() {
                 val config by viewModel.playerConfig.collectAsState()
                 val telemetry by viewModel.telemetry.collectAsState()
                 val nowNext by viewModel.activeNowNextEpg.collectAsState()
+                val availableAppUpdate by viewModel.availableAppUpdate.collectAsState()
+                val otaDownloadState by viewModel.otaDownloadState.collectAsState()
                 var showIntro by remember { mutableStateOf(!SnvIntroSession.hasCompletedThisSession) }
                 var dashboardSettingsOpen by remember { mutableStateOf(false) }
                 var dashboardSettingsSection by remember { mutableStateOf(SnvSettingsSection.DISPLAY) }
@@ -139,7 +143,7 @@ class MainActivity : ComponentActivity() {
                             )
                         } else if (currentScreen == AppScreen.DASHBOARD) {
                             MainTvDashboardScreen(
-                                overlayModalOpen = dashboardSettingsOpen,
+                                overlayModalOpen = dashboardSettingsOpen || availableAppUpdate != null,
                                 onNavigateToLiveTv = { viewModel.openLiveTv() },
                                 onNavigateToShows = { viewModel.openTvShows() },
                                 onNavigateToGuide = { viewModel.openTvGuide() },
@@ -241,6 +245,25 @@ class MainActivity : ComponentActivity() {
                         SnvIntroOverlay(
                             liveChannels = homeState.allChannels,
                             onFinished = { showIntro = false },
+                        )
+                    } else if (availableAppUpdate != null && !isInPipMode) {
+                        val updateInfo = availableAppUpdate!!
+                        val hostView = LocalView.current
+                        val priorFocusedView = remember(updateInfo.latestVersionCode) {
+                            hostView.rootView.findFocus()
+                        }
+                        OtaUpdateDialog(
+                            updateInfo = updateInfo,
+                            downloadState = otaDownloadState,
+                            isTv = viewModel.deviceProfile.isTv,
+                            onUpdateNow = viewModel::startAppUpdateDownload,
+                            onRetry = viewModel::retryAppUpdateDownload,
+                            onOpenSettings = viewModel::openUnknownSourcesSettings,
+                            onResumePermissionCheck = viewModel::resumePendingApkInstall,
+                            onDismissForSession = {
+                                viewModel.dismissAppUpdateForSession()
+                                priorFocusedView?.post { priorFocusedView.requestFocus() }
+                            },
                         )
                     }
                 }
