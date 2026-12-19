@@ -26,6 +26,7 @@ Pods/
 .pub-cache/
 
 # Local Config, Secrets & Signing Keys
+remote-config-deploy/
 local.properties
 .env
 .env.*

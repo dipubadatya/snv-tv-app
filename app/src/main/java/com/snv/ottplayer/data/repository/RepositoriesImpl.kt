@@ -18,8 +18,6 @@ import com.snv.ottplayer.data.parser.M3uParser
 import com.snv.ottplayer.data.parser.XmltvEpgParser
 import com.snv.ottplayer.data.remote.StalkerPortalClient
 import com.snv.ottplayer.data.remote.XtreamApiClient
-import com.snv.ottplayer.domain.model.BuiltInPlaylistSource
-import com.snv.ottplayer.domain.model.BuiltInPlaylistSources
 import com.snv.ottplayer.domain.model.CatchupRecord
 import com.snv.ottplayer.domain.model.CatchupSpec
 import com.snv.ottplayer.domain.model.CatchupType
@@ -28,6 +26,9 @@ import com.snv.ottplayer.domain.model.Channel
 import com.snv.ottplayer.domain.model.DrmConfig
 import com.snv.ottplayer.domain.model.DrmScheme
 import com.snv.ottplayer.domain.model.EpgProgram
+import com.snv.ottplayer.domain.model.ManagedPlaylistConstants
+import com.snv.ottplayer.domain.model.ManagedPlaylistSpec
+import com.snv.ottplayer.domain.model.ManagedSyncDiff
 import com.snv.ottplayer.domain.model.MediaKind
 import com.snv.ottplayer.domain.model.PlaylistProvider
 import com.snv.ottplayer.domain.model.ProviderType
@@ -76,8 +77,8 @@ class PlaylistRepositoryImpl(
         providerDao.observeAll().map { list ->
             list.map { it.toDomain() }.sortedWith(
                 compareBy<PlaylistProvider>(
-                    { if (BuiltInPlaylistSources.isBuiltIn(it.id)) 0 else 1 },
-                    { BuiltInPlaylistSources.orderIndex(it.id) },
+                    { if (it.isRemoteManaged()) 0 else 1 },
+                    { it.managedOrderValue() ?: Long.MAX_VALUE },
                     { -it.createdAtMs },
                 ),
             )
@@ -106,30 +107,51 @@ class PlaylistRepositoryImpl(
         channelDao.search(query).map { list -> list.map { it.toDomain() } }
             .flowOn(Dispatchers.Default)
 
-    override suspend fun ensureBuiltInProviders(sources: List<BuiltInPlaylistSource>) {
+    override suspend fun syncManagedProviders(
+        specs: List<ManagedPlaylistSpec>,
+        previouslyManagedIds: Set<String>,
+    ): ManagedSyncDiff {
         val existing = providerDao.observeAll().first()
-        // Clean up legacy single-URL auto-seed ("India Live") so the 5 built-in servers sit cleanly at the top
-        existing
-            .filter {
-                !BuiltInPlaylistSources.isBuiltIn(it.id) &&
-                    it.url == "https://iptv-org.github.io/iptv/countries/in.m3u" &&
-                    it.name == "India Live"
+
+        val activeIds = specs.map { it.id }.toHashSet()
+        val managedPoolIds = HashSet<String>(previouslyManagedIds).apply {
+            existing.forEach { entity ->
+                val dom = entity.toDomain()
+                if (dom.isRemoteManaged()) {
+                    add(entity.id)
+                }
             }
-            .forEach { legacy ->
-                channelDao.deleteChannelsForProvider(legacy.id)
-                channelDao.deleteCategoriesForProvider(legacy.id)
-                providerDao.delete(legacy.id)
+        }
+
+        // Remove playlists deleted from remote config or marked enabled=false
+        val removedIds = LinkedHashSet<String>()
+        existing.forEach { entity ->
+            if (entity.id in managedPoolIds && entity.id !in activeIds) {
+                channelDao.deleteChannelsForProvider(entity.id)
+                channelDao.deleteCategoriesForProvider(entity.id)
+                providerDao.delete(entity.id)
+                removedIds.add(entity.id)
             }
+        }
 
         val existingById = existing.associateBy { it.id }
-        val baseCreatedAt = 1_700_000_000_000L
-        sources.forEachIndexed { idx, spec ->
+        val urlChangedIds = LinkedHashSet<String>()
+        val newlyAddedIds = LinkedHashSet<String>()
+        val toUpsert = ArrayList<ProviderEntity>(specs.size)
+
+        specs.forEach { spec ->
             val current = existingById[spec.id]
             val urlChanged = current != null && current.url != spec.url
-            if (urlChanged) {
+            if (current == null) {
+                newlyAddedIds.add(spec.id)
+            } else if (urlChanged) {
                 channelDao.deleteChannelsForProvider(spec.id)
                 channelDao.deleteCategoriesForProvider(spec.id)
+                urlChangedIds.add(spec.id)
             }
+
+            val orderOffset = spec.order.toLong().coerceIn(0L, ManagedPlaylistConstants.ORDER_MAX_SPAN - 1L)
+            val targetCreatedAt = ManagedPlaylistConstants.ORDER_BASE_MS + orderOffset
             val entity = ProviderEntity(
                 id = spec.id,
                 name = spec.name,
@@ -142,10 +164,23 @@ class PlaylistRepositoryImpl(
                 apiUserAgent = current?.apiUserAgent,
                 contentUserAgent = if (urlChanged) null else current?.contentUserAgent,
                 allowNonIdrKeyframes = current?.allowNonIdrKeyframes ?: false,
-                createdAtMs = baseCreatedAt + (sources.size - idx) * 1_000L,
+                createdAtMs = targetCreatedAt,
             )
-            providerDao.upsert(entity)
+            if (current != entity) {
+                toUpsert.add(entity)
+            }
         }
+
+        if (toUpsert.isNotEmpty()) {
+            providerDao.upsertAll(toUpsert)
+        }
+
+        return ManagedSyncDiff(
+            providersChanged = toUpsert.isNotEmpty() || removedIds.isNotEmpty(),
+            urlChangedIds = urlChangedIds,
+            newlyAddedIds = newlyAddedIds,
+            removedIds = removedIds,
+        )
     }
 
     override suspend fun syncProvider(provider: PlaylistProvider): Int {
@@ -208,14 +243,14 @@ class PlaylistRepositoryImpl(
 
             ProviderType.M3U_URL -> {
                 val rawText = fetchM3uBody(provider.url)
-                val isBuiltIn = BuiltInPlaylistSources.isBuiltIn(provider.id)
+                val isManaged = provider.isRemoteManaged()
                 val (parsed, processedChannels) = withContext(Dispatchers.Default) {
                     val p = m3uParser.parseRecursive(rawText, provider.id, sourceUrl = provider.url)
                     val proc = IndianChannelProcessor.processCatalog(
                         rawChannels = p.channels,
                         networkClients = networkClients,
-                        probeLinks = !isBuiltIn && networkClients != null && p.channels.size <= 250,
-                        strictIndianOnly = !isBuiltIn,
+                        probeLinks = !isManaged && networkClients != null && p.channels.size <= 250,
+                        strictIndianOnly = !isManaged,
                     )
                     p to proc
                 }
@@ -259,12 +294,12 @@ class PlaylistRepositoryImpl(
         val providerId = existingByUrl?.id ?: UUID.randomUUID().toString()
         val rawText = fetchM3uBody(url.trim())
         val parsed = m3uParser.parseRecursive(rawText, providerId, sourceUrl = url.trim())
-        val isBuiltIn = BuiltInPlaylistSources.isBuiltIn(providerId)
+        val isManaged = existingByUrl?.toDomain()?.isRemoteManaged() == true
         val processedChannels = IndianChannelProcessor.processCatalog(
             rawChannels = parsed.channels,
             networkClients = networkClients,
-            probeLinks = !isBuiltIn && networkClients != null && parsed.channels.size <= 250,
-            strictIndianOnly = !isBuiltIn,
+            probeLinks = !isManaged && networkClients != null && parsed.channels.size <= 250,
+            strictIndianOnly = !isManaged,
         )
         val provider = PlaylistProvider(
             id = providerId,

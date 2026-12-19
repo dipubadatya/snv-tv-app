@@ -148,6 +148,9 @@ interface ProviderDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(provider: ProviderEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(providers: List<ProviderEntity>)
+
     @Query("DELETE FROM providers WHERE id = :providerId")
     suspend fun delete(providerId: String)
 }

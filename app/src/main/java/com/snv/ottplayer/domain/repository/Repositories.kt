@@ -1,10 +1,11 @@
 package com.snv.ottplayer.domain.repository
 
-import com.snv.ottplayer.domain.model.BuiltInPlaylistSource
 import com.snv.ottplayer.domain.model.CatchupRecord
 import com.snv.ottplayer.domain.model.Category
 import com.snv.ottplayer.domain.model.Channel
 import com.snv.ottplayer.domain.model.EpgProgram
+import com.snv.ottplayer.domain.model.ManagedPlaylistSpec
+import com.snv.ottplayer.domain.model.ManagedSyncDiff
 import com.snv.ottplayer.domain.model.PlaylistProvider
 import com.snv.ottplayer.domain.model.WatchHistoryEntry
 import kotlinx.coroutines.flow.Flow
@@ -16,7 +17,10 @@ interface PlaylistRepository {
     fun observeAllChannels(): Flow<List<Channel>>
     fun observeChannelCounts(): Flow<Map<String, Int>>
     fun searchChannels(query: String): Flow<List<Channel>>
-    suspend fun ensureBuiltInProviders(sources: List<BuiltInPlaylistSource>)
+    suspend fun syncManagedProviders(
+        specs: List<ManagedPlaylistSpec>,
+        previouslyManagedIds: Set<String> = emptySet(),
+    ): ManagedSyncDiff
     suspend fun syncProvider(provider: PlaylistProvider): Int
     suspend fun addAndSyncM3uUrl(name: String, url: String, epgUrl: String? = null): PlaylistProvider
     suspend fun addAndSyncM3uText(name: String, rawText: String): PlaylistProvider

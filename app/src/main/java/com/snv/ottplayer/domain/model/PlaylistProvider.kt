@@ -1,87 +1,22 @@
-
 package com.snv.ottplayer.domain.model
 
-data class BuiltInPlaylistSource(
+data class ManagedPlaylistSpec(
     val id: String,
-    val label: String,
     val name: String,
-    val subtitle: String,
     val url: String,
+    val order: Int,
 )
 
-object BuiltInPlaylistSources {
-    private const val BASE_WORKER_URL = "https://snv-tv.dipubadatya113.workers.dev"
+data class ManagedSyncDiff(
+    val providersChanged: Boolean = false,
+    val urlChangedIds: Set<String> = emptySet(),
+    val newlyAddedIds: Set<String> = emptySet(),
+    val removedIds: Set<String> = emptySet(),
+)
 
-    val PLAYLIST_SOURCES: List<BuiltInPlaylistSource> = listOf(
-        // --- Premium & Auto Token Sources ---
-        BuiltInPlaylistSource(
-            id = "s1",
-            label = "S1",
-            name = "Server 1 (Premium)",
-            subtitle = "SNV-Prime+",
-            url = "$BASE_WORKER_URL/?server=s1",
-        ),
-        BuiltInPlaylistSource(
-            id = "s2",
-            label = "S2",
-            name = "Server 2 (Ultra)",
-            subtitle = "SNV-Ultra",
-            url = "$BASE_WORKER_URL/?server=s2",
-        ),
-        BuiltInPlaylistSource(
-            id = "s3",
-            label = "S3",
-            name = "Server 3 (Auto)",
-            subtitle = "Auto-Master",
-            url = "$BASE_WORKER_URL/?server=s3",
-        ),
-        BuiltInPlaylistSource(
-            id = "s4",
-            label = "S4",
-            name = "Server 4 (Jio Live)",
-            subtitle = "Jio-Live",
-            url = "$BASE_WORKER_URL/?server=s4",
-        ),
-        BuiltInPlaylistSource(
-            id = "s5",
-            label = "S5",
-            name = "Server 5 (All-in-One)",
-            subtitle = "AIO-Fast",
-            url = "$BASE_WORKER_URL/?server=s5",
-        ),
-        BuiltInPlaylistSource(
-            id = "s6",
-            label = "S6",
-            name = "Server 6 (Vzy Stream)",
-            subtitle = "Vzy-HD",
-            url = "$BASE_WORKER_URL/?server=s6",
-        ),
-
-        // --- Free Public Live Sources ---
-        BuiltInPlaylistSource(
-            id = "f1",
-            label = "FREE 1",
-            name = "Free TV",
-            subtitle = "India FTA",
-            url = "$BASE_WORKER_URL/?server=f1",
-        ),
-        BuiltInPlaylistSource(
-            id = "f2",
-            label = "FREE 2",
-            name = "Free TV+",
-            subtitle = "Hindi Live",
-            url = "$BASE_WORKER_URL/?server=f2",
-        ),
-    )
-
-    private val byId = PLAYLIST_SOURCES.associateBy { it.id.lowercase() }
-
-    fun findById(id: String?): BuiltInPlaylistSource? = id?.let { byId[it.lowercase()] }
-
-    fun isBuiltIn(id: String?): Boolean = id != null && byId.containsKey(id.lowercase())
-
-    fun orderIndex(id: String): Int = PLAYLIST_SOURCES.indexOfFirst { it.id.equals(id, ignoreCase = true) }
-        .let { if (it >= 0) it else Int.MAX_VALUE }
+object ManagedPlaylistConstants {
+    const val ORDER_BASE_MS: Long = 1_700_000_000_000L
+    const val ORDER_MAX_SPAN: Long = 1_000_000_000L
 }
 
 data class ProviderSyncStatus(
@@ -110,7 +45,14 @@ data class PlaylistProvider(
     val contentUserAgent: String? = null,
     val allowNonIdrKeyframes: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis(),
-)
+) {
+    fun isRemoteManaged(): Boolean =
+        createdAtMs in ManagedPlaylistConstants.ORDER_BASE_MS until
+            (ManagedPlaylistConstants.ORDER_BASE_MS + ManagedPlaylistConstants.ORDER_MAX_SPAN)
+
+    fun managedOrderValue(): Long? =
+        if (isRemoteManaged()) createdAtMs - ManagedPlaylistConstants.ORDER_BASE_MS else null
+}
 
 data class FavoriteEntry(
     val channelId: String,
