@@ -164,6 +164,9 @@ class MainActivity : ComponentActivity() {
                                     config = config,
                                     isWideScreen = isWide,
                                     initialSection = dashboardSettingsSection,
+                                    accessUnlocked = homeState.isPremiumUnlocked,
+                                    onSubmitPremiumCode = viewModel::submitPremiumCode,
+                                    onLockAccess = viewModel::lockPremiumAccess,
                                     onSelectProvider = viewModel::selectProvider,
                                     onUpdateProvider = viewModel::updateCustomProvider,
                                     onDeleteProvider = viewModel::deleteCustomProvider,
@@ -230,6 +233,8 @@ class MainActivity : ComponentActivity() {
                                 onAddStalker = viewModel::addStalker,
                                 onUpdateProvider = viewModel::updateCustomProvider,
                                 onDeleteProvider = viewModel::deleteCustomProvider,
+                                onSubmitPremiumCode = viewModel::submitPremiumCode,
+                                onLockAccess = viewModel::lockPremiumAccess,
                                 onToggleReminder = { channel, program ->
                                     viewModel.toggleReminder(channel, program)
                                 },

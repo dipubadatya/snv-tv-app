@@ -194,16 +194,17 @@ enum class SnvSettingsSection(
     ),
 }
 
-// Translucent Frosted Studio Console Tokens (Reference TV/Desktop Glass Aesthetic)
-private val PanelGlassBg = Color(0xBD090B10)       // Rich translucent obsidian allowing blurred video behind
-private val RailGlassBg = Color(0x28000000)        // Deeper left navigation glass tint
-private val SunkCardBg = Color(0x10FFFFFF)         // rgba(255, 255, 255, 0.06)
-private val SunkStripBg = Color(0x0BFFFFFF)        // rgba(255, 255, 255, 0.045)
-private val RowDividerColor = Color(0x16FFFFFF)    // white/8.5%
-private val PanelBorderColor = Color(0x30FFFFFF)   // white/19% crisp top/edge glass bevel
-private val CardBorderColor = Color(0x18FFFFFF)    // white/9.5%
-private val ActiveSolidWhite = Color(0xFFF6F8FC)   // Crisp studio pure white active state
-private val ActiveDarkInk = Color(0xFF0A0D14)      // High-contrast ink on solid white blocks
+// Obsidian Studio Console Tokens (Netflix / Apple TV+ / Linear aesthetic)
+private val PanelGlassBg = Color(0xFA141416)       // Crisp matte obsidian surface
+private val RailGlassBg = Color(0xFF101012)        // Deeper left navigation studio rail
+private val SunkCardBg = Color(0xFF1A1A1E)         // Elevated matte charcoal list card
+private val SunkStripBg = Color(0xFF17171B)        // Control strip surface
+private val RowDividerColor = Color(0xFF25252B)    // Crisp hairline divider
+private val PanelBorderColor = Color(0xFF2B2B32)   // Clean studio rim border
+private val CardBorderColor = Color(0xFF26262C)    // Card hairline border
+private val ActiveSolidWhite = Color(0xFFFFFFFF)   // Crisp stark white active focus/pill
+private val ActiveDarkInk = Color(0xFF0B0B0E)      // High-contrast ink on white blocks
+private val BrandCinemaRed = Color(0xFFE50914)     // SNV TV restrained cinema accent
 private val StatusOk = SnvColors.OkGreen
 private val StatusBad = SnvColors.WarnAmber
 private val SettingsCurve = CubicBezierEasing(0.16f, 1.0f, 0.3f, 1.0f)
@@ -280,7 +281,7 @@ fun SnvSettingsModal(
     isWideScreen: Boolean,
     initialSection: SnvSettingsSection = SnvSettingsSection.DISPLAY,
     accessUnlocked: Boolean = true,
-    onUnlockWithCode: ((String) -> Boolean)? = null,
+    onSubmitPremiumCode: ((code: String, onResult: (Boolean, String?) -> Unit) -> Unit)? = null,
     onLockAccess: (() -> Unit)? = null,
     onSelectProvider: (String) -> Unit,
     onUpdateProvider: (
@@ -310,6 +311,10 @@ fun SnvSettingsModal(
     var addSourceDialogOpen by remember { mutableStateOf(false) }
     var editingProvider by remember { mutableStateOf<PlaylistProvider?>(null) }
     var deletingProvider by remember { mutableStateOf<PlaylistProvider?>(null) }
+    var premiumCodeDialogOpen by remember { mutableStateOf(false) }
+    var premiumDraftCode by remember { mutableStateOf("") }
+    var premiumErrorMsg by remember { mutableStateOf<String?>(null) }
+    var premiumSuccessOpen by remember { mutableStateOf(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var helpTitle by remember(initialSection) { mutableStateOf(initialSection.helpTitle) }
     var helpBody by remember(initialSection) { mutableStateOf(initialSection.helpBody) }
@@ -464,19 +469,19 @@ fun SnvSettingsModal(
                             .background(
                                 Brush.radialGradient(
                                     colors = listOf(
-                                        Color(0x1838BDF8),
+                                        Color(0x0CFFFFFF),
                                         Color.Transparent,
-                                        Color(0x35020408),
+                                        Color(0x2808080A),
                                     ),
                                 ),
                             ),
                     ) {
-                        // Crisp specular top glass edge
+                        // Subtle top hairline
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(1.dp)
-                                .background(Color.White.copy(alpha = 0.28f))
+                                .background(Color.White.copy(alpha = 0.08f))
                                 .align(Alignment.TopCenter),
                         )
 
@@ -540,16 +545,15 @@ fun SnvSettingsModal(
                                         )
                                         Box(
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(5.dp))
-                                                .background(Color.White.copy(alpha = 0.14f))
-                                                .border(1.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(5.dp))
-                                                .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(BrandCinemaRed)
+                                                .padding(horizontal = 6.dp, vertical = 2.dp),
                                         ) {
                                             Text(
                                                 text = "TV",
                                                 color = Color.White,
                                                 fontSize = 9.5.sp,
-                                                fontWeight = FontWeight.Bold,
+                                                fontWeight = FontWeight.ExtraBold,
                                                 letterSpacing = 0.8.sp,
                                             )
                                         }
@@ -639,8 +643,16 @@ fun SnvSettingsModal(
                                                 config = config,
                                                 nowMs = nowMs,
                                                 isWideScreen = true,
-                                                accessUnlocked = accessUnlocked,
-                                                onUnlockWithCode = onUnlockWithCode,
+                                                accessUnlocked = state.isPremiumUnlocked,
+                                                onOpenUnlockPremium = if (onSubmitPremiumCode != null && (state.hasPremiumServers || !state.isPremiumUnlocked)) {
+                                                    {
+                                                        premiumDraftCode = ""
+                                                        premiumErrorMsg = null
+                                                        premiumCodeDialogOpen = true
+                                                    }
+                                                } else {
+                                                    null
+                                                },
                                                 onLockAccess = onLockAccess,
                                                 onSelectProvider = onSelectProvider,
                                                 onRequestEditProvider = { editingProvider = it },
@@ -762,8 +774,16 @@ fun SnvSettingsModal(
                                         config = config,
                                         nowMs = nowMs,
                                         isWideScreen = false,
-                                        accessUnlocked = accessUnlocked,
-                                        onUnlockWithCode = onUnlockWithCode,
+                                        accessUnlocked = state.isPremiumUnlocked,
+                                        onOpenUnlockPremium = if (onSubmitPremiumCode != null && (state.hasPremiumServers || !state.isPremiumUnlocked)) {
+                                            {
+                                                premiumDraftCode = ""
+                                                premiumErrorMsg = null
+                                                premiumCodeDialogOpen = true
+                                            }
+                                        } else {
+                                            null
+                                        },
                                         onLockAccess = onLockAccess,
                                         onSelectProvider = onSelectProvider,
                                         onRequestEditProvider = { editingProvider = it },
@@ -843,6 +863,49 @@ fun SnvSettingsModal(
                 onDismiss = { deletingProvider = null },
             )
         }
+    }
+
+    if (premiumCodeDialogOpen && premiumErrorMsg == null && onSubmitPremiumCode != null) {
+        SnvPremiumCodeDialog(
+            initialCode = premiumDraftCode,
+            onSubmitCode = { entered ->
+                premiumDraftCode = entered
+                onSubmitPremiumCode(entered) { ok, error ->
+                    if (ok) {
+                        premiumDraftCode = ""
+                        premiumCodeDialogOpen = false
+                        premiumErrorMsg = null
+                        premiumSuccessOpen = true
+                    } else {
+                        premiumErrorMsg = error ?: "Invalid Premium Code. Please try again."
+                    }
+                }
+            },
+            onDismiss = {
+                premiumCodeDialogOpen = false
+                premiumErrorMsg = null
+            },
+        )
+    }
+
+    premiumErrorMsg?.let { errText ->
+        SnvPremiumErrorDialog(
+            message = errText,
+            onTryAgain = {
+                premiumErrorMsg = null
+                premiumCodeDialogOpen = true
+            },
+            onDismiss = {
+                premiumErrorMsg = null
+                premiumCodeDialogOpen = false
+            },
+        )
+    }
+
+    if (premiumSuccessOpen) {
+        SnvPremiumUnlockedDialog(
+            onDone = { premiumSuccessOpen = false },
+        )
     }
 }
 
@@ -932,7 +995,7 @@ private fun InlineContextualHintStrip(
                 .width(3.dp)
                 .height(22.dp)
                 .clip(RoundedCornerShape(2.dp))
-                .background(SnvColors.AccentCyan),
+                .background(BrandCinemaRed),
         )
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -1205,12 +1268,12 @@ private fun SettingsInspectorPanel(
 
     Column(
         modifier = modifier
-            .background(Color(0x18000000))
+            .background(RailGlassBg)
             .padding(horizontal = 20.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Top Visual Preview Frame (16:9 frosted showcase card)
+            // Top Visual Preview Frame (16:9 studio showcase card)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1218,7 +1281,7 @@ private fun SettingsInspectorPanel(
                     .clip(RoundedCornerShape(12.dp))
                     .background(
                         Brush.linearGradient(
-                            colors = listOf(Color(0xFF131926), Color(0xFF0A0D14)),
+                            colors = listOf(Color(0xFF1A1A1F), Color(0xFF101013)),
                         ),
                     )
                     .border(1.dp, PanelBorderColor, RoundedCornerShape(12.dp)),
@@ -1236,10 +1299,10 @@ private fun SettingsInspectorPanel(
                             modifier = Modifier
                                 .fillMaxWidth(previewFraction)
                                 .fillMaxHeight(if (config.resizeMode == VideoResizeMode.FIT) 0.80f else 1f)
-                                .background(Color.White.copy(alpha = 0.06f))
+                                .background(Color.White.copy(alpha = 0.05f))
                                 .border(
                                     1.dp,
-                                    SnvColors.AccentCyan.copy(alpha = 0.45f),
+                                    Color.White.copy(alpha = 0.28f),
                                     RoundedCornerShape(if (config.resizeMode == VideoResizeMode.FILL) 12.dp else 6.dp),
                                 ),
                             contentAlignment = Alignment.Center,
@@ -1269,7 +1332,7 @@ private fun SettingsInspectorPanel(
                                         )
                                         Text(
                                             text = if (state.isMuted) "Muted · ${config.resizeMode.label}" else "Live · ${config.resizeMode.label}",
-                                            color = SnvColors.AccentCyan,
+                                            color = if (state.isMuted) Color(0xFFA1A1AA) else Color(0xFF34D399),
                                             fontSize = 10.5.sp,
                                             fontWeight = FontWeight.Medium,
                                         )
@@ -1280,7 +1343,7 @@ private fun SettingsInspectorPanel(
                                     Icon(
                                         imageVector = Icons.Filled.AspectRatio,
                                         contentDescription = null,
-                                        tint = SnvColors.AccentCyan,
+                                        tint = Color.White.copy(alpha = 0.86f),
                                         modifier = Modifier.size(28.dp),
                                     )
                                     Spacer(Modifier.height(4.dp))
@@ -1305,7 +1368,7 @@ private fun SettingsInspectorPanel(
                             Icon(
                                 imageVector = Icons.Filled.Dns,
                                 contentDescription = null,
-                                tint = SnvColors.AccentCyan,
+                                tint = Color.White.copy(alpha = 0.88f),
                                 modifier = Modifier.size(28.dp),
                             )
                             Text(
@@ -1333,7 +1396,7 @@ private fun SettingsInspectorPanel(
                             Icon(
                                 imageVector = Icons.Filled.Tv,
                                 contentDescription = null,
-                                tint = SnvColors.AccentCyan,
+                                tint = Color.White.copy(alpha = 0.88f),
                                 modifier = Modifier.size(30.dp),
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1425,13 +1488,11 @@ private fun SettingsInspectorPanel(
                         .fillMaxHeight()
                         .clip(CircleShape)
                         .background(
-                            Brush.horizontalGradient(
-                                if (onlineProvidersCount > 0 || state.allChannels.isNotEmpty()) {
-                                    listOf(SnvColors.WarnAmber, SnvColors.OkGreen)
-                                } else {
-                                    listOf(SnvColors.WarnAmber, SnvColors.WarnAmber)
-                                },
-                            ),
+                            if (onlineProvidersCount > 0 || state.allChannels.isNotEmpty()) {
+                                SnvColors.OkGreen
+                            } else {
+                                SnvColors.WarnAmber
+                            },
                         ),
                 )
             }
@@ -1669,7 +1730,7 @@ private fun AnimatedSettingsPane(
     nowMs: Long,
     isWideScreen: Boolean,
     accessUnlocked: Boolean,
-    onUnlockWithCode: ((String) -> Boolean)?,
+    onOpenUnlockPremium: (() -> Unit)?,
     onLockAccess: (() -> Unit)?,
     onSelectProvider: (String) -> Unit,
     onRequestEditProvider: (PlaylistProvider) -> Unit,
@@ -1994,7 +2055,11 @@ private fun AnimatedSettingsPane(
                                 val badge = when (p.type) {
                                     ProviderType.XTREAM_CODES -> "XC"
                                     ProviderType.STALKER_PORTAL -> "MAG"
-                                    else -> if (isManaged) "S${idx + 1}" else "M3U"
+                                    else -> when {
+                                        !isManaged -> "M3U"
+                                        state.isPremiumUnlocked && p.id in state.premiumServerIds -> "PRO"
+                                        else -> "FREE"
+                                    }
                                 }
                                 val subLine = when {
                                     st?.isSyncing == true -> "Checking…"
@@ -2079,12 +2144,12 @@ private fun AnimatedSettingsPane(
                         )
                     }
 
-                    if (onUnlockWithCode != null || onLockAccess != null) {
+                    if (onOpenUnlockPremium != null && (!accessUnlocked || onLockAccess != null)) {
                         Spacer(Modifier.height(22.dp))
                         AccessCodeSection(
                             accessUnlocked = accessUnlocked,
                             isWideScreen = isWideScreen,
-                            onUnlockWithCode = onUnlockWithCode,
+                            onOpenUnlockDialog = onOpenUnlockPremium,
                             onLockAccess = onLockAccess,
                         )
                     }
@@ -2227,10 +2292,10 @@ private fun AnimatedSettingsPane(
                                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
                                         text = group.title.uppercase(),
-                                        color = SnvColors.AccentCyan,
-                                        fontSize = 11.5.sp,
+                                        color = Color(0xFFA1A1AA),
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.8.sp,
+                                        letterSpacing = 1.1.sp,
                                     )
                                     Text(
                                         text = group.desc,
@@ -2529,18 +2594,15 @@ private fun SourceRadioRow(
 private fun AccessCodeSection(
     accessUnlocked: Boolean,
     isWideScreen: Boolean,
-    onUnlockWithCode: ((String) -> Boolean)?,
+    onOpenUnlockDialog: (() -> Unit)?,
     onLockAccess: (() -> Unit)?,
 ) {
-    var codeInput by remember { mutableStateOf("") }
-    var codeError by remember { mutableStateOf(false) }
-
     SettingsGroupTitle(
-        title = "Access Code",
+        title = "Premium Servers",
         desc = if (accessUnlocked) {
-            "Premium sources are unlocked on this device."
+            "Premium Unlocked! All servers are active on this device."
         } else {
-            "Enter access code to unlock premium sources."
+            "Enter your Premium Code to unlock all premium servers."
         },
         isWideScreen = isWideScreen,
     )
@@ -2566,7 +2628,7 @@ private fun AccessCodeSection(
                 ) {
                     StatusDot(ok = true)
                     Text(
-                        text = "All servers active",
+                        text = "Premium Unlocked · All servers active",
                         color = Color.White.copy(alpha = 0.90f),
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
@@ -2601,104 +2663,31 @@ private fun AccessCodeSection(
                 }
             }
         }
-    } else if (onUnlockWithCode != null) {
-        val submitCode = {
-            if (codeInput.isNotBlank()) {
-                val ok = onUnlockWithCode(codeInput)
-                if (ok) {
-                    codeInput = ""
-                    codeError = false
-                } else {
-                    codeError = true
-                }
-            }
-        }
-
-        Surface(
-            color = SunkCardBg,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, CardBorderColor),
-            modifier = Modifier.fillMaxWidth(),
+    } else if (onOpenUnlockDialog != null) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(46.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(ActiveSolidWhite)
+                .tvFocusable(shape = RoundedCornerShape(14.dp))
+                .clickable(onClick = onOpenUnlockDialog),
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(40.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color.White.copy(alpha = 0.04f))
-                            .border(
-                                1.dp,
-                                if (codeError) StatusBad.copy(alpha = 0.80f) else Color.White.copy(alpha = 0.12f),
-                                RoundedCornerShape(12.dp),
-                            )
-                            .padding(horizontal = 14.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        BasicTextField(
-                            value = codeInput,
-                            onValueChange = {
-                                codeInput = it
-                                if (codeError) codeError = false
-                            },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Password,
-                                imeAction = ImeAction.Done,
-                            ),
-                            keyboardActions = KeyboardActions(onDone = { submitCode() }),
-                            textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
-                            cursorBrush = SolidColor(Color.White),
-                            modifier = Modifier.fillMaxWidth(),
-                            decorationBox = { inner ->
-                                if (codeInput.isEmpty()) {
-                                    Text(
-                                        text = "Enter access code",
-                                        color = Color.White.copy(alpha = 0.35f),
-                                        fontSize = 14.sp,
-                                    )
-                                }
-                                inner()
-                            },
-                        )
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .height(40.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(
-                                if (codeInput.isNotBlank()) Color.White else Color.White.copy(alpha = 0.45f),
-                            )
-                            .tvFocusable(shape = RoundedCornerShape(12.dp))
-                            .clickable(enabled = codeInput.isNotBlank(), onClick = submitCode)
-                            .padding(horizontal = 16.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "Unlock",
-                            color = SnvColors.ActivePillText,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
-
-                if (codeError) {
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "Incorrect code",
-                        color = StatusBad,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
-            }
+            Icon(
+                imageVector = Icons.Filled.Lock,
+                contentDescription = null,
+                tint = ActiveDarkInk,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(7.dp))
+            Text(
+                text = "Unlock Premium",
+                color = ActiveDarkInk,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+            )
         }
     }
 }
@@ -3066,7 +3055,7 @@ fun SnvEditSourceModal(
                             ) {
                                 Text(
                                     text = typeBadge,
-                                    color = SnvColors.AccentCyan,
+                                    color = Color(0xFFD4D4D8),
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                 )

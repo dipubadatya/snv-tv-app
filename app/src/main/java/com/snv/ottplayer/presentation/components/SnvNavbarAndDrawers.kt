@@ -79,6 +79,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.LocalFireDepartment
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Newspaper
@@ -152,24 +153,25 @@ import java.util.Locale
  * Ensures crisp 10-foot TV contrast and zero color clash with HomeScreen / Dashboard / Guide.
  */
 private object CinemaChromePalette {
-    val SurfaceModal = Color(0xF7161412)
-    val SurfaceGlass = Color(0xEB151311)
-    val SurfaceRaised = Color(0xFF24211E)
-    val BrowseTop = Color(0xFF1F1A16)
-    val BrowseMid = Color(0xFF141210)
-    val BrowseBottom = Color(0xFF0B0A09)
+    val SurfaceModal = Color(0xFA141416)
+    val SurfaceGlass = Color(0xF5111113)
+    val SurfaceRaised = Color(0xFF1D1D22)
+    val BrowseTop = Color(0xFF16161A)
+    val BrowseMid = Color(0xFF101013)
+    val BrowseBottom = Color(0xFF08080A)
 
-    val PlatinumPill = Color(0xFFF8FAFC)
-    val PlatinumInk = Color(0xFF12100E)
-    val WarmGold = Color(0xFFEAB308)
-    val LiveEmerald = Color(0xFF10B981)
+    val PlatinumPill = Color(0xFFFFFFFF)
+    val PlatinumInk = Color(0xFF0B0B0E)
+    val BrandAccent = Color(0xFFE50914)
+    val WarmGold = Color(0xFFFBBF24)
+    val LiveEmerald = Color(0xFF34D399)
 
-    val TextPrimary = Color(0xFFFAF8F5)
-    val TextSecondary = Color(0xFFD6D0C8)
-    val TextMuted = Color(0xFF968E84)
+    val TextPrimary = Color(0xFFFAFAFA)
+    val TextSecondary = Color(0xFFA1A1AA)
+    val TextMuted = Color(0xFF71717A)
 
-    val Hairline = Color(0x1CFFFFFF)
-    val HairlineStrong = Color(0x36FFFFFF)
+    val Hairline = Color(0xFF26262C)
+    val HairlineStrong = Color(0xFF34343D)
 }
 
 /**
@@ -193,6 +195,10 @@ fun SnvTopNavbar(
     selectedProviderId: String?,
     providerStatuses: Map<String, ProviderSyncStatus> = emptyMap(),
     totalChannelsCount: Int,
+    isPremiumUnlocked: Boolean = false,
+    hasPremiumServers: Boolean = false,
+    premiumServerIds: Set<String> = emptySet(),
+    onSubmitPremiumCode: (code: String, onResult: (Boolean, String?) -> Unit) -> Unit = { _, cb -> cb(false, "Invalid Premium Code. Please try again.") },
     onSelectProvider: (String) -> Unit,
     onUpdateProvider: (
         providerId: String,
@@ -296,17 +302,9 @@ fun SnvTopNavbar(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     if (showBrandMark) {
-                        Text(
-                            text = buildAnnotatedString {
-                                withStyle(SpanStyle(fontWeight = FontWeight.ExtraBold, color = CinemaChromePalette.TextPrimary)) {
-                                    append("SNV")
-                                }
-                                withStyle(SpanStyle(fontWeight = FontWeight.Normal, color = CinemaChromePalette.TextSecondary.copy(alpha = 0.72f))) {
-                                    append(" TV")
-                                }
-                            },
-                            fontSize = if (isWideScreen) 20.sp else 17.sp,
-                            letterSpacing = (-0.4).sp,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
                                 .then(
@@ -319,7 +317,29 @@ fun SnvTopNavbar(
                                 .tvFocusable(shape = RoundedCornerShape(8.dp))
                                 .clickable { onBrandClick?.invoke() ?: onSelectTab(NavTab.LIVE_TV) }
                                 .padding(horizontal = 6.dp, vertical = 4.dp),
-                        )
+                        ) {
+                            Text(
+                                text = "SNV",
+                                color = CinemaChromePalette.TextPrimary,
+                                fontSize = if (isWideScreen) 19.sp else 17.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = (-0.4).sp,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(CinemaChromePalette.BrandAccent)
+                                    .padding(horizontal = 5.dp, vertical = 1.5.dp),
+                            ) {
+                                Text(
+                                    text = "TV",
+                                    color = Color.White,
+                                    fontSize = if (isWideScreen) 10.sp else 9.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    letterSpacing = 0.8.sp,
+                                )
+                            }
+                        }
                     }
 
                     if (showFullMeta) {
@@ -644,6 +664,10 @@ fun SnvTopNavbar(
             providerStatuses = providerStatuses,
             totalChannelsCount = totalChannelsCount,
             isSyncing = isSyncing,
+            isPremiumUnlocked = isPremiumUnlocked,
+            hasPremiumServers = hasPremiumServers,
+            premiumServerIds = premiumServerIds,
+            onSubmitPremiumCode = onSubmitPremiumCode,
             onSelectProvider = { id ->
                 onSelectProvider(id)
                 serverMenuOpen = false
@@ -668,6 +692,10 @@ private fun SnvChooseServerDialog(
     providerStatuses: Map<String, ProviderSyncStatus>,
     totalChannelsCount: Int,
     isSyncing: Boolean,
+    isPremiumUnlocked: Boolean = false,
+    hasPremiumServers: Boolean = false,
+    premiumServerIds: Set<String> = emptySet(),
+    onSubmitPremiumCode: (code: String, onResult: (Boolean, String?) -> Unit) -> Unit = { _, cb -> cb(false, "Invalid Premium Code. Please try again.") },
     onSelectProvider: (String) -> Unit,
     onUpdateProvider: (
         providerId: String,
@@ -685,6 +713,11 @@ private fun SnvChooseServerDialog(
 ) {
     var editingProvider by remember { mutableStateOf<PlaylistProvider?>(null) }
     var deletingProvider by remember { mutableStateOf<PlaylistProvider?>(null) }
+    var premiumCodeDialogOpen by remember { mutableStateOf(false) }
+    var premiumDraftCode by remember { mutableStateOf("") }
+    var premiumErrorMsg by remember { mutableStateOf<String?>(null) }
+    var premiumSuccessOpen by remember { mutableStateOf(false) }
+    val unlockButtonRequester = remember { FocusRequester() }
     val onlineCount = providers.count { p ->
         val st = providerStatuses[p.id]
         st?.online == true || (p.id == selectedProviderId && totalChannelsCount > 0)
@@ -711,6 +744,15 @@ private fun SnvChooseServerDialog(
         val ok = runCatching { selectedServerRequester.requestFocus() }.isSuccess
         if (!ok) {
             runCatching { refreshServerRequester.requestFocus() }
+        }
+    }
+    LaunchedEffect(premiumSuccessOpen) {
+        if (!premiumSuccessOpen && isPremiumUnlocked) {
+            delay(80L)
+            val ok = runCatching { selectedServerRequester.requestFocus() }.isSuccess
+            if (!ok) {
+                runCatching { refreshServerRequester.requestFocus() }
+            }
         }
     }
     Dialog(
@@ -760,11 +802,11 @@ private fun SnvChooseServerDialog(
         ) {
             Surface(
                 color = CinemaChromePalette.SurfaceModal,
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(20.dp),
                 border = BorderStroke(1.dp, CinemaChromePalette.HairlineStrong),
-                shadowElevation = 24.dp,
+                shadowElevation = 28.dp,
                 modifier = Modifier
-                    .then(if (isWideScreen) Modifier.width(356.dp) else Modifier.fillMaxWidth())
+                    .then(if (isWideScreen) Modifier.width(380.dp) else Modifier.fillMaxWidth())
                     .heightIn(max = maxDialogHeight)
                     .clickable(enabled = false, onClick = {}),
             ) {
@@ -773,7 +815,7 @@ private fun SnvChooseServerDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 13.dp),
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -781,14 +823,15 @@ private fun SnvChooseServerDialog(
                             Text(
                                 text = "Choose server",
                                 color = CinemaChromePalette.TextPrimary,
-                                fontSize = 16.sp,
+                                fontSize = 16.5.sp,
                                 fontWeight = FontWeight.Bold,
-                                letterSpacing = (-0.2).sp,
+                                letterSpacing = (-0.3).sp,
                             )
+                            Spacer(Modifier.height(2.dp))
                             Text(
                                 text = "$onlineCount of ${providers.size.coerceAtLeast(1)} online",
                                 color = CinemaChromePalette.TextMuted,
-                                fontSize = 12.5.sp,
+                                fontSize = 12.sp,
                             )
                         }
 
@@ -796,9 +839,9 @@ private fun SnvChooseServerDialog(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier
-                                .height(36.dp)
+                                .height(34.dp)
                                 .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.08f))
+                                .background(Color(0xFF222228))
                                 .border(1.dp, CinemaChromePalette.HairlineStrong, CircleShape)
                                 .focusRequester(refreshServerRequester)
                                 .tvFocusable(shape = CircleShape)
@@ -874,10 +917,15 @@ private fun SnvChooseServerDialog(
                                 val isChecking = st?.isSyncing == true || (selected && isSyncing && effectiveCount == 0)
 
                                 val isCustom = !p.isRemoteManaged()
+                                val isProServer = isPremiumUnlocked && p.id in premiumServerIds
                                 val shortTag = when (p.type) {
                                     ProviderType.XTREAM_CODES -> "XC"
                                     ProviderType.STALKER_PORTAL -> "MAG"
-                                    else -> if (isCustom) "M3U" else "S${idx + 1}"
+                                    else -> when {
+                                        isCustom -> "M3U"
+                                        isProServer -> "PRO"
+                                        else -> "FREE"
+                                    }
                                 }
                                 val subText = when {
                                     isChecking -> "Checking…"
@@ -890,6 +938,7 @@ private fun SnvChooseServerDialog(
                                 ServerChoiceRow(
                                     name = p.name,
                                     badgeTag = shortTag,
+                                    isProBadge = isProServer,
                                     subtitle = subText,
                                     selected = selected,
                                     online = isOnline,
@@ -933,20 +982,69 @@ private fun SnvChooseServerDialog(
 
                     HorizontalDivider(color = CinemaChromePalette.Hairline)
 
+                    if (!isPremiumUnlocked && hasPremiumServers) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF1D1517))
+                                .focusRequester(unlockButtonRequester)
+                                .tvFocusable(shape = RoundedCornerShape(0.dp))
+                                .clickable {
+                                    premiumDraftCode = ""
+                                    premiumErrorMsg = null
+                                    premiumCodeDialogOpen = true
+                                }
+                                .padding(vertical = 12.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Lock,
+                                contentDescription = null,
+                                tint = CinemaChromePalette.BrandAccent,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                text = "Unlock Premium",
+                                color = CinemaChromePalette.TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(CinemaChromePalette.BrandAccent)
+                                    .padding(horizontal = 6.dp, vertical = 1.5.dp),
+                            ) {
+                                Text(
+                                    text = "PRO",
+                                    color = Color.White,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    letterSpacing = 0.6.sp,
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = CinemaChromePalette.Hairline)
+                    }
+
                     // Footer action to add custom M3U / Xtream / Stalker source
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .tvFocusable(shape = RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp))
+                            .background(Color(0xFF19191E))
+                            .tvFocusable(shape = RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp))
                             .clickable(onClick = onAddSource)
-                            .padding(vertical = 12.dp),
+                            .padding(vertical = 13.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Add,
                             contentDescription = null,
-                            tint = CinemaChromePalette.WarmGold,
+                            tint = CinemaChromePalette.TextPrimary,
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(Modifier.width(6.dp))
@@ -991,12 +1089,58 @@ private fun SnvChooseServerDialog(
             )
         }
     }
+
+    if (premiumCodeDialogOpen && premiumErrorMsg == null) {
+        SnvPremiumCodeDialog(
+            initialCode = premiumDraftCode,
+            onSubmitCode = { entered ->
+                premiumDraftCode = entered
+                onSubmitPremiumCode(entered) { ok, error ->
+                    if (ok) {
+                        premiumDraftCode = ""
+                        premiumCodeDialogOpen = false
+                        premiumErrorMsg = null
+                        premiumSuccessOpen = true
+                    } else {
+                        premiumErrorMsg = error ?: "Invalid Premium Code. Please try again."
+                    }
+                }
+            },
+            onDismiss = {
+                premiumCodeDialogOpen = false
+                premiumErrorMsg = null
+            },
+        )
+    }
+
+    premiumErrorMsg?.let { errText ->
+        SnvPremiumErrorDialog(
+            message = errText,
+            onTryAgain = {
+                premiumErrorMsg = null
+                premiumCodeDialogOpen = true
+            },
+            onDismiss = {
+                premiumErrorMsg = null
+                premiumCodeDialogOpen = false
+            },
+        )
+    }
+
+    if (premiumSuccessOpen) {
+        SnvPremiumUnlockedDialog(
+            onDone = {
+                premiumSuccessOpen = false
+            },
+        )
+    }
 }
 
 @Composable
 private fun ServerChoiceRow(
     name: String,
     badgeTag: String,
+    isProBadge: Boolean = false,
     subtitle: String,
     selected: Boolean,
     online: Boolean,
@@ -1012,13 +1156,13 @@ private fun ServerChoiceRow(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 60.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .heightIn(min = 58.dp)
+            .clip(RoundedCornerShape(12.dp))
             .background(
                 when {
                     selected -> CinemaChromePalette.PlatinumPill
                     rowFocused -> CinemaChromePalette.SurfaceRaised
-                    else -> Color.White.copy(alpha = 0.04f)
+                    else -> Color(0xFF19191E)
                 },
             )
             .border(
@@ -1028,9 +1172,9 @@ private fun ServerChoiceRow(
                     selected -> CinemaChromePalette.PlatinumPill
                     else -> CinemaChromePalette.Hairline
                 },
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(12.dp),
             )
-            .tvFocusable(shape = RoundedCornerShape(14.dp), scaleOnFocus = 1.03f)
+            .tvFocusable(shape = RoundedCornerShape(12.dp), scaleOnFocus = 1.02f)
             .clickable(
                 interactionSource = rowInteraction,
                 indication = LocalIndication.current,
@@ -1086,14 +1230,21 @@ private fun ServerChoiceRow(
                         modifier = Modifier
                             .clip(RoundedCornerShape(4.dp))
                             .background(
-                                if (selected) CinemaChromePalette.PlatinumInk.copy(alpha = 0.12f)
-                                else Color.White.copy(alpha = 0.09f),
+                                when {
+                                    selected -> CinemaChromePalette.PlatinumInk.copy(alpha = 0.12f)
+                                    isProBadge -> CinemaChromePalette.BrandAccent.copy(alpha = 0.22f)
+                                    else -> Color.White.copy(alpha = 0.09f)
+                                },
                             )
                             .padding(horizontal = 6.dp, vertical = 1.5.dp),
                     ) {
                         Text(
                             text = badgeTag,
-                            color = if (selected) CinemaChromePalette.PlatinumInk else CinemaChromePalette.TextSecondary,
+                            color = when {
+                                selected -> CinemaChromePalette.PlatinumInk
+                                isProBadge -> Color(0xFFFF858D)
+                                else -> CinemaChromePalette.TextSecondary
+                            },
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 0.4.sp,
