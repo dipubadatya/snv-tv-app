@@ -9,7 +9,10 @@ import com.snv.ottplayer.data.remote.StalkerPortalClient
 import com.snv.ottplayer.data.remote.XtreamApiClient
 import com.snv.ottplayer.domain.model.CatchupType
 import com.snv.ottplayer.domain.model.DrmScheme
+import com.snv.ottplayer.domain.model.ManagedPlaylistConstants
 import com.snv.ottplayer.domain.model.MediaKind
+import com.snv.ottplayer.domain.model.PlaylistProvider
+import com.snv.ottplayer.domain.model.ProviderType
 import com.snv.ottplayer.domain.model.StreamFormat
 import com.snv.ottplayer.player.codec.AudioDelayProcessor
 import com.snv.ottplayer.player.config.BufferTiers
@@ -301,5 +304,36 @@ class EngineAndParsersTest {
         assertFalse(info.shouldPromptForVersion(installedVersionCode = 3))
         assertTrue(info.forceUpdate)
         assertEquals("New Version Available", info.title)
+    }
+
+    @Test
+    fun `custom user playlists are editable while remote managed default servers stay protected`() {
+        val defaultServer = PlaylistProvider(
+            id = "s1",
+            name = "Default Server 1",
+            type = ProviderType.M3U_URL,
+            url = "https://default.example.com/s1.m3u",
+            createdAtMs = ManagedPlaylistConstants.ORDER_BASE_MS + 1L,
+        )
+        assertTrue(defaultServer.isRemoteManaged())
+
+        val userM3u = PlaylistProvider(
+            id = "custom_1",
+            name = "My Family M3U",
+            type = ProviderType.M3U_URL,
+            url = "https://my.example.com/list.m3u",
+            createdAtMs = System.currentTimeMillis(),
+        )
+        val userXtream = PlaylistProvider(
+            id = "custom_2",
+            name = "My Xtream",
+            type = ProviderType.XTREAM_CODES,
+            url = "http://panel.example.com:8080",
+            username = "u1",
+            password = "p1",
+            createdAtMs = 1_650_000_000_000L,
+        )
+        assertFalse(userM3u.isRemoteManaged())
+        assertFalse(userXtream.isRemoteManaged())
     }
 }

@@ -289,21 +289,23 @@ class PlaylistRepositoryImpl(
 
     override suspend fun addAndSyncM3uUrl(name: String, url: String, epgUrl: String?): PlaylistProvider {
         val existingByUrl = providerDao.observeAll().first().firstOrNull {
-            it.url.equals(url.trim(), ignoreCase = true) && it.type == ProviderType.M3U_URL.name
+            !it.toDomain().isRemoteManaged() &&
+                it.url.equals(url.trim(), ignoreCase = true) &&
+                it.type == ProviderType.M3U_URL.name
         }
         val providerId = existingByUrl?.id ?: UUID.randomUUID().toString()
         val rawText = fetchM3uBody(url.trim())
         val parsed = m3uParser.parseRecursive(rawText, providerId, sourceUrl = url.trim())
-        val isManaged = existingByUrl?.toDomain()?.isRemoteManaged() == true
         val processedChannels = IndianChannelProcessor.processCatalog(
             rawChannels = parsed.channels,
             networkClients = networkClients,
-            probeLinks = !isManaged && networkClients != null && parsed.channels.size <= 250,
-            strictIndianOnly = !isManaged,
+            probeLinks = networkClients != null && parsed.channels.size <= 250,
+            strictIndianOnly = true,
         )
+        val requestedName = name.trim()
         val provider = PlaylistProvider(
             id = providerId,
-            name = existingByUrl?.name ?: name.trim().ifEmpty { "Custom M3U" },
+            name = requestedName.ifEmpty { existingByUrl?.name ?: "Custom M3U" },
             type = ProviderType.M3U_URL,
             url = url.trim(),
             epgUrl = epgUrl ?: parsed.epgUrls.firstOrNull() ?: existingByUrl?.epgUrl,
@@ -511,7 +513,98 @@ class PlaylistRepositoryImpl(
         return channel
     }
 
+    override suspend fun updateCustomProvider(
+        providerId: String,
+        name: String,
+        url: String?,
+        epgUrl: String?,
+        username: String?,
+        password: String?,
+        macAddress: String?,
+    ): PlaylistProvider? {
+        val existing = providerDao.observeAll().first()
+            .firstOrNull { it.id == providerId }
+            ?.toDomain()
+            ?: return null
+        // Protect default/remote-config playlists from any user edits or renames
+        if (existing.isRemoteManaged()) return null
+
+        val cleanName = name.trim().ifEmpty { existing.name }
+        val updated: PlaylistProvider
+        val sourceChanged: Boolean
+
+        when (existing.type) {
+            ProviderType.M3U_TEXT -> {
+                updated = existing.copy(name = cleanName)
+                sourceChanged = false
+            }
+
+            ProviderType.M3U_URL -> {
+                val cleanUrl = url?.trim()?.takeIf { it.isNotEmpty() } ?: existing.url
+                val cleanEpg = if (epgUrl != null) epgUrl.trim().ifEmpty { null } else existing.epgUrl
+                sourceChanged = !cleanUrl.equals(existing.url, ignoreCase = false) ||
+                    cleanEpg != existing.epgUrl
+                updated = existing.copy(
+                    name = cleanName,
+                    url = cleanUrl,
+                    epgUrl = cleanEpg,
+                    contentUserAgent = if (cleanUrl != existing.url) null else existing.contentUserAgent,
+                )
+            }
+
+            ProviderType.XTREAM_CODES -> {
+                val rawUrl = url?.trim()?.takeIf { it.isNotEmpty() } ?: existing.url
+                val cleanUrl = xtreamClient.normalizeServerBaseUrl(rawUrl)
+                val cleanUser = username?.trim()?.takeIf { it.isNotEmpty() } ?: existing.username.orEmpty()
+                val cleanPass = password?.trim() ?: existing.password.orEmpty()
+                sourceChanged = cleanUrl != existing.url ||
+                    cleanUser != existing.username.orEmpty() ||
+                    cleanPass != existing.password.orEmpty()
+                updated = existing.copy(
+                    name = cleanName,
+                    url = cleanUrl,
+                    username = cleanUser,
+                    password = cleanPass,
+                    epgUrl = if (cleanUser.isNotBlank()) {
+                        xtreamClient.buildXmltvUrl(cleanUrl, cleanUser, cleanPass)
+                    } else {
+                        existing.epgUrl
+                    },
+                )
+            }
+
+            ProviderType.STALKER_PORTAL -> {
+                val cleanUrl = url?.trim()?.takeIf { it.isNotEmpty() } ?: existing.url
+                val cleanMac = if (macAddress != null) {
+                    macAddress.trim().ifEmpty { null }
+                } else {
+                    existing.macAddress
+                }
+                sourceChanged = cleanUrl != existing.url || cleanMac != existing.macAddress
+                updated = existing.copy(
+                    name = cleanName,
+                    url = cleanUrl,
+                    macAddress = cleanMac,
+                )
+            }
+        }
+
+        if (!sourceChanged) {
+            providerDao.upsert(updated.toEntity())
+            return updated
+        }
+
+        stalkerSessions.remove(providerId)
+        stalkerSessionTimestamps.remove(providerId)
+        streamRetrySyncCooldownMs.remove(providerId)
+        providerDao.upsert(updated.toEntity())
+        syncProvider(updated)
+        return providerDao.observeAll().first().firstOrNull { it.id == providerId }?.toDomain() ?: updated
+    }
+
     override suspend fun deleteProvider(providerId: String) {
+        val target = providerDao.observeAll().first().firstOrNull { it.id == providerId }?.toDomain()
+        if (target?.isRemoteManaged() == true) return
         stalkerSessions.remove(providerId)
         stalkerSessionTimestamps.remove(providerId)
         streamRetrySyncCooldownMs.remove(providerId)

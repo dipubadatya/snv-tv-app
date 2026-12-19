@@ -895,14 +895,81 @@ class OttPlayerViewModel(
         }
     }
 
+    fun updateCustomProvider(
+        providerId: String,
+        name: String,
+        url: String? = null,
+        epgUrl: String? = null,
+        username: String? = null,
+        password: String? = null,
+        macAddress: String? = null,
+    ) {
+        val existing = providersFlow.value.firstOrNull { it.id == providerId } ?: return
+        if (existing.isRemoteManaged()) return
+
+        val urlChanged = url != null && url.trim() != existing.url
+        val epgChanged = epgUrl != null && epgUrl.trim().ifEmpty { null } != existing.epgUrl
+        val credsChanged = (username != null && username.trim() != existing.username.orEmpty()) ||
+            (password != null && password.trim() != existing.password.orEmpty()) ||
+            (macAddress != null && macAddress.trim().ifEmpty { null } != existing.macAddress)
+        val sourceChanged = urlChanged || epgChanged || credsChanged
+
+        viewModelScope.launch {
+            if (sourceChanged) {
+                isSyncing.value = true
+                statusMessage.value = null
+            }
+            runCatching {
+                val updated = playlistRepo.updateCustomProvider(
+                    providerId = providerId,
+                    name = name,
+                    url = url,
+                    epgUrl = epgUrl,
+                    username = username,
+                    password = password,
+                    macAddress = macAddress,
+                )
+                if (updated != null && sourceChanged) {
+                    val count = playlistRepo.observeChannels(providerId, null).first().size
+                    providerStatusFlow.value = providerStatusFlow.value + (
+                        providerId to ProviderSyncStatus(
+                            online = count > 0,
+                            channelCount = count,
+                            isSyncing = false,
+                        )
+                    )
+                    lastSyncAtMs.value = System.currentTimeMillis()
+                    statusMessage.value = null
+                    updated.epgUrl?.let { refreshEpgGuide(it) }
+                }
+            }.onFailure {
+                if (sourceChanged) {
+                    statusMessage.value = "Unable to update playlist right now. Check URL or connection."
+                }
+            }
+            if (sourceChanged) {
+                isSyncing.value = false
+            }
+        }
+    }
+
     fun deleteCustomProvider(providerId: String) {
-        val target = providersFlow.value.firstOrNull { it.id == providerId }
-        if (target?.isRemoteManaged() == true) return
+        val target = providersFlow.value.firstOrNull { it.id == providerId } ?: return
+        if (target.isRemoteManaged()) return
+        if (_activeChannel.value?.providerId == providerId) {
+            stopPlayback()
+        }
         viewModelScope.launch {
             playlistRepo.deleteProvider(providerId)
+            providerStatusFlow.value = providerStatusFlow.value - providerId
             if (selectedProviderId.value == providerId) {
                 val fallback = playlistRepo.observeProviders().first().firstOrNull()?.id
-                if (fallback != null) selectProvider(fallback)
+                if (fallback != null) {
+                    selectProvider(fallback)
+                } else {
+                    selectedProviderId.value = null
+                    prefs.edit().remove(KEY_LAST_PROVIDER_ID).apply()
+                }
             }
         }
     }

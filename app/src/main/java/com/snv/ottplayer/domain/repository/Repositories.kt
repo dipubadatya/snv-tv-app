@@ -43,6 +43,20 @@ interface PlaylistRepository {
     /** Force-refreshes any expired token/session or playlist URL during silent stream recovery. */
     suspend fun refreshPlayableChannel(channel: Channel, provider: PlaylistProvider?): Channel
 
+    /**
+     * Updates a user-created playlist (rename, URL, EPG, credentials).
+     * Returns `null` if the provider does not exist or is a protected remote-managed default server.
+     */
+    suspend fun updateCustomProvider(
+        providerId: String,
+        name: String,
+        url: String? = null,
+        epgUrl: String? = null,
+        username: String? = null,
+        password: String? = null,
+        macAddress: String? = null,
+    ): PlaylistProvider?
+
     suspend fun deleteProvider(providerId: String)
 }
 
