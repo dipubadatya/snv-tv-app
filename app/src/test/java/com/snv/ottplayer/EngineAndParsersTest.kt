@@ -4,6 +4,7 @@ import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import com.snv.ottplayer.data.parser.M3uParser
 import com.snv.ottplayer.data.parser.XmltvEpgParser
+import com.snv.ottplayer.data.remote.RemotePlaylistConfigParser
 import com.snv.ottplayer.data.remote.StalkerPortalClient
 import com.snv.ottplayer.data.remote.XtreamApiClient
 import com.snv.ottplayer.domain.model.CatchupType
@@ -16,7 +17,9 @@ import com.snv.ottplayer.player.network.StreamHeaderParser
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -232,5 +235,71 @@ class EngineAndParsersTest {
         val (q300, l300) = processSamples(2_000, 25_000, 300)
         assertTrue("300% boost should amplify quiet samples > 3x", q300 >= 6_800)
         assertTrue("300% soft limiter must prevent negative overflow", l300 in 28_000..32_767)
+    }
+
+    @Test
+    fun `remote playlist config filters disabled entries, sorts ascending by order, and supports 100 plus items`() {
+        val rawJson = """
+            {
+              "playlists": [
+                { "id": "s3", "name": "Renamed Server 3", "url": "https://cdn.example.com/s3.m3u", "enabled": true, "order": 10 },
+                { "id": "s2", "name": "Disabled Server", "url": "https://cdn.example.com/s2.m3u", "enabled": false, "order": 1 },
+                { "id": "s1", "name": "Sports First", "url": "https://cdn.example.com/new-s1.m3u", "enabled": true, "order": 2 },
+                { "id": "bad", "name": "No URL", "url": "", "enabled": true, "order": 0 }
+              ]
+            }
+        """.trimIndent()
+
+        val active = RemotePlaylistConfigParser.parseActivePlaylists(rawJson)
+        assertEquals(listOf("s1", "s3"), active.map { it.id })
+        assertEquals(listOf("Sports First", "Renamed Server 3"), active.map { it.name })
+        assertEquals("https://cdn.example.com/new-s1.m3u", active.first().url)
+
+        // Verify unlimited capacity (120 playlists) in descending JSON order gets sorted strictly ascending
+        val manyEntries = (120 downTo 1).joinToString(",") { i ->
+            """{"id":"srv_$i","name":"Server $i","url":"https://example.com/$i.m3u","enabled":true,"order":$i}"""
+        }
+        val bulkParsed = RemotePlaylistConfigParser.parseActivePlaylists("""{"playlists":[$manyEntries]}""")
+        assertEquals(120, bulkParsed.size)
+        assertEquals("srv_1", bulkParsed.first().id)
+        assertEquals(120, bulkParsed.last().order)
+    }
+
+    @Test
+    fun `remote app update config handles missing fields, version comparison rules, and force update`() {
+        // Missing app_update or blank download_url -> silently returns null
+        val noUpdateJson = """{"playlists":[{"id":"s1","name":"One","url":"https://example.com/1.m3u","enabled":true,"order":1}]}"""
+        assertNull(RemotePlaylistConfigParser.parseConfig(noUpdateJson).appUpdate)
+
+        val emptyUrlJson = """
+            {
+              "app_update": { "latest_version_code": 5, "download_url": "", "title": "Update", "notes": "Fixes", "force_update": false },
+              "playlists": []
+            }
+        """.trimIndent()
+        assertNull(RemotePlaylistConfigParser.parseConfig(emptyUrlJson).appUpdate)
+
+        // Valid app_update -> version compare > vs <= installed
+        val validUpdateJson = """
+            {
+              "app_update": {
+                "latest_version_code": 2,
+                "download_url": "https://cdn.example.com/snv-tv-v2.apk",
+                "title": "New Version Available",
+                "notes": "Faster channel switching.",
+                "force_update": true
+              },
+              "playlists": []
+            }
+        """.trimIndent()
+        val parsed = RemotePlaylistConfigParser.parseConfig(validUpdateJson)
+        val info = parsed.appUpdate
+        assertNotNull(info)
+        info!!
+        assertTrue(info.shouldPromptForVersion(installedVersionCode = 1))
+        assertFalse(info.shouldPromptForVersion(installedVersionCode = 2))
+        assertFalse(info.shouldPromptForVersion(installedVersionCode = 3))
+        assertTrue(info.forceUpdate)
+        assertEquals("New Version Available", info.title)
     }
 }

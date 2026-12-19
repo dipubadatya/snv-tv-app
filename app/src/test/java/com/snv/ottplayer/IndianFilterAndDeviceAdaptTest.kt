@@ -3,9 +3,11 @@ package com.snv.ottplayer
 
 import com.snv.ottplayer.data.filter.IndianChannelProcessor
 import com.snv.ottplayer.data.parser.EpgChannelMatcher
-import com.snv.ottplayer.domain.model.BuiltInPlaylistSources
 import com.snv.ottplayer.domain.model.Channel
+import com.snv.ottplayer.domain.model.ManagedPlaylistConstants
 import com.snv.ottplayer.domain.model.PlayerConfig
+import com.snv.ottplayer.domain.model.PlaylistProvider
+import com.snv.ottplayer.domain.model.ProviderType
 import com.snv.ottplayer.player.config.DeviceCapabilityDetector
 import com.snv.ottplayer.player.config.DeviceTier
 import com.snv.ottplayer.player.config.NetworkSpeedClass
@@ -177,57 +179,35 @@ class IndianFilterAndDeviceAdaptTest {
     }
 
     @Test
-    fun `built in playlist sources preserve exact ids labels subtitles and urls`() {
-        val sources = BuiltInPlaylistSources.PLAYLIST_SOURCES
-
-        // 8 Well-Organized Built-In Sources (6 Premium + 2 Free)
-        val expectedIds = listOf("s1", "s2", "s3", "s4", "s5", "s6", "f1", "f2")
-        val expectedLabels = listOf("S1", "S2", "S3", "S4", "S5", "S6", "FREE 1", "FREE 2")
-        val expectedNames = listOf(
-            "Server 1 (Premium)",
-            "Server 2 (Ultra)",
-            "Server 3 (Auto)",
-            "Server 4 (Jio Live)",
-            "Server 5 (All-in-One)",
-            "Server 6 (Vzy Stream)",
-            "Free TV",
-            "Free TV+",
+    fun `remote managed providers track ascending order while custom sources stay separate`() {
+        val managedFirst = PlaylistProvider(
+            id = "srv_1",
+            name = "Primary Feed",
+            type = ProviderType.M3U_URL,
+            url = "https://cdn.example.com/feed1.m3u",
+            createdAtMs = ManagedPlaylistConstants.ORDER_BASE_MS + 1L,
         )
-        val expectedSubtitles = listOf(
-            "SNV-Prime+",
-            "SNV-Ultra",
-            "Auto-Master",
-            "Jio-Live",
-            "AIO-Fast",
-            "Vzy-HD",
-            "India FTA",
-            "Hindi Live",
+        val managedSecond = PlaylistProvider(
+            id = "srv_2",
+            name = "Secondary Feed",
+            type = ProviderType.M3U_URL,
+            url = "https://cdn.example.com/feed2.m3u",
+            createdAtMs = ManagedPlaylistConstants.ORDER_BASE_MS + 25L,
         )
-        val expectedUrls = listOf(
-            "https://snv-tv.dipubadatya113.workers.dev/?server=s1",
-            "https://snv-tv.dipubadatya113.workers.dev/?server=s2",
-            "https://snv-tv.dipubadatya113.workers.dev/?server=s3",
-            "https://snv-tv.dipubadatya113.workers.dev/?server=s4",
-            "https://snv-tv.dipubadatya113.workers.dev/?server=s5",
-            "https://snv-tv.dipubadatya113.workers.dev/?server=s6",
-            "https://snv-tv.dipubadatya113.workers.dev/?server=f1",
-            "https://snv-tv.dipubadatya113.workers.dev/?server=f2",
+        val customUserSource = PlaylistProvider(
+            id = "custom-uuid",
+            name = "User Custom M3U",
+            type = ProviderType.M3U_URL,
+            url = "https://user.example.com/custom.m3u",
+            createdAtMs = 1_797_400_000_000L,
         )
 
-        assertEquals(8, sources.size)
-        assertEquals(expectedIds, sources.map { it.id })
-        assertEquals(expectedLabels, sources.map { it.label })
-        assertEquals(expectedNames, sources.map { it.name })
-        assertEquals(expectedSubtitles, sources.map { it.subtitle })
-        assertEquals(expectedUrls, sources.map { it.url })
-
-        // Check verification for both primary and free sources
-        assertTrue(BuiltInPlaylistSources.isBuiltIn("s1"))
-        assertTrue(BuiltInPlaylistSources.isBuiltIn("s4"))
-        assertTrue(BuiltInPlaylistSources.isBuiltIn("s6"))
-        assertTrue(BuiltInPlaylistSources.isBuiltIn("f1"))
-        assertTrue(BuiltInPlaylistSources.isBuiltIn("f2"))
-        assertFalse(BuiltInPlaylistSources.isBuiltIn("custom-uuid"))
+        assertTrue(managedFirst.isRemoteManaged())
+        assertEquals(1L, managedFirst.managedOrderValue())
+        assertTrue(managedSecond.isRemoteManaged())
+        assertEquals(25L, managedSecond.managedOrderValue())
+        assertFalse(customUserSource.isRemoteManaged())
+        assertEquals(null, customUserSource.managedOrderValue())
     }
 
     @Test
