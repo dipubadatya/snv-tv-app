@@ -12,6 +12,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,9 +26,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -35,17 +38,20 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Security
-import androidx.compose.material.icons.outlined.SystemUpdate
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material.icons.outlined.Tv
+import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -68,9 +74,13 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
@@ -92,9 +102,47 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.snv.ottplayer.BuildConfig
 import com.snv.ottplayer.data.remote.AppUpdateInfo
 import com.snv.ottplayer.data.remote.OtaDownloadState
-import com.snv.ottplayer.presentation.theme.SnvColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+private object EditorialUpdatePalette {
+    val CardSurface = Color(0xFF161618)
+    val CardBorder = Color(0xFF28282C)
+    val ArtBase = Color(0xFF0A0A0C)
+    val ArtBorder = Color(0xFF242428)
+    val InnerSurface = Color(0xFF111113)
+    val IconCircleBg = Color(0xFF232327)
+    val IconCircleBorder = Color(0xFF323238)
+
+    val SnvBrandAccent = Color(0xFFE50914)      // Netflix-grade editorial cinema red
+    val SnvMagentaWarm = Color(0xFFD6005C)      // SNV TV warm broadcast rose
+
+    val TextPrimary = Color(0xFFFAFAFA)
+    val TextSecondary = Color(0xFF9E9EA8)
+    val TextMuted = Color(0xFF74747E)
+
+    val PrimaryBtnBg = Color(0xFFFFFFFF)        // Clean stark white CTA
+    val PrimaryBtnHover = Color(0xFFEBEBEE)
+    val PrimaryBtnInk = Color(0xFF101012)
+
+    val SecondaryBtnBg = Color(0xFF232327)      // Matte charcoal secondary CTA
+    val SecondaryBtnHover = Color(0xFF2D2D32)
+    val SecondaryBtnBorder = Color(0xFF34343B)
+
+    val ErrorTintBg = Color(0xFF211417)
+    val ErrorTintBorder = Color(0xFF542830)
+    val ErrorText = Color(0xFFFCA5A5)
+
+    val SuccessTintBg = Color(0xFF121D18)
+    val SuccessTintBorder = Color(0xFF234D3A)
+    val SuccessInk = Color(0xFF34D399)
+}
+
+private data class ReleaseHighlight(
+    val icon: ImageVector,
+    val title: String,
+    val detail: String?,
+)
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -124,10 +172,13 @@ fun OtaUpdateDialog(
     val needsPermission = downloadState is OtaDownloadState.NeedsInstallPermission
     val isInstalling = downloadState is OtaDownloadState.Installing
 
-    // Back button / outside dismissal strictly disallowed when forceUpdate OR actively downloading
+    // Back / outside dismiss forbidden when forceUpdate is enabled or download is actively streaming
     val canDismiss = !updateInfo.forceUpdate && !isDownloading
 
-    // Auto-focus primary CTA or focus trap whenever dialog opens or state transitions
+    val highlights = remember(updateInfo.notes) {
+        parseReleaseHighlights(updateInfo.notes)
+    }
+
     LaunchedEffect(updateInfo.latestVersionCode, isDownloading, isError, needsPermission, isInstalling) {
         delay(50L)
         if (isDownloading) {
@@ -137,7 +188,6 @@ fun OtaUpdateDialog(
         }
     }
 
-    // Resume APK installer automatically when user grants "Install unknown apps" and returns
     DisposableEffect(lifecycleOwner, needsPermission) {
         if (!needsPermission) {
             onDispose { }
@@ -191,7 +241,7 @@ fun OtaUpdateDialog(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.76f))
+                .background(Color.Black.copy(alpha = 0.78f))
                 .systemBarsPadding()
                 .displayCutoutPadding()
                 .onPreviewKeyEvent { ev ->
@@ -201,9 +251,7 @@ fun OtaUpdateDialog(
                         KeyEvent.KEYCODE_BACK,
                         KeyEvent.KEYCODE_ESCAPE,
                             -> {
-                            if (canDismiss) {
-                                onDismissForSession()
-                            }
+                            if (canDismiss) onDismissForSession()
                             true
                         }
                         else -> false
@@ -218,27 +266,28 @@ fun OtaUpdateDialog(
                 .padding(horizontal = if (isTv) 32.dp else 16.dp, vertical = 14.dp),
             contentAlignment = Alignment.Center,
         ) {
+            val useSplitLayout = isTv || maxWidth >= 600.dp
             val isCompactH = !isTv && maxHeight < 460.dp
-            val isNarrowW = !isTv && maxWidth < 400.dp
-            val cardMaxW = if (isTv) maxWidth.coerceAtMost(680.dp) else maxWidth.coerceAtMost(472.dp)
-            val cardMinW = if (isTv && maxWidth >= 600.dp) 600.dp else 260.dp
-            val cardMaxH = maxHeight.coerceAtLeast(220.dp)
-            val padH = if (isTv) 30.dp else if (isNarrowW || isCompactH) 18.dp else 24.dp
-            val padV = if (isTv) 28.dp else if (isCompactH) 16.dp else 22.dp
+            val isNarrowW = !useSplitLayout && maxWidth < 400.dp
 
-            val titleSize = if (isTv) 25.sp else if (isCompactH) 17.sp else 19.sp
-            val bodySize = if (isTv) 18.sp else 14.sp
-            val bodyLineHeight = if (isTv) 26.sp else 20.sp
-            val labelSize = if (isTv) 13.sp else 11.sp
+            val cardMaxW = when {
+                isTv -> maxWidth.coerceAtMost(760.dp)
+                useSplitLayout -> maxWidth.coerceAtMost(660.dp)
+                else -> maxWidth.coerceAtMost(440.dp)
+            }
+            val cardMinW = if (isTv && maxWidth >= 600.dp) 600.dp else 268.dp
+            val cardMaxH = maxHeight.coerceAtLeast(220.dp)
+
+            val titleFont = if (isTv) 25.sp else if (isCompactH) 18.sp else 21.sp
+            val subFont = if (isTv) 18.sp else 14.sp
+            val bodyFont = if (isTv) 18.sp else 13.5.sp
+            val bodyLine = if (isTv) 25.sp else 19.sp
 
             Surface(
-                color = Color(0xFF111521),
-                shape = RoundedCornerShape(if (isTv) 20.dp else 18.dp),
-                border = BorderStroke(
-                    width = if (isTv) 1.5.dp else 1.dp,
-                    color = if (isTv) SnvColors.BorderStrong.copy(alpha = 0.45f) else SnvColors.BorderStrong,
-                ),
-                shadowElevation = 24.dp,
+                color = EditorialUpdatePalette.CardSurface,
+                shape = RoundedCornerShape(if (isTv) 24.dp else 20.dp),
+                border = BorderStroke(1.dp, EditorialUpdatePalette.CardBorder),
+                shadowElevation = 28.dp,
                 modifier = Modifier
                     .widthIn(min = cardMinW, max = cardMaxW)
                     .fillMaxWidth()
@@ -250,315 +299,278 @@ fun OtaUpdateDialog(
                         onClick = {},
                     ),
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = padH, vertical = padV),
-                ) {
-                    // PINNED HEADER: Update icon badge + Title + Version pill
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(if (isTv) 16.dp else 12.dp),
-                        modifier = Modifier.fillMaxWidth(),
+                val contentColumn: @Composable (Modifier) -> Unit = { colMod ->
+                    Column(
+                        modifier = colMod.padding(
+                            start = if (isTv) 28.dp else if (useSplitLayout) 24.dp else 20.dp,
+                            end = if (isTv) 28.dp else if (useSplitLayout) 24.dp else 20.dp,
+                            top = if (isTv) 26.dp else if (useSplitLayout) 24.dp else 18.dp,
+                            bottom = if (isTv) 24.dp else if (useSplitLayout) 22.dp else 18.dp,
+                        ),
                     ) {
-                        val iconVector = when {
-                            isError -> Icons.Outlined.ErrorOutline
-                            needsPermission -> Icons.Outlined.Security
-                            isDownloading -> Icons.Outlined.Download
-                            else -> Icons.Outlined.SystemUpdate
-                        }
-                        val badgeSize = if (isTv) 52.dp else if (isCompactH) 38.dp else 44.dp
-                        Box(
-                            modifier = Modifier
-                                .size(badgeSize)
-                                .clip(RoundedCornerShape(if (isTv) 14.dp else 12.dp))
-                                .background(
-                                    if (isError) Color(0x1FF43F5E) else Color(0x1A38BDF8),
-                                )
-                                .border(
-                                    width = 1.dp,
-                                    color = if (isError) Color(0x52F43F5E) else Color(0x4D38BDF8),
-                                    shape = RoundedCornerShape(if (isTv) 14.dp else 12.dp),
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = iconVector,
-                                contentDescription = null,
-                                tint = if (isError) SnvColors.LiveRed else SnvColors.AccentCyan,
-                                modifier = Modifier.size(if (isTv) 26.dp else if (isCompactH) 19.dp else 22.dp),
-                            )
-                        }
+                        // Header row: Clean Title + subtle version chip
+                        Text(
+                            text = updateInfo.title,
+                            style = MaterialTheme.typography.titleLarge.copy(
+                                color = EditorialUpdatePalette.TextPrimary,
+                                fontSize = titleFont,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.4).sp,
+                            ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
 
-                        Column(modifier = Modifier.weight(1f)) {
+                        Spacer(Modifier.height(if (isTv) 6.dp else 4.dp))
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             Text(
-                                text = updateInfo.title,
-                                style = MaterialTheme.typography.titleLarge.copy(
-                                    color = SnvColors.TextPrimary,
-                                    fontSize = titleSize,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = (-0.2).sp,
-                                ),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                text = when {
+                                    isDownloading -> "Installing in-app update"
+                                    isError -> "Connection interrupted"
+                                    isInstalling -> "Finishing setup"
+                                    else -> "Here is what's new:"
+                                },
+                                color = EditorialUpdatePalette.TextSecondary,
+                                fontSize = subFont,
                             )
-                            Spacer(Modifier.height(if (isTv) 6.dp else 4.dp))
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
+
+                            if (!useSplitLayout || updateInfo.forceUpdate) {
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(Color(0x1A38BDF8))
-                                        .border(1.dp, Color(0x3D38BDF8), RoundedCornerShape(6.dp))
-                                        .padding(
-                                            horizontal = if (isTv) 9.dp else 7.dp,
-                                            vertical = if (isTv) 3.dp else 2.dp,
-                                        ),
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(
+                                            if (updateInfo.forceUpdate) Color(0x28F59E0B)
+                                            else EditorialUpdatePalette.IconCircleBg,
+                                        )
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
                                 ) {
                                     Text(
-                                        text = "v${BuildConfig.VERSION_CODE} -> v${updateInfo.latestVersionCode}",
-                                        color = SnvColors.AccentCyan,
-                                        fontSize = labelSize,
+                                        text = if (updateInfo.forceUpdate) "Required" else "v${updateInfo.latestVersionCode}",
+                                        color = if (updateInfo.forceUpdate) Color(0xFFFBBF24) else EditorialUpdatePalette.TextSecondary,
+                                        fontSize = if (isTv) 12.sp else 11.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
                                     )
-                                }
-                                if (updateInfo.forceUpdate) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(Color(0x22F59E0B))
-                                            .border(1.dp, Color(0x4DF59E0B), RoundedCornerShape(6.dp))
-                                            .padding(
-                                                horizontal = if (isTv) 9.dp else 7.dp,
-                                                vertical = if (isTv) 3.dp else 2.dp,
-                                            ),
-                                    ) {
-                                        Text(
-                                            text = "Required",
-                                            color = SnvColors.WarnAmber,
-                                            fontSize = labelSize,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                        )
-                                    }
                                 }
                             }
                         }
-                    }
 
-                    Spacer(Modifier.height(if (isTv) 20.dp else if (isCompactH) 12.dp else 16.dp))
-                    HorizontalDivider(color = SnvColors.Divider)
-                    Spacer(Modifier.height(if (isTv) 18.dp else if (isCompactH) 10.dp else 14.dp))
+                        Spacer(Modifier.height(if (isTv) 20.dp else if (isCompactH) 12.dp else 16.dp))
 
-                    // SCROLLABLE MIDDLE BODY
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f, fill = false),
-                    ) {
-                        when (downloadState) {
-                            is OtaDownloadState.Downloading -> {
-                                val indeterminate = downloadState.progress < 0f || downloadState.totalBytes <= 0L
-                                val animatedFraction by animateFloatAsState(
-                                    targetValue = downloadState.progress.coerceIn(0f, 1f),
-                                    animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-                                    label = "otaProgressBar",
-                                )
-
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .focusRequester(downloadFocusTrapRequester)
-                                        .focusProperties {
-                                            left = FocusRequester.Cancel
-                                            right = FocusRequester.Cancel
-                                            up = FocusRequester.Cancel
-                                            down = FocusRequester.Cancel
-                                        }
-                                        .onPreviewKeyEvent { ev ->
-                                            val code = ev.nativeKeyEvent.keyCode
-                                            code == KeyEvent.KEYCODE_DPAD_LEFT ||
-                                                code == KeyEvent.KEYCODE_DPAD_RIGHT ||
-                                                code == KeyEvent.KEYCODE_DPAD_UP ||
-                                                code == KeyEvent.KEYCODE_DPAD_DOWN
-                                        }
-                                        .focusable()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(Color(0xFF0B0F17))
-                                        .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(14.dp))
-                                        .padding(horizontal = if (isTv) 20.dp else 16.dp, vertical = if (isTv) 20.dp else 16.dp),
-                                ) {
-                                    Text(
-                                        text = "${downloadState.percentage}% • ${downloadState.statusText}",
-                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                            color = SnvColors.TextPrimary,
-                                            fontSize = bodySize,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontFeatureSettings = "tnum",
-                                        ),
+                        // Center body across all 4 states
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false),
+                        ) {
+                            when (downloadState) {
+                                is OtaDownloadState.Downloading -> {
+                                    val indeterminate = downloadState.progress < 0f || downloadState.totalBytes <= 0L
+                                    val animatedFraction by animateFloatAsState(
+                                        targetValue = downloadState.progress.coerceIn(0f, 1f),
+                                        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                                        label = "otaProgressBar",
                                     )
 
-                                    Spacer(Modifier.height(if (isTv) 16.dp else 12.dp))
-
-                                    if (!indeterminate) {
-                                        LinearProgressIndicator(
-                                            progress = { animatedFraction },
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(if (isTv) 10.dp else 7.dp)
-                                                .clip(CircleShape),
-                                            color = SnvColors.AccentCyan,
-                                            trackColor = Color.White.copy(alpha = 0.12f),
-                                            strokeCap = StrokeCap.Round,
-                                        )
-                                    } else {
-                                        LinearProgressIndicator(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(if (isTv) 10.dp else 7.dp)
-                                                .clip(CircleShape),
-                                            color = SnvColors.AccentCyan,
-                                            trackColor = Color.White.copy(alpha = 0.12f),
-                                            strokeCap = StrokeCap.Round,
-                                        )
-                                    }
-
-                                    Spacer(Modifier.height(if (isTv) 12.dp else 10.dp))
-
-                                    Text(
-                                        text = "Downloading in-app. Please keep SNV TV open until the installer appears.",
-                                        style = MaterialTheme.typography.bodySmall.copy(
-                                            color = SnvColors.TextMuted,
-                                            fontSize = if (isTv) 15.sp else 12.sp,
-                                            lineHeight = if (isTv) 21.sp else 17.sp,
-                                        ),
-                                    )
-                                }
-                            }
-
-                            is OtaDownloadState.NeedsInstallPermission -> {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .verticalScroll(bodyScrollState)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(Color(0xFF0B0F17))
-                                        .border(1.dp, Color(0x3338BDF8), RoundedCornerShape(12.dp))
-                                        .padding(horizontal = if (isTv) 18.dp else 14.dp, vertical = if (isTv) 18.dp else 14.dp),
-                                ) {
-                                    Text(
-                                        text = "Permission required to install updates",
-                                        style = MaterialTheme.typography.titleSmall.copy(
-                                            color = SnvColors.TextPrimary,
-                                            fontSize = bodySize,
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                    )
-                                    Spacer(Modifier.height(8.dp))
-                                    Text(
-                                        text = "Allow SNV TV to install unknown apps in system settings, then return here to install automatically.",
-                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                            color = SnvColors.TextSecondary,
-                                            fontSize = if (isTv) 16.sp else 13.5.sp,
-                                            lineHeight = bodyLineHeight,
-                                        ),
-                                    )
-                                }
-                            }
-
-                            is OtaDownloadState.Installing -> {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .verticalScroll(bodyScrollState)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(Color(0xFF0B0F17))
-                                        .border(1.dp, Color(0x3834D399), RoundedCornerShape(12.dp))
-                                        .padding(horizontal = if (isTv) 18.dp else 14.dp, vertical = if (isTv) 18.dp else 14.dp),
-                                ) {
-                                    Text(
-                                        text = "Opening installer...",
-                                        style = MaterialTheme.typography.titleSmall.copy(
-                                            color = SnvColors.OkGreen,
-                                            fontSize = bodySize,
-                                            fontWeight = FontWeight.Bold,
-                                        ),
-                                    )
-                                    Spacer(Modifier.height(8.dp))
-                                    Text(
-                                        text = "Confirm the Android package prompt to install this update. Your playlists, favorites, and settings stay saved.",
-                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                            color = SnvColors.TextSecondary,
-                                            fontSize = if (isTv) 16.sp else 13.5.sp,
-                                            lineHeight = bodyLineHeight,
-                                        ),
-                                    )
-                                }
-                            }
-
-                            is OtaDownloadState.Error -> {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .verticalScroll(bodyScrollState)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(Color(0x16F43F5E))
-                                        .border(1.dp, Color(0x4DF43F5E), RoundedCornerShape(12.dp))
-                                        .padding(horizontal = if (isTv) 18.dp else 14.dp, vertical = if (isTv) 18.dp else 14.dp),
-                                ) {
-                                    Text(
-                                        text = downloadState.message,
-                                        style = MaterialTheme.typography.titleSmall.copy(
-                                            color = Color(0xFFFCA5A5),
-                                            fontSize = bodySize,
-                                            fontWeight = FontWeight.SemiBold,
-                                        ),
-                                    )
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(
-                                        text = "Select Retry to download the APK inside the app.",
-                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                            color = SnvColors.TextSecondary,
-                                            fontSize = if (isTv) 16.sp else 13.sp,
-                                            lineHeight = bodyLineHeight,
-                                        ),
-                                    )
-                                }
-                            }
-
-                            OtaDownloadState.Idle -> {
-                                val canScrollNotes = notesScrollState.maxValue > 0
-                                val notesMaxH = if (isTv) 240.dp else if (isCompactH) 120.dp else 190.dp
-                                Column(modifier = Modifier.fillMaxWidth()) {
-                                    Text(
-                                        text = "WHAT'S NEW",
-                                        color = SnvColors.TextMuted,
-                                        fontSize = labelSize,
-                                        fontWeight = FontWeight.SemiBold,
-                                        letterSpacing = 0.9.sp,
-                                    )
-                                    Spacer(Modifier.height(8.dp))
-                                    Box(
+                                    Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .heightIn(min = 52.dp, max = notesMaxH)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(Color(0xFF0B0F17))
-                                            .border(
-                                                width = if (notesFocused && isTv) 2.5.dp else 1.dp,
-                                                color = when {
-                                                    notesFocused && isTv -> SnvColors.AccentCyan
-                                                    notesFocused -> Color.White.copy(alpha = 0.36f)
-                                                    else -> Color(0x18FFFFFF)
-                                                },
-                                                shape = RoundedCornerShape(12.dp),
+                                            .focusRequester(downloadFocusTrapRequester)
+                                            .focusProperties {
+                                                left = FocusRequester.Cancel
+                                                right = FocusRequester.Cancel
+                                                up = FocusRequester.Cancel
+                                                down = FocusRequester.Cancel
+                                            }
+                                            .onPreviewKeyEvent { ev ->
+                                                val code = ev.nativeKeyEvent.keyCode
+                                                code == KeyEvent.KEYCODE_DPAD_LEFT ||
+                                                    code == KeyEvent.KEYCODE_DPAD_RIGHT ||
+                                                    code == KeyEvent.KEYCODE_DPAD_UP ||
+                                                    code == KeyEvent.KEYCODE_DPAD_DOWN
+                                            }
+                                            .focusable()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(EditorialUpdatePalette.InnerSurface)
+                                            .border(1.dp, EditorialUpdatePalette.CardBorder, RoundedCornerShape(14.dp))
+                                            .padding(horizontal = if (isTv) 20.dp else 16.dp, vertical = if (isTv) 20.dp else 16.dp),
+                                    ) {
+                                        Text(
+                                            text = "${downloadState.percentage}% • ${downloadState.statusText}",
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                color = EditorialUpdatePalette.TextPrimary,
+                                                fontSize = bodyFont,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontFeatureSettings = "tnum",
+                                            ),
+                                        )
+
+                                        Spacer(Modifier.height(if (isTv) 16.dp else 12.dp))
+
+                                        if (!indeterminate) {
+                                            LinearProgressIndicator(
+                                                progress = { animatedFraction },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(if (isTv) 9.dp else 6.dp)
+                                                    .clip(CircleShape),
+                                                color = EditorialUpdatePalette.PrimaryBtnBg,
+                                                trackColor = Color.White.copy(alpha = 0.14f),
+                                                strokeCap = StrokeCap.Round,
                                             )
+                                        } else {
+                                            LinearProgressIndicator(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(if (isTv) 9.dp else 6.dp)
+                                                    .clip(CircleShape),
+                                                color = EditorialUpdatePalette.PrimaryBtnBg,
+                                                trackColor = Color.White.copy(alpha = 0.14f),
+                                                strokeCap = StrokeCap.Round,
+                                            )
+                                        }
+
+                                        Spacer(Modifier.height(if (isTv) 12.dp else 10.dp))
+
+                                        Text(
+                                            text = "Keep SNV TV open. The installer will start automatically once ready.",
+                                            color = EditorialUpdatePalette.TextMuted,
+                                            fontSize = if (isTv) 15.sp else 12.sp,
+                                            lineHeight = if (isTv) 21.sp else 17.sp,
+                                        )
+                                    }
+                                }
+
+                                is OtaDownloadState.NeedsInstallPermission -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .verticalScroll(bodyScrollState)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(EditorialUpdatePalette.InnerSurface)
+                                            .border(1.dp, EditorialUpdatePalette.IconCircleBorder, RoundedCornerShape(14.dp))
+                                            .padding(horizontal = if (isTv) 18.dp else 15.dp, vertical = if (isTv) 18.dp else 15.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Security,
+                                                contentDescription = null,
+                                                tint = EditorialUpdatePalette.TextPrimary,
+                                                modifier = Modifier.size(if (isTv) 22.dp else 18.dp),
+                                            )
+                                            Text(
+                                                text = "Allow app installs",
+                                                color = EditorialUpdatePalette.TextPrimary,
+                                                fontSize = bodyFont,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                        Text(
+                                            text = "Enable unknown app installs for SNV TV in Settings, then return to complete the update automatically.",
+                                            color = EditorialUpdatePalette.TextSecondary,
+                                            fontSize = if (isTv) 16.sp else 13.sp,
+                                            lineHeight = bodyLine,
+                                        )
+                                    }
+                                }
+
+                                is OtaDownloadState.Installing -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .verticalScroll(bodyScrollState)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(EditorialUpdatePalette.SuccessTintBg)
+                                            .border(1.dp, EditorialUpdatePalette.SuccessTintBorder, RoundedCornerShape(14.dp))
+                                            .padding(horizontal = if (isTv) 18.dp else 15.dp, vertical = if (isTv) 18.dp else 15.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Download,
+                                                contentDescription = null,
+                                                tint = EditorialUpdatePalette.SuccessInk,
+                                                modifier = Modifier.size(if (isTv) 22.dp else 18.dp),
+                                            )
+                                            Text(
+                                                text = "Opening installer...",
+                                                color = EditorialUpdatePalette.SuccessInk,
+                                                fontSize = bodyFont,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                        }
+                                        Text(
+                                            text = "Confirm the Android prompt to finish updating. Your playlists, favorites, and settings stay saved.",
+                                            color = EditorialUpdatePalette.TextSecondary,
+                                            fontSize = if (isTv) 16.sp else 13.sp,
+                                            lineHeight = bodyLine,
+                                        )
+                                    }
+                                }
+
+                                is OtaDownloadState.Error -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .verticalScroll(bodyScrollState)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(EditorialUpdatePalette.ErrorTintBg)
+                                            .border(1.dp, EditorialUpdatePalette.ErrorTintBorder, RoundedCornerShape(14.dp))
+                                            .padding(horizontal = if (isTv) 18.dp else 15.dp, vertical = if (isTv) 18.dp else 15.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.ErrorOutline,
+                                                contentDescription = null,
+                                                tint = EditorialUpdatePalette.ErrorText,
+                                                modifier = Modifier.size(if (isTv) 22.dp else 18.dp),
+                                            )
+                                            Text(
+                                                text = downloadState.message,
+                                                color = EditorialUpdatePalette.ErrorText,
+                                                fontSize = bodyFont,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                        Text(
+                                            text = "Please verify your network connection and select Retry.",
+                                            color = EditorialUpdatePalette.TextSecondary,
+                                            fontSize = if (isTv) 16.sp else 13.sp,
+                                            lineHeight = bodyLine,
+                                        )
+                                    }
+                                }
+
+                                OtaDownloadState.Idle -> {
+                                    val canScrollNotes = notesScrollState.maxValue > 0
+                                    val notesMaxH = if (isTv) 240.dp else if (isCompactH) 130.dp else 210.dp
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = notesMaxH)
                                             .then(
                                                 if (canScrollNotes) {
                                                     Modifier
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .border(
+                                                            width = if (notesFocused && isTv) 1.5.dp else 0.dp,
+                                                            color = if (notesFocused && isTv) Color.White.copy(alpha = 0.45f) else Color.Transparent,
+                                                            shape = RoundedCornerShape(12.dp),
+                                                        )
                                                         .focusRequester(notesRequester)
                                                         .focusProperties {
                                                             left = FocusRequester.Cancel
@@ -595,76 +607,114 @@ fun OtaUpdateDialog(
                                                     Modifier
                                                 },
                                             )
-                                            .verticalScroll(notesScrollState)
-                                            .padding(horizontal = if (isTv) 18.dp else 14.dp, vertical = if (isTv) 16.dp else 12.dp),
+                                            .verticalScroll(notesScrollState),
+                                        verticalArrangement = Arrangement.spacedBy(if (isTv) 16.dp else 13.dp),
                                     ) {
-                                        Text(
-                                            text = updateInfo.notes,
-                                            style = MaterialTheme.typography.bodyMedium.copy(
-                                                color = SnvColors.TextSecondary,
-                                                fontSize = bodySize,
-                                                lineHeight = bodyLineHeight,
-                                            ),
-                                        )
+                                        highlights.forEach { item ->
+                                            ReleaseHighlightRow(
+                                                highlight = item,
+                                                isTv = isTv,
+                                                titleFont = bodyFont,
+                                                detailFont = if (isTv) 15.5.sp else 12.5.sp,
+                                                detailLine = if (isTv) 21.sp else 18.sp,
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    // PINNED ACTION FOOTER (Hidden/replaced cleanly during Downloading state)
-                    if (!isDownloading) {
-                        Spacer(Modifier.height(if (isTv) 24.dp else if (isCompactH) 14.dp else 20.dp))
+                        // Pinned action footer (replaced cleanly during Downloading state)
+                        if (!isDownloading) {
+                            Spacer(Modifier.height(if (isTv) 26.dp else if (isCompactH) 14.dp else 22.dp))
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = if (isNarrowW) {
-                                Arrangement.spacedBy(10.dp)
-                            } else {
-                                Arrangement.spacedBy(12.dp, Alignment.End)
-                            },
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            val upTarget = if (notesScrollState.maxValue > 0 && downloadState is OtaDownloadState.Idle) {
-                                notesRequester
-                            } else {
-                                null
-                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(if (isTv) 12.dp else 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                val upTarget = if (notesScrollState.maxValue > 0 && downloadState is OtaDownloadState.Idle) {
+                                    notesRequester
+                                } else {
+                                    null
+                                }
 
-                            if (canDismiss) {
-                                SecondaryDialogAction(
-                                    label = "Later",
+                                if (canDismiss) {
+                                    EditorialSecondaryButton(
+                                        label = "Later",
+                                        isTv = isTv,
+                                        requester = secondaryRequester,
+                                        rightRequester = primaryRequester,
+                                        upRequester = upTarget,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = onDismissForSession,
+                                    )
+                                }
+
+                                val primaryLabel = when {
+                                    isError -> "Retry"
+                                    needsPermission -> "Open Settings"
+                                    isInstalling -> "Install Now"
+                                    else -> "Update Now"
+                                }
+                                val primaryAction: () -> Unit = when {
+                                    isError -> onRetry
+                                    needsPermission -> onOpenSettings
+                                    isInstalling -> onResumePermissionCheck
+                                    else -> onUpdateNow
+                                }
+                                EditorialPrimaryButton(
+                                    label = primaryLabel,
                                     isTv = isTv,
-                                    requester = secondaryRequester,
-                                    rightRequester = primaryRequester,
+                                    requester = primaryRequester,
+                                    leftRequester = if (canDismiss) secondaryRequester else null,
                                     upRequester = upTarget,
-                                    modifier = if (isNarrowW) Modifier.weight(1f) else Modifier,
-                                    onClick = onDismissForSession,
+                                    modifier = Modifier.weight(if (canDismiss && !isNarrowW) 1.15f else 1f),
+                                    onClick = primaryAction,
                                 )
                             }
-
-                            val primaryLabel = when {
-                                isError -> "Retry"
-                                needsPermission -> "Open Settings"
-                                isInstalling -> "Install Now"
-                                else -> "Update Now"
-                            }
-                            val primaryAction: () -> Unit = when {
-                                isError -> onRetry
-                                needsPermission -> onOpenSettings
-                                isInstalling -> onResumePermissionCheck
-                                else -> onUpdateNow
-                            }
-                            PrimaryDialogAction(
-                                label = primaryLabel,
-                                isTv = isTv,
-                                requester = primaryRequester,
-                                leftRequester = if (canDismiss) secondaryRequester else null,
-                                upRequester = upTarget,
-                                modifier = if (isNarrowW) Modifier.weight(1f) else Modifier,
-                                onClick = primaryAction,
-                            )
                         }
+                    }
+                }
+
+                if (useSplitLayout) {
+                    // Wide / TV / Tablet / Desktop: True Editorial 2-Column Split Layout
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min)
+                            .padding(if (isTv) 14.dp else 12.dp),
+                    ) {
+                        EditorialBrandPanel(
+                            installedVersion = BuildConfig.VERSION_CODE,
+                            latestVersion = updateInfo.latestVersionCode,
+                            isDownloading = isDownloading,
+                            downloadPercent = if (downloadState is OtaDownloadState.Downloading) downloadState.percentage else -1,
+                            isTv = isTv,
+                            modifier = Modifier
+                                .weight(0.38f)
+                                .fillMaxHeight()
+                                .heightIn(min = if (isTv) 320.dp else 270.dp),
+                        )
+
+                        contentColumn(
+                            Modifier.weight(0.62f),
+                        )
+                    }
+                } else {
+                    // Mobile Portrait: Compact Editorial Studio Header + Release Highlights + Bottom CTAs
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                    ) {
+                        EditorialBrandBanner(
+                            installedVersion = BuildConfig.VERSION_CODE,
+                            latestVersion = updateInfo.latestVersionCode,
+                            isDownloading = isDownloading,
+                            downloadPercent = if (downloadState is OtaDownloadState.Downloading) downloadState.percentage else -1,
+                        )
+                        contentColumn(Modifier.fillMaxWidth())
                     }
                 }
             }
@@ -672,9 +722,267 @@ fun OtaUpdateDialog(
     }
 }
 
+@Composable
+private fun EditorialBrandPanel(
+    installedVersion: Int,
+    latestVersion: Int,
+    isDownloading: Boolean,
+    downloadPercent: Int,
+    isTv: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(if (isTv) 16.dp else 14.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(EditorialUpdatePalette.ArtBase)
+            .border(1.dp, EditorialUpdatePalette.ArtBorder, shape),
+    ) {
+        StudioWaveArtworkCanvas(modifier = Modifier.fillMaxSize())
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(if (isTv) 22.dp else 18.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Text(
+                    text = "SNV",
+                    color = EditorialUpdatePalette.TextPrimary,
+                    fontSize = if (isTv) 22.sp else 18.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.5).sp,
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(EditorialUpdatePalette.SnvBrandAccent)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = "TV",
+                        color = Color.White,
+                        fontSize = if (isTv) 11.sp else 10.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 1.sp,
+                    )
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = if (isDownloading && downloadPercent >= 0) "$downloadPercent%" else "v$latestVersion",
+                    color = EditorialUpdatePalette.TextPrimary,
+                    fontSize = if (isTv) 32.sp else 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.6).sp,
+                )
+                Text(
+                    text = if (isDownloading) {
+                        "Downloading package"
+                    } else {
+                        "Upgrading from v$installedVersion"
+                    },
+                    color = EditorialUpdatePalette.TextPrimary.copy(alpha = 0.72f),
+                    fontSize = if (isTv) 14.sp else 12.sp,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditorialBrandBanner(
+    installedVersion: Int,
+    latestVersion: Int,
+    isDownloading: Boolean,
+    downloadPercent: Int,
+) {
+    val shape = RoundedCornerShape(14.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(92.dp)
+            .clip(shape)
+            .background(EditorialUpdatePalette.ArtBase)
+            .border(1.dp, EditorialUpdatePalette.ArtBorder, shape),
+    ) {
+        StudioWaveArtworkCanvas(modifier = Modifier.fillMaxSize())
+
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Text(
+                    text = "SNV",
+                    color = EditorialUpdatePalette.TextPrimary,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = (-0.4).sp,
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(EditorialUpdatePalette.SnvBrandAccent)
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = "TV",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 1.sp,
+                    )
+                }
+            }
+
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    text = if (isDownloading && downloadPercent >= 0) "$downloadPercent%" else "Release v$latestVersion",
+                    color = EditorialUpdatePalette.TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "Current v$installedVersion",
+                    color = EditorialUpdatePalette.TextPrimary.copy(alpha = 0.68f),
+                    fontSize = 11.5.sp,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Custom editorial mesh + broadcast light rings on deep studio obsidian canvas.
+ * Styled cleanly like a flagship media product release card (no generic neon gradients).
+ */
+@Composable
+private fun StudioWaveArtworkCanvas(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+
+        // Deep studio base
+        drawRect(EditorialUpdatePalette.ArtBase)
+
+        // Warm broadcast crimson key-light bloom (Netflix / JioTV editorial tone)
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    EditorialUpdatePalette.SnvBrandAccent.copy(alpha = 0.56f),
+                    EditorialUpdatePalette.SnvMagentaWarm.copy(alpha = 0.28f),
+                    Color.Transparent,
+                ),
+                center = Offset(w * 0.28f, h * 0.58f),
+                radius = size.maxDimension * 0.72f,
+            ),
+        )
+
+        // Soft upper studio amber-coral secondary highlight for multi-stop warmth
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    Color(0x66FF6B4A),
+                    EditorialUpdatePalette.SnvMagentaWarm.copy(alpha = 0.16f),
+                    Color.Transparent,
+                ),
+                center = Offset(w * 0.78f, h * 0.26f),
+                radius = size.maxDimension * 0.58f,
+            ),
+        )
+
+        // Subtle dark vignette at edges so foreground brand typography stays razor crisp
+        drawRect(
+            brush = Brush.verticalGradient(
+                0.0f to Color(0x40000000),
+                0.5f to Color.Transparent,
+                1.0f to Color(0xC80A0A0C),
+            ),
+        )
+
+        // Architectural broadcast signal rings in ultra-low contrast hairline stroke
+        val center = Offset(w * 0.62f, h * 0.54f)
+        val radii = listOf(0.24f, 0.42f, 0.62f)
+        radii.forEachIndexed { index, factor ->
+            drawCircle(
+                color = Color.White.copy(alpha = 0.085f - index * 0.02f),
+                radius = size.minDimension * factor,
+                center = center,
+                style = Stroke(width = 1.dp.toPx()),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReleaseHighlightRow(
+    highlight: ReleaseHighlight,
+    isTv: Boolean,
+    titleFont: androidx.compose.ui.unit.TextUnit,
+    detailFont: androidx.compose.ui.unit.TextUnit,
+    detailLine: androidx.compose.ui.unit.TextUnit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(if (isTv) 14.dp else 12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(top = 2.dp)
+                .size(if (isTv) 34.dp else 28.dp)
+                .clip(CircleShape)
+                .background(EditorialUpdatePalette.IconCircleBg)
+                .border(1.dp, EditorialUpdatePalette.IconCircleBorder, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = highlight.icon,
+                contentDescription = null,
+                tint = EditorialUpdatePalette.TextPrimary.copy(alpha = 0.88f),
+                modifier = Modifier.size(if (isTv) 18.dp else 15.dp),
+            )
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = highlight.title,
+                color = EditorialUpdatePalette.TextPrimary,
+                fontSize = titleFont,
+                fontWeight = FontWeight.SemiBold,
+                lineHeight = detailLine,
+            )
+            if (!highlight.detail.isNullOrBlank()) {
+                Text(
+                    text = highlight.detail,
+                    color = EditorialUpdatePalette.TextSecondary,
+                    fontSize = detailFont,
+                    lineHeight = detailLine,
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun PrimaryDialogAction(
+private fun EditorialPrimaryButton(
     label: String,
     isTv: Boolean,
     requester: FocusRequester,
@@ -689,12 +997,12 @@ private fun PrimaryDialogAction(
 
     val scale by animateFloatAsState(
         targetValue = when {
-            isFocused -> if (isTv) 1.05f else 1.03f
-            isHovered -> 1.02f
+            isFocused -> if (isTv) 1.04f else 1.02f
+            isHovered -> 1.015f
             else -> 1f
         },
         animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
-        label = "primaryBtnScale",
+        label = "editorialPrimaryScale",
     )
 
     val shape = RoundedCornerShape(if (isTv) 12.dp else 10.dp)
@@ -709,13 +1017,16 @@ private fun PrimaryDialogAction(
             }
             .clip(shape)
             .background(
-                if (isHovered || isFocused) Color(0xFF56CCFC) else SnvColors.AccentCyan,
+                if (isHovered || isFocused) EditorialUpdatePalette.PrimaryBtnHover
+                else EditorialUpdatePalette.PrimaryBtnBg,
             )
             .then(
                 if (isFocused) {
-                    Modifier
-                        .border(if (isTv) 3.5.dp else 2.dp, Color(0x99FFFFFF), shape)
-                        .border(if (isTv) 2.dp else 1.5.dp, Color.White, shape)
+                    Modifier.border(
+                        width = if (isTv) 2.5.dp else 1.5.dp,
+                        color = EditorialUpdatePalette.SnvBrandAccent,
+                        shape = shape,
+                    )
                 } else {
                     Modifier
                 },
@@ -762,13 +1073,13 @@ private fun PrimaryDialogAction(
                 onClick = onClick,
             )
             .padding(
-                horizontal = if (isTv) 26.dp else 20.dp,
+                horizontal = if (isTv) 22.dp else 16.dp,
                 vertical = if (isTv) 12.dp else 10.dp,
             ),
     ) {
         Text(
             text = label,
-            color = Color(0xFF041019),
+            color = EditorialUpdatePalette.PrimaryBtnInk,
             fontSize = if (isTv) 16.5.sp else 14.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 1,
@@ -779,7 +1090,7 @@ private fun PrimaryDialogAction(
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun SecondaryDialogAction(
+private fun EditorialSecondaryButton(
     label: String,
     isTv: Boolean,
     requester: FocusRequester,
@@ -794,12 +1105,12 @@ private fun SecondaryDialogAction(
 
     val scale by animateFloatAsState(
         targetValue = when {
-            isFocused -> if (isTv) 1.05f else 1.03f
-            isHovered -> 1.02f
+            isFocused -> if (isTv) 1.04f else 1.02f
+            isHovered -> 1.015f
             else -> 1f
         },
         animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
-        label = "secondaryBtnScale",
+        label = "editorialSecondaryScale",
     )
 
     val shape = RoundedCornerShape(if (isTv) 12.dp else 10.dp)
@@ -814,19 +1125,12 @@ private fun SecondaryDialogAction(
             }
             .clip(shape)
             .background(
-                when {
-                    isFocused -> Color.White.copy(alpha = 0.14f)
-                    isHovered -> Color.White.copy(alpha = 0.11f)
-                    else -> Color.White.copy(alpha = 0.06f)
-                },
+                if (isHovered || isFocused) EditorialUpdatePalette.SecondaryBtnHover
+                else EditorialUpdatePalette.SecondaryBtnBg,
             )
             .border(
                 width = if (isFocused) (if (isTv) 2.5.dp else 1.8.dp) else 1.dp,
-                color = when {
-                    isFocused -> SnvColors.AccentCyan
-                    isHovered -> Color.White.copy(alpha = 0.42f)
-                    else -> SnvColors.BorderStrong
-                },
+                color = if (isFocused) EditorialUpdatePalette.TextPrimary else EditorialUpdatePalette.SecondaryBtnBorder,
                 shape = shape,
             )
             .pointerHoverIcon(PointerIcon.Hand)
@@ -871,18 +1175,89 @@ private fun SecondaryDialogAction(
                 onClick = onClick,
             )
             .padding(
-                horizontal = if (isTv) 24.dp else 18.dp,
+                horizontal = if (isTv) 20.dp else 14.dp,
                 vertical = if (isTv) 12.dp else 10.dp,
             ),
     ) {
         Text(
             text = label,
-            color = if (isFocused || isHovered) SnvColors.TextPrimary else SnvColors.TextSecondary,
+            color = EditorialUpdatePalette.TextPrimary.copy(alpha = if (isFocused || isHovered) 1f else 0.88f),
             fontSize = if (isTv) 16.5.sp else 14.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+    }
+}
+
+private fun parseReleaseHighlights(rawNotes: String): List<ReleaseHighlight> {
+    val lines = rawNotes
+        .lines()
+        .map { line ->
+            line.trim()
+                .removePrefix("•")
+                .removePrefix("-")
+                .removePrefix("*")
+                .trim()
+        }
+        .filter { it.isNotEmpty() }
+
+    val icons = listOf(
+        Icons.Outlined.Bolt,
+        Icons.Outlined.Tv,
+        Icons.Outlined.VerifiedUser,
+        Icons.Outlined.CheckCircle,
+    )
+
+    if (lines.isEmpty()) {
+        return listOf(
+            ReleaseHighlight(
+                icon = Icons.Outlined.Bolt,
+                title = "Performance & stability update",
+                detail = "Faster channel zapping and smoother Media3 live playback.",
+            ),
+            ReleaseHighlight(
+                icon = Icons.Outlined.VerifiedUser,
+                title = "Seamless upgrade",
+                detail = "Your playlists, favorites, and settings stay saved.",
+            ),
+        )
+    }
+
+    val parsed = lines.mapIndexed { idx, line ->
+        val splitIndex = line.indexOf(':').takeIf { it in 3..42 }
+        if (splitIndex != null) {
+            val head = line.substring(0, splitIndex).trim()
+            val tail = line.substring(splitIndex + 1).trim().ifEmpty { null }
+            ReleaseHighlight(
+                icon = icons[idx % icons.size],
+                title = head,
+                detail = tail,
+            )
+        } else {
+            ReleaseHighlight(
+                icon = icons[idx % icons.size],
+                title = line,
+                detail = null,
+            )
+        }
+    }
+
+    return if (parsed.size == 1 && parsed.first().detail == null) {
+        listOf(
+            ReleaseHighlight(
+                icon = Icons.Outlined.Bolt,
+                title = "What's improved",
+                detail = parsed.first().title,
+            ),
+            ReleaseHighlight(
+                icon = Icons.Outlined.VerifiedUser,
+                title = "Zero setup required",
+                detail = "Your saved channels, favorites, and custom servers remain intact.",
+            ),
+        )
+    } else {
+        parsed
     }
 }
 

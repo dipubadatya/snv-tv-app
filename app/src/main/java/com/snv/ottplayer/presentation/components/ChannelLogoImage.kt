@@ -416,7 +416,7 @@ fun Modifier.tvFocusable(
         .then(
             if (focused) {
                 Modifier
-                    .border(width = 3.5.dp, color = Color(0x6638BDF8), shape = shape)
+                    .border(width = 3.5.dp, color = Color(0x45FFFFFF), shape = shape)
                     .border(width = 2.dp, color = focusedBorderColor, shape = shape)
             } else {
                 Modifier
