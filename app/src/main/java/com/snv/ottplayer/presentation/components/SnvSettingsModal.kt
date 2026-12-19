@@ -79,6 +79,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MailOutline
@@ -133,6 +134,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.snv.ottplayer.domain.model.Channel
 import com.snv.ottplayer.domain.model.PlayerConfig
 import com.snv.ottplayer.domain.model.PlayerEngineKind
+import com.snv.ottplayer.domain.model.PlaylistProvider
 import com.snv.ottplayer.domain.model.ProviderType
 import com.snv.ottplayer.domain.model.VideoResizeMode
 import com.snv.ottplayer.presentation.player.HomeUiState
@@ -281,6 +283,15 @@ fun SnvSettingsModal(
     onUnlockWithCode: ((String) -> Boolean)? = null,
     onLockAccess: (() -> Unit)? = null,
     onSelectProvider: (String) -> Unit,
+    onUpdateProvider: (
+        providerId: String,
+        name: String,
+        url: String?,
+        epgUrl: String?,
+        username: String?,
+        password: String?,
+        macAddress: String?,
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
     onDeleteProvider: (String) -> Unit = {},
     onRefreshChannelsAndGuide: () -> Unit,
     onRefreshEpgGuide: () -> Unit,
@@ -297,6 +308,8 @@ fun SnvSettingsModal(
 ) {
     var section by remember(initialSection) { mutableStateOf(initialSection) }
     var addSourceDialogOpen by remember { mutableStateOf(false) }
+    var editingProvider by remember { mutableStateOf<PlaylistProvider?>(null) }
+    var deletingProvider by remember { mutableStateOf<PlaylistProvider?>(null) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var helpTitle by remember(initialSection) { mutableStateOf(initialSection.helpTitle) }
     var helpBody by remember(initialSection) { mutableStateOf(initialSection.helpBody) }
@@ -630,7 +643,8 @@ fun SnvSettingsModal(
                                                 onUnlockWithCode = onUnlockWithCode,
                                                 onLockAccess = onLockAccess,
                                                 onSelectProvider = onSelectProvider,
-                                                onDeleteProvider = onDeleteProvider,
+                                                onRequestEditProvider = { editingProvider = it },
+                                                onRequestDeleteProvider = { deletingProvider = it },
                                                 onOpenAddSource = { addSourceDialogOpen = true },
                                                 onRefreshEpgGuide = onRefreshEpgGuide,
                                                 onSetResizeMode = onSetResizeMode,
@@ -752,7 +766,8 @@ fun SnvSettingsModal(
                                         onUnlockWithCode = onUnlockWithCode,
                                         onLockAccess = onLockAccess,
                                         onSelectProvider = onSelectProvider,
-                                        onDeleteProvider = onDeleteProvider,
+                                        onRequestEditProvider = { editingProvider = it },
+                                        onRequestDeleteProvider = { deletingProvider = it },
                                         onOpenAddSource = { addSourceDialogOpen = true },
                                         onRefreshEpgGuide = onRefreshEpgGuide,
                                         onSetResizeMode = onSetResizeMode,
@@ -798,6 +813,36 @@ fun SnvSettingsModal(
             },
             onDismiss = { addSourceDialogOpen = false },
         )
+    }
+
+    editingProvider?.let { target ->
+        if (!target.isRemoteManaged()) {
+            SnvEditSourceModal(
+                provider = target,
+                onSave = { name, url, epgUrl, user, pass, mac ->
+                    onUpdateProvider(target.id, name, url, epgUrl, user, pass, mac)
+                    editingProvider = null
+                },
+                onDelete = {
+                    onDeleteProvider(target.id)
+                    editingProvider = null
+                },
+                onDismiss = { editingProvider = null },
+            )
+        }
+    }
+
+    deletingProvider?.let { target ->
+        if (!target.isRemoteManaged()) {
+            SnvDeleteSourceConfirmDialog(
+                providerName = target.name,
+                onConfirm = {
+                    onDeleteProvider(target.id)
+                    deletingProvider = null
+                },
+                onDismiss = { deletingProvider = null },
+            )
+        }
     }
 }
 
@@ -1627,7 +1672,8 @@ private fun AnimatedSettingsPane(
     onUnlockWithCode: ((String) -> Boolean)?,
     onLockAccess: (() -> Unit)?,
     onSelectProvider: (String) -> Unit,
-    onDeleteProvider: (String) -> Unit,
+    onRequestEditProvider: (PlaylistProvider) -> Unit,
+    onRequestDeleteProvider: (PlaylistProvider) -> Unit,
     onOpenAddSource: () -> Unit,
     onRefreshEpgGuide: () -> Unit,
     onSetResizeMode: (VideoResizeMode) -> Unit,
@@ -1964,8 +2010,13 @@ private fun AnimatedSettingsPane(
                                     sub = subLine,
                                     ok = isOnline || st?.online == null,
                                     locked = false,
+                                    onEdit = if (!isManaged) {
+                                        { onRequestEditProvider(p) }
+                                    } else {
+                                        null
+                                    },
                                     onDelete = if (!isManaged) {
-                                        { onDeleteProvider(p.id) }
+                                        { onRequestDeleteProvider(p) }
                                     } else {
                                         null
                                     },
@@ -2330,6 +2381,7 @@ private fun SourceRadioRow(
     ok: Boolean,
     locked: Boolean,
     badgeTag: String? = null,
+    onEdit: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
     onSelect: () -> Unit,
 ) {
@@ -2408,6 +2460,25 @@ private fun SourceRadioRow(
                     fontSize = 12.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        if (onEdit != null) {
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) ActiveDarkInk.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.06f))
+                    .tvFocusable(shape = CircleShape)
+                    .clickable(onClick = onEdit),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Edit,
+                    contentDescription = "Edit $name",
+                    tint = subColor,
+                    modifier = Modifier.size(15.dp),
                 )
             }
         }
@@ -2866,5 +2937,461 @@ fun SnvAddSourceModal(
             }
         }
     }
+    }
+}
+
+@Composable
+fun SnvEditSourceModal(
+    provider: PlaylistProvider,
+    onSave: (
+        name: String,
+        url: String?,
+        epgUrl: String?,
+        username: String?,
+        password: String?,
+        macAddress: String?,
+    ) -> Unit,
+    onDelete: (() -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
+    if (provider.isRemoteManaged()) {
+        LaunchedEffect(provider.id) { onDismiss() }
+        return
+    }
+
+    var name by remember(provider.id) { mutableStateOf(provider.name) }
+    var url by remember(provider.id) { mutableStateOf(provider.url) }
+    var epg by remember(provider.id) { mutableStateOf(provider.epgUrl.orEmpty()) }
+    var user by remember(provider.id) { mutableStateOf(provider.username.orEmpty()) }
+    var pass by remember(provider.id) { mutableStateOf(provider.password.orEmpty()) }
+    var mac by remember(provider.id) { mutableStateOf(provider.macAddress.orEmpty()) }
+    var confirmDelete by remember(provider.id) { mutableStateOf(false) }
+
+    val nameRequester = remember { FocusRequester() }
+    LaunchedEffect(provider.id) {
+        delay(50L)
+        runCatching { nameRequester.requestFocus() }
+    }
+
+    val typeBadge = when (provider.type) {
+        ProviderType.XTREAM_CODES -> "XTREAM"
+        ProviderType.STALKER_PORTAL -> "STALKER"
+        ProviderType.M3U_TEXT -> "LOCAL"
+        ProviderType.M3U_URL -> "M3U"
+    }
+    val canSave = name.isNotBlank() &&
+        (provider.type == ProviderType.M3U_TEXT || url.isNotBlank()) &&
+        (provider.type != ProviderType.XTREAM_CODES || user.isNotBlank())
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        BackHandler { onDismiss() }
+        val windowProvider = androidx.compose.ui.platform.LocalView.current.parent as? DialogWindowProvider
+        SideEffect {
+            val win = windowProvider?.window ?: return@SideEffect
+            runCatching {
+                WindowCompat.setDecorFitsSystemWindows(win, false)
+                WindowCompat.getInsetsController(win, win.decorView).apply {
+                    isAppearanceLightStatusBars = false
+                    isAppearanceLightNavigationBars = false
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.56f))
+                .systemBarsPadding()
+                .imePadding()
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type == KeyEventType.KeyDown && (ev.key == Key.Escape || ev.key == Key.Back)) {
+                        onDismiss()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                )
+                .padding(16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                color = PanelGlassBg,
+                shape = RoundedCornerShape(22.dp),
+                border = BorderStroke(1.dp, PanelBorderColor),
+                modifier = Modifier
+                    .widthIn(max = 460.dp)
+                    .fillMaxWidth()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Edit custom playlist",
+                                color = Color.White,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(Color.White.copy(alpha = 0.10f))
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = typeBadge,
+                                    color = SnvColors.AccentCyan,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .border(1.dp, PanelBorderColor, CircleShape)
+                                .tvFocusable(shape = CircleShape)
+                                .clickable(onClick = onDismiss),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Close",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+
+                    val fieldColors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = Color.White.copy(alpha = 0.65f),
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.14f),
+                        focusedLabelColor = Color.White.copy(alpha = 0.80f),
+                        unfocusedLabelColor = Color.White.copy(alpha = 0.48f),
+                    )
+
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("Server name") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(nameRequester),
+                    )
+
+                    when (provider.type) {
+                        ProviderType.M3U_URL -> {
+                            OutlinedTextField(
+                                value = url,
+                                onValueChange = { url = it },
+                                label = { Text("Server / M3U URL") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = epg,
+                                onValueChange = { epg = it },
+                                label = { Text("Optional XMLTV EPG URL") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        ProviderType.XTREAM_CODES -> {
+                            OutlinedTextField(
+                                value = url,
+                                onValueChange = { url = it },
+                                label = { Text("Server URL") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = user,
+                                onValueChange = { user = it },
+                                label = { Text("Username") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = pass,
+                                onValueChange = { pass = it },
+                                label = { Text("Password") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        ProviderType.STALKER_PORTAL -> {
+                            OutlinedTextField(
+                                value = url,
+                                onValueChange = { url = it },
+                                label = { Text("Portal URL") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                value = mac,
+                                onValueChange = { mac = it },
+                                label = { Text("MAC address (optional)") },
+                                singleLine = true,
+                                colors = fieldColors,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        ProviderType.M3U_TEXT -> {
+                            Text(
+                                text = "Local imported playlist. Rename the server above or remove it below.",
+                                color = Color.White.copy(alpha = 0.56f),
+                                fontSize = 12.5.sp,
+                                lineHeight = 18.sp,
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (onDelete != null) {
+                            Box(
+                                modifier = Modifier
+                                    .height(40.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        if (confirmDelete) Color(0xFFDC2626) else Color(0x24F43F5E),
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (confirmDelete) Color(0xFFEF4444) else Color(0x52F43F5E),
+                                        RoundedCornerShape(12.dp),
+                                    )
+                                    .tvFocusable(shape = RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        if (confirmDelete) {
+                                            onDelete()
+                                        } else {
+                                            confirmDelete = true
+                                        }
+                                    }
+                                    .padding(horizontal = 14.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (confirmDelete) "Confirm Delete" else "Delete",
+                                    color = if (confirmDelete) Color.White else Color(0xFFFCA5A5),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        } else {
+                            Spacer(Modifier.width(1.dp))
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .height(40.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.White.copy(alpha = 0.08f))
+                                    .tvFocusable(shape = RoundedCornerShape(12.dp))
+                                    .clickable(onClick = onDismiss)
+                                    .padding(horizontal = 14.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "Cancel",
+                                    color = Color.White.copy(alpha = 0.84f),
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .height(40.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (canSave) Color.White else Color.White.copy(alpha = 0.42f))
+                                    .tvFocusable(shape = RoundedCornerShape(12.dp))
+                                    .clickable(enabled = canSave) {
+                                        onSave(
+                                            name.trim(),
+                                            if (provider.type == ProviderType.M3U_TEXT) null else url.trim(),
+                                            if (provider.type == ProviderType.M3U_URL) epg.trim() else null,
+                                            if (provider.type == ProviderType.XTREAM_CODES) user.trim() else null,
+                                            if (provider.type == ProviderType.XTREAM_CODES) pass.trim() else null,
+                                            if (provider.type == ProviderType.STALKER_PORTAL) mac.trim() else null,
+                                        )
+                                    }
+                                    .padding(horizontal = 18.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "Save",
+                                    color = SnvColors.ActivePillText,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SnvDeleteSourceConfirmDialog(
+    providerName: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val cancelRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(40L)
+        runCatching { cancelRequester.requestFocus() }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
+    ) {
+        BackHandler { onDismiss() }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.58f))
+                .systemBarsPadding()
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type == KeyEventType.KeyDown && (ev.key == Key.Escape || ev.key == Key.Back)) {
+                        onDismiss()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                )
+                .padding(16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Surface(
+                color = PanelGlassBg,
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, PanelBorderColor),
+                modifier = Modifier
+                    .widthIn(max = 400.dp)
+                    .fillMaxWidth()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    ),
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = "Delete custom playlist?",
+                        color = Color.White,
+                        fontSize = 16.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "\"$providerName\" and its channels will be removed. Default servers are not affected.",
+                        color = Color.White.copy(alpha = 0.68f),
+                        fontSize = 13.5.sp,
+                        lineHeight = 19.sp,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .focusRequester(cancelRequester)
+                                .tvFocusable(shape = RoundedCornerShape(10.dp))
+                                .clickable(onClick = onDismiss)
+                                .padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Cancel",
+                                color = Color.White.copy(alpha = 0.88f),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFFDC2626))
+                                .tvFocusable(shape = RoundedCornerShape(10.dp))
+                                .clickable(onClick = onConfirm)
+                                .padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Delete",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }

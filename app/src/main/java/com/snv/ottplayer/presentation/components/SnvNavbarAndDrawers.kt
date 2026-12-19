@@ -49,6 +49,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -69,6 +70,8 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChildCare
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CompassCalibration
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.GridView
@@ -191,6 +194,16 @@ fun SnvTopNavbar(
     providerStatuses: Map<String, ProviderSyncStatus> = emptyMap(),
     totalChannelsCount: Int,
     onSelectProvider: (String) -> Unit,
+    onUpdateProvider: (
+        providerId: String,
+        name: String,
+        url: String?,
+        epgUrl: String?,
+        username: String?,
+        password: String?,
+        macAddress: String?,
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+    onDeleteProvider: (String) -> Unit = {},
     onRefreshPlaylist: () -> Unit,
     onOpenAddSource: () -> Unit,
     isSyncing: Boolean,
@@ -232,15 +245,8 @@ fun SnvTopNavbar(
     val activeProvider = if (isAllServers) null else providers.firstOrNull { it.id == selectedProviderId } ?: providers.firstOrNull()
     val shortProviderLabel = remember(activeProvider, isAllServers) {
         when {
-            isAllServers -> "ALL"
-            else -> {
-                val raw = activeProvider?.id?.trim().orEmpty()
-                when {
-                    raw.isEmpty() -> "Sources"
-                    raw.length > 14 -> raw.take(13) + "…"
-                    else -> raw
-                }
-            }
+            isAllServers -> "All Servers"
+            else -> activeProvider?.name?.trim()?.takeIf { it.isNotEmpty() } ?: "Sources"
         }
     }
 
@@ -342,7 +348,7 @@ fun SnvTopNavbar(
                                 modifier = Modifier.padding(bottom = 1.dp),
                             )
                         }
-                    } else {
+                    } else if (!showBrandMark) {
                         Text(
                             text = formatClockIST(nowMs),
                             color = CinemaChromePalette.TextSecondary,
@@ -407,13 +413,14 @@ fun SnvTopNavbar(
                 // RIGHT: Server selector | Category button (wide) | Search | Settings icon
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (showFullMeta) 6.dp else 8.dp),
                 ) {
                     // Server selector pill
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
+                            .widthIn(max = if (isWideScreen) 188.dp else 156.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(Color.White.copy(alpha = 0.05f))
                             .border(1.dp, CinemaChromePalette.Hairline, RoundedCornerShape(8.dp))
@@ -439,6 +446,8 @@ fun SnvTopNavbar(
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                         Icon(
                             imageVector = Icons.Filled.ExpandMore,
@@ -477,13 +486,15 @@ fun SnvTopNavbar(
                         }
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .padding(horizontal = 2.dp)
-                            .width(1.dp)
-                            .height(16.dp)
-                            .background(CinemaChromePalette.HairlineStrong),
-                    )
+                    if (showFullMeta || isWideScreen) {
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 2.dp)
+                                .width(1.dp)
+                                .height(16.dp)
+                                .background(CinemaChromePalette.HairlineStrong),
+                        )
+                    }
 
                     // Search icon button
                     Box(
@@ -637,6 +648,8 @@ fun SnvTopNavbar(
                 onSelectProvider(id)
                 serverMenuOpen = false
             },
+            onUpdateProvider = onUpdateProvider,
+            onDeleteProvider = onDeleteProvider,
             onRefresh = onRefreshPlaylist,
             onAddSource = {
                 serverMenuOpen = false
@@ -656,10 +669,22 @@ private fun SnvChooseServerDialog(
     totalChannelsCount: Int,
     isSyncing: Boolean,
     onSelectProvider: (String) -> Unit,
+    onUpdateProvider: (
+        providerId: String,
+        name: String,
+        url: String?,
+        epgUrl: String?,
+        username: String?,
+        password: String?,
+        macAddress: String?,
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+    onDeleteProvider: (String) -> Unit = {},
     onRefresh: () -> Unit,
     onAddSource: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    var editingProvider by remember { mutableStateOf<PlaylistProvider?>(null) }
+    var deletingProvider by remember { mutableStateOf<PlaylistProvider?>(null) }
     val onlineCount = providers.count { p ->
         val st = providerStatuses[p.id]
         st?.online == true || (p.id == selectedProviderId && totalChannelsCount > 0)
@@ -848,15 +873,17 @@ private fun SnvChooseServerDialog(
                                 val isOnline = st?.online == true || effectiveCount > 0
                                 val isChecking = st?.isSyncing == true || (selected && isSyncing && effectiveCount == 0)
 
+                                val isCustom = !p.isRemoteManaged()
                                 val shortTag = when (p.type) {
                                     ProviderType.XTREAM_CODES -> "XC"
                                     ProviderType.STALKER_PORTAL -> "MAG"
-                                    else -> "S${idx + 1}"
+                                    else -> if (isCustom) "M3U" else "S${idx + 1}"
                                 }
                                 val subText = when {
                                     isChecking -> "Checking…"
                                     isOnline && effectiveCount > 0 -> "Online · ${intFmt.format(effectiveCount)} channels"
                                     st?.online == false -> "Offline"
+                                    isCustom -> p.url
                                     else -> "Ready"
                                 }
 
@@ -867,6 +894,16 @@ private fun SnvChooseServerDialog(
                                     selected = selected,
                                     online = isOnline,
                                     checking = isChecking,
+                                    onEdit = if (isCustom) {
+                                        { editingProvider = p }
+                                    } else {
+                                        null
+                                    },
+                                    onDelete = if (isCustom) {
+                                        { deletingProvider = p }
+                                    } else {
+                                        null
+                                    },
                                     modifier = if (selected) Modifier.focusRequester(selectedServerRequester) else Modifier,
                                     onClick = { onSelectProvider(p.id) },
                                 )
@@ -924,6 +961,36 @@ private fun SnvChooseServerDialog(
             }
         }
     }
+
+    editingProvider?.let { target ->
+        if (!target.isRemoteManaged()) {
+            SnvEditSourceModal(
+                provider = target,
+                onSave = { name, url, epgUrl, user, pass, mac ->
+                    onUpdateProvider(target.id, name, url, epgUrl, user, pass, mac)
+                    editingProvider = null
+                },
+                onDelete = {
+                    onDeleteProvider(target.id)
+                    editingProvider = null
+                },
+                onDismiss = { editingProvider = null },
+            )
+        }
+    }
+
+    deletingProvider?.let { target ->
+        if (!target.isRemoteManaged()) {
+            SnvDeleteSourceConfirmDialog(
+                providerName = target.name,
+                onConfirm = {
+                    onDeleteProvider(target.id)
+                    deletingProvider = null
+                },
+                onDismiss = { deletingProvider = null },
+            )
+        }
+    }
 }
 
 @Composable
@@ -934,6 +1001,8 @@ private fun ServerChoiceRow(
     selected: Boolean,
     online: Boolean,
     checking: Boolean,
+    onEdit: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
@@ -1040,6 +1109,50 @@ private fun ServerChoiceRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+
+            if (onEdit != null) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (selected) CinemaChromePalette.PlatinumInk.copy(alpha = 0.08f)
+                            else Color.White.copy(alpha = 0.07f),
+                        )
+                        .tvFocusable(shape = CircleShape)
+                        .clickable(onClick = onEdit),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Edit,
+                        contentDescription = "Edit $name",
+                        tint = if (selected) CinemaChromePalette.PlatinumInk else CinemaChromePalette.TextSecondary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+
+            if (onDelete != null) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (selected) CinemaChromePalette.PlatinumInk.copy(alpha = 0.08f)
+                            else Color.White.copy(alpha = 0.07f),
+                        )
+                        .tvFocusable(shape = CircleShape)
+                        .clickable(onClick = onDelete),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.DeleteOutline,
+                        contentDescription = "Delete $name",
+                        tint = if (selected) CinemaChromePalette.PlatinumInk else CinemaChromePalette.TextSecondary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
             }
 
             if (selected) {

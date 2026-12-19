@@ -165,6 +165,7 @@ class MainActivity : ComponentActivity() {
                                     isWideScreen = isWide,
                                     initialSection = dashboardSettingsSection,
                                     onSelectProvider = viewModel::selectProvider,
+                                    onUpdateProvider = viewModel::updateCustomProvider,
                                     onDeleteProvider = viewModel::deleteCustomProvider,
                                     onRefreshChannelsAndGuide = viewModel::refreshChannelsAndGuide,
                                     onRefreshEpgGuide = { viewModel.refreshEpgGuide() },
@@ -227,6 +228,7 @@ class MainActivity : ComponentActivity() {
                                 onAddM3u = viewModel::addM3uUrl,
                                 onAddXtream = viewModel::addXtream,
                                 onAddStalker = viewModel::addStalker,
+                                onUpdateProvider = viewModel::updateCustomProvider,
                                 onDeleteProvider = viewModel::deleteCustomProvider,
                                 onToggleReminder = { channel, program ->
                                     viewModel.toggleReminder(channel, program)
