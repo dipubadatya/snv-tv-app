@@ -10,7 +10,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.datasource.rtmp.RtmpDataSource
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
 import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
@@ -43,7 +42,7 @@ import java.util.UUID
  * Constructs Media3 [MediaSource] instances matching `Lg35.b`, `Lg35.c`, `Lsg4`, and `Lqa1`:
  * - Builds prioritized format candidate lists so extensionless or mislabeled IPTV streams automatically try fallback formats
  * - Uses `OkHttpDataSource.Factory` wrapped in `DefaultDataSource.Factory` (http/https/file/content + cookies + redirects)
- * - Supports RTMP, RTSP, HLS, DASH, SmoothStreaming, MPEG-TS, and Progressive MP4/MKV
+ * - Supports RTSP, HLS, DASH, SmoothStreaming, MPEG-TS, and Progressive MP4/MKV
  * - Configures Widevine (with optional L3 downgrade), PlayReady, and ClearKey JWK DRM
  */
 @OptIn(UnstableApi::class)
@@ -130,15 +129,10 @@ class MediaSourceFactoryProvider(
             defaultFallback = defaultFallbackFormat,
         )
 
-        val upstreamFactory: DataSource.Factory = when (format) {
-            StreamFormat.RTMP -> RtmpDataSource.Factory()
-            else -> {
-                val okFactory = OkHttpDataSource.Factory(httpClient)
-                    .setUserAgent(effectiveUa)
-                    .setDefaultRequestProperties(headers)
-                DefaultDataSource.Factory(context, okFactory)
-            }
-        }
+        val okFactory = OkHttpDataSource.Factory(httpClient)
+            .setUserAgent(effectiveUa)
+            .setDefaultRequestProperties(headers)
+        val upstreamFactory: DataSource.Factory = DefaultDataSource.Factory(context, okFactory)
 
         val mediaItem = buildMediaItem(parsed.cleanUrl, channel, format)
         val drmProvider = buildDrmSessionManagerProvider(channel.drmConfig, httpClient, effectiveUa, headers)
@@ -198,7 +192,7 @@ class MediaSourceFactoryProvider(
                     .createMediaSource(mediaItem)
             }
 
-            StreamFormat.RTMP, StreamFormat.AUTO -> {
+            StreamFormat.AUTO, StreamFormat.RTMP -> {
                 DefaultMediaSourceFactory(upstreamFactory)
                     .setLoadErrorHandlingPolicy(errorPolicy)
                     .apply { drmProvider?.let(::setDrmSessionManagerProvider) }

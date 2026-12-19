@@ -25,7 +25,6 @@ import com.snv.ottplayer.domain.model.MediaKind
 import com.snv.ottplayer.domain.model.PlaybackTelemetry
 import com.snv.ottplayer.domain.model.PlaybackTrackInfo
 import com.snv.ottplayer.domain.model.PlayerConfig
-import com.snv.ottplayer.domain.model.PlayerEngineKind
 import com.snv.ottplayer.domain.model.PlaylistProvider
 import com.snv.ottplayer.domain.model.StreamFormat
 import com.snv.ottplayer.domain.model.VideoResizeMode
@@ -55,7 +54,7 @@ import javax.net.ssl.SSLException
 import kotlin.math.roundToInt
 
 /**
- * Primary dual-engine (Media3 ExoPlayer + LibVLC) orchestrator with:
+ * Primary Media3 ExoPlayer orchestrator with:
  * - Automatic device capability & network adaptation (RAM, CPU, TV/Tablet/Phone, ABR initial bitrate)
  * - Automatic buffer stepping, format fallback (`HLS <-> MPEG_TS -> PROGRESSIVE`), UA rotation, SSL fallback
  * - Silent Auto-Recovery: 3 background retries on drop/error with zero raw technical errors,
@@ -70,7 +69,6 @@ class OttPlayerController(
     private val mediaSourceProvider = MediaSourceFactoryProvider(context.applicationContext, networkClients)
     private val audioDelayProcessor = AudioDelayProcessor()
     private val fpsTracker = SlidingFpsTracker()
-    private val vlcFallback = VlcFallbackEngine(context.applicationContext, networkClients)
 
     private var exoPlayer: ExoPlayer? = null
     private var trackSelector: OttTrackSelector? = null
@@ -166,7 +164,6 @@ class OttPlayerController(
         stallWatchdogJob = null
         sessionToken += 1L
         releaseExoPlayer()
-        vlcFallback.stop()
     }
 
     fun play(
@@ -192,7 +189,6 @@ class OttPlayerController(
         }
         audioDelayProcessor.delayMs = config.audioDelayMs
         audioDelayProcessor.boostPercent = currentSoundBoostPercent
-        vlcFallback.setAudioOutput(currentSoundBoostPercent, currentMuted)
         networkClients.setDefaultUserAgentOverride(config.customUserAgent)
 
         formatCandidates = mediaSourceProvider.buildFormatCandidates(channel.streamUrl, channel.streamFormat)
@@ -211,7 +207,6 @@ class OttPlayerController(
         val isOffline = DeviceCapabilityDetector.detectNetworkSpeed(context) == NetworkSpeedClass.OFFLINE
         if (isOffline) {
             releaseExoPlayer()
-            vlcFallback.stop()
             lastFailureCategory = FailureCategory.OFFLINE
             _telemetry.value = PlaybackTelemetry(
                 isBuffering = false,
@@ -232,12 +227,6 @@ class OttPlayerController(
             statusDetail = null,
         )
 
-        if (config.engine == PlayerEngineKind.LIBVLC_FALLBACK && currentSurfaceView != null) {
-            startLibVlcAttempt(channel, config, forceSoftware = false)
-            return
-        }
-
-        vlcFallback.stop()
         prepareCurrentAttempt()
     }
 
@@ -247,14 +236,11 @@ class OttPlayerController(
         if (!sameSurface || exoPlayer != null) {
             exoPlayer?.setVideoSurfaceView(surfaceView)
         }
-        if (vlcFallback.hasActivePlayer()) {
-            vlcFallback.attachSurface(surfaceView)
-        }
     }
 
     fun hasActiveExoPlayer(): Boolean = exoPlayer != null && currentChannel != null
 
-    fun hasActivePlayer(): Boolean = (exoPlayer != null || vlcFallback.hasActivePlayer()) && currentChannel != null
+    fun hasActivePlayer(): Boolean = exoPlayer != null && currentChannel != null
 
     fun updateSurfaceLayout(width: Int, height: Int, resizeMode: VideoResizeMode) {
         val signature = Triple(width, height, resizeMode)
@@ -266,56 +252,16 @@ class OttPlayerController(
         } else {
             C.VIDEO_SCALING_MODE_SCALE_TO_FIT
         }
-        vlcFallback.updateSurfaceLayout(width, height, resizeMode)
     }
 
-    private fun startLibVlcAttempt(
-        channel: Channel,
-        config: PlayerConfig,
-        forceSoftware: Boolean,
-    ) {
-        val surface = currentSurfaceView ?: return
-        val expectedToken = sessionToken
-        releaseExoPlayer()
-        startInitialBufferingWatchdog(expectedToken, isLibVlcAttempt = true)
-
-        vlcFallback.setCallbacks(
-            onReady = {
-                if (expectedToken == sessionToken) {
-                    startupWatchdogJob?.cancel()
-                    silentRetryCount = 0
-                    lastFailureCategory = FailureCategory.NONE
-                    retryJob?.cancel()
-                    syncVlcTelemetry()
-                }
-            },
-            onFailure = {
-                if (expectedToken == sessionToken) {
-                    startupWatchdogJob?.cancel()
-                    if (lastFailureCategory == FailureCategory.NONE) {
-                        lastFailureCategory = FailureCategory.UNREACHABLE
-                    }
-                    scheduleSilentRecovery(expectedToken)
-                }
-            },
-        )
-        vlcFallback.play(
-            channel = channel,
-            config = config.copy(customUserAgent = resolveAttemptUserAgent(config)),
-            surfaceView = surface,
-            deviceProfile = currentProfile,
-            forceSoftwareDecode = forceSoftware || !currentProfile.preferHardwareDecoder,
-        )
-    }
-
-    private fun startInitialBufferingWatchdog(expectedToken: Long, isLibVlcAttempt: Boolean) {
+    private fun startInitialBufferingWatchdog(expectedToken: Long) {
         startupWatchdogJob?.cancel()
         startupWatchdogJob = controllerScope.launch {
             delay(2_500L)
             if (expectedToken != sessionToken) return@launch
             if (!_telemetry.value.isPlaying && _telemetry.value.statusNotice == null) {
                 _telemetry.value = _telemetry.value.copy(
-                    loadingStage = if (isLibVlcAttempt) "Optimizing compatibility mode..." else "Buffering video...",
+                    loadingStage = "Buffering video...",
                 )
             }
             delay(INITIAL_BUFFER_TIMEOUT_MS - 2_500L)
@@ -323,25 +269,14 @@ class OttPlayerController(
             if (_telemetry.value.isPlaying || _telemetry.value.statusNotice != null) return@launch
 
             val channel = currentChannel ?: return@launch
-            val config = currentConfig
-            Log.w(TAG, "Initial buffering timeout on ${channel.name} (libVlc=$isLibVlcAttempt)")
+            Log.w(TAG, "Initial buffering timeout on ${channel.name}")
             lastFailureCategory = FailureCategory.TIMEOUT
 
-            if (!isLibVlcAttempt) {
-                if (formatAttemptIndex + 1 < formatCandidates.size) {
-                    formatAttemptIndex += 1
-                    _telemetry.value = _telemetry.value.copy(loadingStage = "Trying alternate stream...")
-                    prepareCurrentAttempt()
-                    return@launch
-                }
-                if (config.engine == PlayerEngineKind.AUTO && currentSurfaceView != null) {
-                    _telemetry.value = _telemetry.value.copy(
-                        isBuffering = true,
-                        loadingStage = "Switching playback engine...",
-                    )
-                    startLibVlcAttempt(channel, config, forceSoftware = false)
-                    return@launch
-                }
+            if (formatAttemptIndex + 1 < formatCandidates.size) {
+                formatAttemptIndex += 1
+                _telemetry.value = _telemetry.value.copy(loadingStage = "Trying alternate stream...")
+                prepareCurrentAttempt()
+                return@launch
             }
             scheduleSilentRecovery(expectedToken)
         }
@@ -536,7 +471,7 @@ class OttPlayerController(
         })
 
         exoPlayer = player
-        startInitialBufferingWatchdog(expectedToken, isLibVlcAttempt = false)
+        startInitialBufferingWatchdog(expectedToken)
         prepareSourceOnPlayer(player, channel, provider, config, streamingClient)
     }
 
@@ -637,19 +572,7 @@ class OttPlayerController(
             return
         }
 
-        // 6. Automatic fallback to LibVLC in AUTO mode
-        if (config.engine == PlayerEngineKind.AUTO && currentSurfaceView != null) {
-            Log.i(TAG, "Auto-switching to LibVLC for ${channel.name}")
-            _telemetry.value = _telemetry.value.copy(
-                isBuffering = true,
-                loadingStage = "Switching playback engine...",
-                lastError = null,
-            )
-            startLibVlcAttempt(channel, config, forceSoftware = false)
-            return
-        }
-
-        // 7. Silent background recovery (2 fast silent retries, then clear helpful unavailable state)
+        // 6. Silent background recovery (2 fast silent retries, then clear helpful unavailable state)
         scheduleSilentRecovery(sessionToken)
     }
 
@@ -733,13 +656,7 @@ class OttPlayerController(
             }
             if (expectedToken != sessionToken) return@launch
 
-            if (config.engine == PlayerEngineKind.LIBVLC_FALLBACK && currentSurfaceView != null) {
-                val forceSw = silentRetryCount % 2 == 0
-                startLibVlcAttempt(activeChannelForRetry, config, forceSoftware = forceSw)
-            } else {
-                vlcFallback.stop()
-                prepareCurrentAttempt()
-            }
+            prepareCurrentAttempt()
         }
     }
 
@@ -812,12 +729,6 @@ class OttPlayerController(
     }
 
     fun togglePause(): Boolean {
-        val vlc = vlcFallback.state.value
-        if (vlc.isPlaying || currentConfig.engine == PlayerEngineKind.LIBVLC_FALLBACK) {
-            val targetPaused = vlc.isPlaying
-            vlcFallback.setPaused(targetPaused)
-            return !targetPaused
-        }
         val player = exoPlayer ?: return false
         val target = !player.playWhenReady
         player.playWhenReady = target
@@ -825,19 +736,10 @@ class OttPlayerController(
     }
 
     fun seekTo(positionMs: Long) {
-        val target = positionMs.coerceAtLeast(0L)
-        if (exoPlayer != null) {
-            exoPlayer?.seekTo(target)
-        } else {
-            vlcFallback.seekTo(target)
-        }
+        exoPlayer?.seekTo(positionMs.coerceAtLeast(0L))
     }
 
     fun seekBy(deltaMs: Long): Boolean {
-        val vlc = vlcFallback.state.value
-        if (exoPlayer == null && (vlc.isPlaying || vlcFallback.hasActivePlayer() || currentConfig.engine == PlayerEngineKind.LIBVLC_FALLBACK)) {
-            return vlcFallback.seekBy(deltaMs)
-        }
         val player = exoPlayer ?: return false
         if (!player.isCurrentMediaItemSeekable) return false
         val current = player.currentPosition.coerceAtLeast(0L)
@@ -851,10 +753,6 @@ class OttPlayerController(
 
     fun seekToFraction(fraction: Float): Boolean {
         val f = fraction.coerceIn(0f, 1f)
-        val vlc = vlcFallback.state.value
-        if (exoPlayer == null && (vlc.isPlaying || vlcFallback.hasActivePlayer() || currentConfig.engine == PlayerEngineKind.LIBVLC_FALLBACK)) {
-            return vlcFallback.seekToFraction(f)
-        }
         val player = exoPlayer ?: return false
         if (!player.isCurrentMediaItemSeekable) return false
         val rawDuration = player.duration.takeIf { it != C.TIME_UNSET && it > 0L }
@@ -870,25 +768,19 @@ class OttPlayerController(
         val clamped = percent.coerceIn(100, 300)
         currentSoundBoostPercent = clamped
         audioDelayProcessor.boostPercent = clamped
-        vlcFallback.setAudioOutput(clamped, currentMuted)
         exoPlayer?.volume = if (currentMuted) 0f else 1f
     }
 
     fun setMuted(muted: Boolean) {
         currentMuted = muted
         exoPlayer?.volume = if (muted) 0f else 1f
-        vlcFallback.setAudioOutput(currentSoundBoostPercent, muted)
     }
 
     fun selectTrack(track: PlaybackTrackInfo) {
         if (track.type == C.TRACK_TYPE_AUDIO) {
             userOverrodeAudioThisSession = true
         }
-        if (track.groupIndex < 0 || exoPlayer == null) {
-            vlcFallback.selectTrack(track)
-            syncVlcTelemetry()
-            return
-        }
+        if (track.groupIndex < 0) return
         val selector = trackSelector ?: return
         val player = exoPlayer ?: return
         val group = player.currentTracks.groups.getOrNull(track.groupIndex) ?: return
@@ -976,49 +868,7 @@ class OttPlayerController(
     }
 
     fun refreshTelemetry() {
-        if (exoPlayer != null) {
-            exoPlayer?.let(::updateTelemetry)
-        } else {
-            syncVlcTelemetry()
-        }
-    }
-
-    private fun syncVlcTelemetry() {
-        val vlc = vlcFallback.state.value
-        val cur = _telemetry.value
-        val vlcDuration = vlcFallback.getDurationMs()
-        val vlcSeekable = vlcFallback.isSeekableNow()
-        val vlcPos = if (vlcSeekable || vlcDuration > 0L) vlcFallback.getPositionMs() else cur.positionMs
-        val vlcAudioTracks = if (cur.tracks.isEmpty() || !vlc.isPlaying) {
-            vlcFallback.getAudioTracks()
-        } else {
-            cur.tracks
-        }
-        if (vlc.isPlaying || vlc.isBuffering || vlc.videoWidth > 0) {
-            val next = cur.copy(
-                isPlaying = vlc.isPlaying,
-                isBuffering = if (cur.statusNotice != null) false else vlc.isBuffering,
-                loadingStage = when {
-                    vlc.isPlaying -> null
-                    vlc.isBuffering && cur.statusNotice == null -> cur.loadingStage ?: "Buffering video..."
-                    else -> null
-                },
-                videoWidth = vlc.videoWidth.takeIf { it > 0 } ?: cur.videoWidth,
-                videoHeight = vlc.videoHeight.takeIf { it > 0 } ?: cur.videoHeight,
-                positionMs = vlcPos,
-                durationMs = vlcDuration,
-                isSeekable = vlcSeekable,
-                isLiveStream = vlcDuration <= 0L,
-                tracks = if (vlcAudioTracks.isNotEmpty()) vlcAudioTracks else cur.tracks,
-                statusNotice = if (vlc.isPlaying) null else cur.statusNotice,
-                statusDetail = if (vlc.isPlaying) null else cur.statusDetail,
-                isRetrying = if (vlc.isPlaying) false else cur.isRetrying,
-                lastError = null,
-            )
-            if (next != cur) {
-                _telemetry.value = next
-            }
-        }
+        exoPlayer?.let(::updateTelemetry)
     }
 
     private fun updateTelemetry(player: ExoPlayer) {
@@ -1133,7 +983,6 @@ class OttPlayerController(
         stallWatchdogJob = null
         sessionToken += 1L
         releaseExoPlayer()
-        vlcFallback.stop()
         currentSurfaceView = null
         currentChannel = null
         lastLayoutSignature = null
@@ -1145,7 +994,6 @@ class OttPlayerController(
     fun destroy() {
         release()
         controllerScope.cancel()
-        vlcFallback.destroy()
     }
 
     private fun releaseExoPlayer() {

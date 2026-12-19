@@ -40,7 +40,6 @@ enum class BitratePreference {
 enum class PlayerEngineKind {
     AUTO,
     MEDIA3_EXOPLAYER,
-    LIBVLC_FALLBACK,
 }
 
 enum class VideoResizeMode(val label: String) {
