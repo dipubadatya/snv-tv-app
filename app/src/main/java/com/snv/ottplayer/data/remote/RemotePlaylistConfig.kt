@@ -2,6 +2,7 @@ package com.snv.ottplayer.data.remote
 
 import android.content.Context
 import com.snv.ottplayer.domain.model.ManagedPlaylistSpec
+import com.snv.ottplayer.ott.model.OttRepositorySpec
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -37,10 +38,28 @@ data class RemoteAppUpdateEntry(
 )
 
 @Serializable
+data class RemoteOttRepositoryEntry(
+    val id: String = "",
+    val name: String = "",
+    val url: String = "",
+    val enabled: Boolean = true,
+    val priority: Int = 0,
+    val type: String = "json",
+    val headers: Map<String, String> = emptyMap(),
+    val is_premium: Boolean = false,
+)
+
+@Serializable
+data class RemoteOttSectionPayload(
+    val repositories: List<RemoteOttRepositoryEntry> = emptyList(),
+)
+
+@Serializable
 data class RemotePlaylistConfigPayload(
     val premium_code: String = "",
     val app_update: RemoteAppUpdateEntry? = null,
     val playlists: List<RemotePlaylistEntry> = emptyList(),
+    val ott: RemoteOttSectionPayload? = null,
 )
 
 @Serializable
@@ -68,6 +87,7 @@ data class ParsedRemoteConfig(
     val appUpdate: AppUpdateInfo?,
     val playlists: List<ManagedPlaylistSpec>,
     val premiumCode: String = "",
+    val ottRepositories: List<OttRepositorySpec> = emptyList(),
 )
 
 data class RemoteConfigLoadResult(
@@ -76,6 +96,7 @@ data class RemoteConfigLoadResult(
     val premiumCode: String = "",
     val fromLiveRemote: Boolean,
     val fetchFailed: Boolean = false,
+    val ottRepositories: List<OttRepositorySpec> = emptyList(),
 )
 
 object RemotePlaylistConfigParser {
@@ -130,15 +151,67 @@ object RemotePlaylistConfigParser {
             null
         }
 
+        val ottRepos = buildList {
+            payload.ott?.repositories.orEmpty()
+                .filter { it.enabled && it.url.isNotBlank() }
+                .forEachIndexed { idx, repo ->
+                    val expandedUrls = splitAndNormalizeOttUrls(repo.url)
+                    expandedUrls.forEachIndexed { subIdx, normalizedUrl ->
+                        val baseId = repo.id.trim().ifEmpty { "repo_${idx + 1}" }
+                        val finalId = if (expandedUrls.size > 1) "${baseId}_${subIdx + 1}" else baseId
+                        add(
+                            OttRepositorySpec(
+                                id = finalId,
+                                name = repo.name.trim().ifEmpty { finalId },
+                                url = normalizedUrl,
+                                enabled = repo.enabled,
+                                priority = repo.priority + subIdx,
+                                type = repo.type.trim().ifEmpty {
+                                    when {
+                                        normalizedUrl.contains(".m3u", ignoreCase = true) -> "m3u"
+                                        rawUrlLooksCloudStream(repo.url) -> "cloudstream"
+                                        else -> "json"
+                                    }
+                                },
+                                headers = repo.headers,
+                                isPremium = repo.is_premium,
+                            ),
+                        )
+                    }
+                }
+        }.sortedWith(compareBy<OttRepositorySpec>({ it.priority }, { it.name.lowercase() }))
+
         return ParsedRemoteConfig(
             appUpdate = parsedUpdate,
             playlists = playlists,
             premiumCode = cleanPremiumCode,
+            ottRepositories = ottRepos,
         )
     }
 
     fun parseActivePlaylists(rawJson: String): List<ManagedPlaylistSpec> =
         parseConfig(rawJson).playlists
+
+    fun normalizeOttUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        return when {
+            trimmed.startsWith("cloudstreamrepo://", ignoreCase = true) ->
+                "https://" + trimmed.substring("cloudstreamrepo://".length).trimStart('/')
+            trimmed.startsWith("stremio://", ignoreCase = true) ->
+                "https://" + trimmed.substring("stremio://".length).trimStart('/')
+            else -> trimmed
+        }
+    }
+
+    fun splitAndNormalizeOttUrls(rawUrls: String): List<String> =
+        rawUrls.split(',')
+            .map { normalizeOttUrl(it) }
+            .filter { it.toHttpUrlOrNull() != null }
+            .distinct()
+
+    private fun rawUrlLooksCloudStream(rawUrl: String): Boolean =
+        rawUrl.contains("cloudstreamrepo://", ignoreCase = true) ||
+            rawUrl.endsWith("/repo.json", ignoreCase = true)
 }
 
 /**
@@ -258,6 +331,7 @@ class RemotePlaylistConfigLoader(
                         premiumCode = parsed.premiumCode,
                         fromLiveRemote = true,
                         fetchFailed = false,
+                        ottRepositories = parsed.ottRepositories,
                     )
                 }
             }
@@ -272,6 +346,7 @@ class RemotePlaylistConfigLoader(
                 premiumCode = parsedCached.premiumCode,
                 fromLiveRemote = false,
                 fetchFailed = false,
+                ottRepositories = parsedCached.ottRepositories,
             )
         }
 
@@ -282,7 +357,31 @@ class RemotePlaylistConfigLoader(
             premiumCode = "",
             fromLiveRemote = false,
             fetchFailed = true,
+            ottRepositories = emptyList(),
         )
+    }
+
+    suspend fun loadOttRepositories(
+        forceRefreshConfig: Boolean = false,
+    ): List<OttRepositorySpec> {
+        val parsed = if (forceRefreshConfig) {
+            null
+        } else {
+            readCachedConfig()
+        }
+        val activeParsed = parsed ?: run {
+            val loaded = loadActivePlaylists()
+            ParsedRemoteConfig(
+                appUpdate = loaded.appUpdate,
+                playlists = loaded.playlists,
+                premiumCode = loaded.premiumCode,
+                ottRepositories = loaded.ottRepositories,
+            )
+        }
+        val unlocked = syncUnlockStatusWithConfigCode(activeParsed.premiumCode)
+        return activeParsed.ottRepositories.filter { repo ->
+            !repo.isPremium || unlocked
+        }
     }
 
     private suspend fun fetchRemoteJsonCancellable(baseUrl: String): String? =

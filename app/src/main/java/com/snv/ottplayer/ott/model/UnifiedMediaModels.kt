@@ -1,0 +1,163 @@
+package com.snv.ottplayer.ott.model
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class MediaType {
+    MOVIE,
+    SERIES,
+    ANIME,
+    KIDS,
+    LIVE_TV,
+    UNKNOWN,
+}
+
+@Serializable
+enum class StreamFormat {
+    HLS,
+    DASH,
+    MP4,
+    MKV,
+    UNKNOWN,
+}
+
+@Serializable
+data class MediaSource(
+    val providerName: String,
+    val playUrl: String,
+    val priority: Int = 0,
+    val headers: Map<String, String> = emptyMap(),
+    val qualityHint: String = "",
+    val isDirectCdn: Boolean = false,
+)
+
+@Serializable
+data class EpisodeItem(
+    val id: String,
+    val season: Int,
+    val episode: Int,
+    val title: String,
+    val synopsis: String = "",
+    val stillUrl: String = "",
+    val durationMinutes: Int = 0,
+    val sources: MutableList<MediaSource> = mutableListOf(),
+)
+
+@Serializable
+data class UnifiedMedia(
+    val id: String,
+    val title: String,
+    val year: Int? = null,
+    val poster: String = "",
+    val backdrop: String = "",
+    val rating: Double = 0.0,
+    val synopsis: String = "",
+    val type: MediaType = MediaType.MOVIE,
+    val sources: MutableList<MediaSource> = mutableListOf(),
+    val tmdbId: String? = null,
+    val imdbId: String? = null,
+    val externalId: String? = null,
+    val genres: List<String> = emptyList(),
+    val cast: List<String> = emptyList(),
+    val episodes: MutableList<EpisodeItem> = mutableListOf(),
+    val isTrending: Boolean = false,
+    val runtimeMinutes: Int = 0,
+    val voteCount: Int? = null,
+    val isAdult: Boolean = false,
+    val channelGroup: String = "",
+    val fallbackPoster: String = "",
+) {
+    fun sourcesForEpisode(episodeId: String?): List<MediaSource> {
+        if (episodeId.isNullOrBlank()) return sources.toList()
+        val ep = episodes.firstOrNull { it.id == episodeId }
+        return if (ep != null && ep.sources.isNotEmpty()) {
+            ep.sources.toList()
+        } else {
+            sources.toList()
+        }
+    }
+}
+
+@Serializable
+data class OttRepositorySpec(
+    val id: String,
+    val name: String,
+    val url: String,
+    val enabled: Boolean = true,
+    val priority: Int = 0,
+    val type: String = "json",
+    val headers: Map<String, String> = emptyMap(),
+    val isPremium: Boolean = false,
+)
+
+@Serializable
+data class ResolvedMediaStream(
+    val source: MediaSource,
+    val resolvedUrl: String,
+    val headers: Map<String, String> = emptyMap(),
+    val streamFormat: StreamFormat = StreamFormat.UNKNOWN,
+    val qualityScore: Int = 0,
+    val qualityLabel: String = "Auto",
+    val latencyMs: Long = 0L,
+    val score: Int = 0,
+    val isReachable: Boolean = true,
+    val statusNote: String = "",
+)
+
+@Serializable
+data class VodWatchProgressItem(
+    val mediaId: String,
+    val episodeId: String? = null,
+    val title: String,
+    val subtitle: String = "",
+    val backdrop: String = "",
+    val poster: String = "",
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val updatedAtMs: Long = 0L,
+) {
+    val progressFraction: Float
+        get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0.02f, 1f) else 0f
+
+    val remainingLabel: String
+        get() {
+            val remSec = ((durationMs - positionMs).coerceAtLeast(0L)) / 1000L
+            if (remSec <= 60L) return "1m left"
+            val hours = remSec / 3600L
+            val mins = (remSec % 3600L) / 60L
+            return if (hours > 0L) "${hours}h ${mins}m left" else "${mins}m left"
+        }
+}
+
+enum class VodTrackKind {
+    AUDIO,
+    TEXT,
+    VIDEO,
+}
+
+data class VodTrackOption(
+    val id: String,
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val kind: VodTrackKind,
+    val label: String,
+    val language: String,
+    val detail: String,
+    val isSelected: Boolean,
+)
+
+enum class VodResizeMode(val label: String) {
+    FIT("Fit"),
+    FILL("Fill"),
+    ZOOM("Zoom"),
+}
+
+data class OttPlayerLaunchPayload(
+    val mediaId: String,
+    val title: String,
+    val subtitle: String,
+    val episodeId: String? = null,
+    val resumePositionMs: Long = 0L,
+    val rankedStreams: List<ResolvedMediaStream> = emptyList(),
+    val rawSources: List<MediaSource> = emptyList(),
+)

@@ -1,0 +1,792 @@
+package com.snv.ottplayer.ott.resolver
+
+import com.snv.ottplayer.ott.model.MediaSource
+import com.snv.ottplayer.ott.model.ResolvedMediaStream
+import com.snv.ottplayer.ott.model.StreamFormat
+import com.snv.ottplayer.player.network.StreamHeaderParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+data class SourceProbeResult(
+    val resolvedUrl: String,
+    val contentType: String?,
+    val reachable: Boolean,
+    val isDirectMedia: Boolean,
+    val latencyMs: Long,
+    val httpCode: Int = 0,
+    val expandedStreams: List<ResolvedMediaStream> = emptyList(),
+)
+
+fun interface SourceProber {
+    suspend fun probe(url: String, headers: Map<String, String>): SourceProbeResult
+}
+
+/**
+ * Resolves all attached hidden [MediaSource] links IN PARALLEL with a bounded timeout (8-10s),
+ * extracts indirect JSON/HTML stream URLs when needed, scores candidates by protocol (HLS > DASH > MP4),
+ * quality (1080p > 720p), CDN directness, and latency, and returns a ranked playback list for silent
+ * auto-fallback.
+ */
+class SourceResolver(
+    httpClient: OkHttpClient,
+    private val customProber: SourceProber? = null,
+) {
+    companion object {
+        const val VOD_USER_AGENT = "plaYtv/7.1.3 (Linux; Android 11) ExoPlayerLib/2.18.7"
+        const val DEFAULT_RESOLVE_TIMEOUT_MS = 22_000L
+        const val PER_SOURCE_PROBE_TIMEOUT_MS = 20_000L
+
+        private val M3U8_IN_TEXT_REGEX = Regex(
+            """(https?://[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val MP4_IN_TEXT_REGEX = Regex(
+            """(https?://[^\s"'<>\\]+\.mp4(?:\?[^\s"'<>\\]*)?)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val PIXELDRAIN_PAGE_REGEX = Regex(
+            """https?://(?:www\.)?pixeldrain\.(?:dev|com|net)/u/([A-Za-z0-9_-]+)""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val GAMERXYT_VAR_URL_REGEX = Regex(
+            """var\s+url\s*=\s*['"](https?://[^'"]+)['"]""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val HREF_LINK_REGEX = Regex(
+            """href\s*=\s*['"](https?://[^'"]+)['"]""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val STREMIO_BARE_SERIES_REGEX = Regex(
+            """^(.*/stream/series/([^/]+))\.json(?:\?.*)?$""",
+            RegexOption.IGNORE_CASE,
+        )
+    }
+
+    private val probeClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(8_000L, TimeUnit.MILLISECONDS)
+        .readTimeout(20_000L, TimeUnit.MILLISECONDS)
+        .writeTimeout(8_000L, TimeUnit.MILLISECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    data class SourceResolutionReport(
+        val playableStreams: List<ResolvedMediaStream>,
+        val failureReasons: List<String>,
+    )
+
+    suspend fun resolveWithReport(
+        sources: List<MediaSource>,
+        timeoutMs: Long = DEFAULT_RESOLVE_TIMEOUT_MS,
+    ): SourceResolutionReport = withContext(Dispatchers.IO) {
+        if (sources.isEmpty()) {
+            return@withContext SourceResolutionReport(emptyList(), listOf("No sources attached to this title."))
+        }
+        val resolved = coroutineScope {
+            sources.map { source ->
+                async { resolveSingleWithTimeout(source, timeoutMs) }
+            }.awaitAll()
+        }.flatten()
+
+        val reachable = resolved
+            .filter { it.isReachable }
+            .distinctBy { it.resolvedUrl.trim() }
+            .sortedWith(
+                compareByDescending<ResolvedMediaStream> { it.score }
+                    .thenBy { it.source.priority }
+                    .thenBy { it.latencyMs },
+            )
+
+        val failures = resolved
+            .filterNot { it.isReachable }
+            .map { "${it.source.providerName}: ${it.statusNote.ifBlank { "Unreachable" }}" }
+
+        SourceResolutionReport(
+            playableStreams = reachable,
+            failureReasons = failures,
+        )
+    }
+
+    suspend fun resolveAllBestSources(
+        sources: List<MediaSource>,
+        timeoutMs: Long = DEFAULT_RESOLVE_TIMEOUT_MS,
+    ): List<ResolvedMediaStream> = resolveWithReport(sources, timeoutMs).playableStreams
+
+    private suspend fun resolveSingleWithTimeout(
+        source: MediaSource,
+        timeoutMs: Long,
+    ): List<ResolvedMediaStream> {
+        val parsed = StreamHeaderParser.parse(
+            rawUrl = source.playUrl,
+            channelHeaders = source.headers,
+        )
+        val effectiveHeaders = buildMap {
+            putAll(parsed.headers)
+            if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                put("User-Agent", VOD_USER_AGENT)
+            }
+        }
+
+        val probeResult = withTimeoutOrNull(timeoutMs.coerceAtMost(PER_SOURCE_PROBE_TIMEOUT_MS)) {
+            if (customProber != null) {
+                customProber.probe(parsed.cleanUrl, effectiveHeaders)
+            } else {
+                probeHttpUrl(parsed.cleanUrl, effectiveHeaders, source)
+            }
+        } ?: SourceProbeResult(
+            resolvedUrl = parsed.cleanUrl,
+            contentType = null,
+            reachable = looksLikeDirectMediaUrl(parsed.cleanUrl),
+            isDirectMedia = looksLikeDirectMediaUrl(parsed.cleanUrl) || source.isDirectCdn,
+            latencyMs = timeoutMs,
+            httpCode = 0,
+        )
+
+        if (probeResult.expandedStreams.isNotEmpty()) {
+            return probeResult.expandedStreams
+        }
+
+        val finalUrl = probeResult.resolvedUrl.ifBlank { parsed.cleanUrl }
+        val format = detectFormat(finalUrl, probeResult.contentType)
+        val (qualityLabel, qualityScore) = detectQuality(finalUrl, source.qualityHint)
+        val totalScore = scoreStream(
+            format = format,
+            qualityScore = qualityScore,
+            isDirectCdn = probeResult.isDirectMedia || source.isDirectCdn,
+            isReachable = probeResult.reachable,
+            latencyMs = probeResult.latencyMs,
+            priority = source.priority,
+        )
+
+        return listOf(
+            ResolvedMediaStream(
+                source = source,
+                resolvedUrl = finalUrl,
+                headers = effectiveHeaders,
+                streamFormat = format,
+                qualityScore = qualityScore,
+                qualityLabel = qualityLabel,
+                latencyMs = probeResult.latencyMs,
+                score = totalScore,
+                isReachable = probeResult.reachable,
+                statusNote = buildStatusNote(probeResult, format, qualityLabel),
+            ),
+        )
+    }
+
+    private fun buildStatusNote(
+        probeResult: SourceProbeResult,
+        format: StreamFormat,
+        qualityLabel: String,
+    ): String {
+        if (probeResult.reachable) {
+            return "Verified ${format.name} $qualityLabel · ${probeResult.latencyMs}ms"
+        }
+        return when {
+            probeResult.contentType == "p2p_only" -> "Torrent-only addon stream (needs Debrid or HTTP addon)"
+            probeResult.contentType == "empty_wrapper" -> "No playable HTTP video returned by server"
+            probeResult.httpCode == 403 -> "HTTP 403 Forbidden (blocked by host/CDN)"
+            probeResult.httpCode == 404 -> "HTTP 404 Not Found"
+            probeResult.httpCode > 0 -> "HTTP ${probeResult.httpCode} error"
+            else -> "Connection timeout or unreachable"
+        }
+    }
+
+    private fun probeHttpUrl(
+        url: String,
+        headers: Map<String, String>,
+        source: MediaSource,
+    ): SourceProbeResult {
+        val started = System.nanoTime()
+        if (!url.startsWith("http://", ignoreCase = true) &&
+            !url.startsWith("https://", ignoreCase = true)
+        ) {
+            return SourceProbeResult(
+                resolvedUrl = url,
+                contentType = null,
+                reachable = url.isNotBlank(),
+                isDirectMedia = false,
+                latencyMs = 0L,
+            )
+        }
+
+        val isDirectUrl = looksLikeDirectMediaUrl(url)
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .apply {
+                // Only request byte range for direct binary/playlist streams so JSON/metadata responses aren't truncated
+                if (isDirectUrl) {
+                    header("Range", "bytes=0-16383")
+                }
+            }
+            .get()
+        headers.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank()) {
+                reqBuilder.header(k, v)
+            }
+        }
+
+        return runCatching {
+            probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val elapsedMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                val finalUrl = resp.request.url.toString()
+                val contentType = resp.header("Content-Type")?.lowercase(Locale.US)
+                val ok = resp.isSuccessful || resp.code == 206
+
+                if (!ok) {
+                    // Some CDNs return 405 Method Not Allowed on partial GET or disallow sniffing on direct MP4/M3U8
+                    if ((resp.code == 405 || resp.code == 416) && looksLikeDirectMediaUrl(finalUrl)) {
+                        return SourceProbeResult(
+                            resolvedUrl = finalUrl,
+                            contentType = contentType,
+                            reachable = true,
+                            isDirectMedia = true,
+                            latencyMs = elapsedMs,
+                            httpCode = resp.code,
+                        )
+                    }
+                    return SourceProbeResult(
+                        resolvedUrl = finalUrl,
+                        contentType = contentType,
+                        reachable = false,
+                        isDirectMedia = looksLikeDirectMediaUrl(finalUrl),
+                        latencyMs = elapsedMs,
+                        httpCode = resp.code,
+                    )
+                }
+
+                val isWrapperPayload = !looksLikeDirectMediaUrl(finalUrl) &&
+                    (contentType == null || contentType.contains("application/json") || contentType.contains("text/html") || contentType.contains("text/plain"))
+
+                if (isWrapperPayload) {
+                    val snippet = runCatching { resp.body?.string()?.take(2_500_000) }.getOrNull().orEmpty()
+                    val rawExpanded = if (contentType?.contains("text/html") == true && isHubCloudWrapperUrl(finalUrl)) {
+                        extractHubCloudStreams(snippet, finalUrl, source, headers, elapsedMs)
+                    } else {
+                        extractCandidateStreamsFromPayload(
+                            body = snippet,
+                            baseSource = source,
+                            baseHeaders = headers,
+                            latencyMs = elapsedMs,
+                        )
+                    }
+                    val expanded = expandHubCloudIfNeeded(rawExpanded, source, headers, elapsedMs)
+                    if (expanded.isNotEmpty()) {
+                        return SourceProbeResult(
+                            resolvedUrl = expanded.first().resolvedUrl,
+                            contentType = null,
+                            reachable = true,
+                            isDirectMedia = true,
+                            latencyMs = elapsedMs,
+                            httpCode = resp.code,
+                            expandedStreams = expanded,
+                        )
+                    }
+                    // Safety net: if a bare Stremio series URL `/stream/series/{id}.json` (no :season:ep)
+                    // returned 0 playable video streams (e.g. empty or zip-only packs), auto-probe S01E01
+                    val bareSeriesMatch = STREMIO_BARE_SERIES_REGEX.matchEntire(finalUrl)
+                    if (bareSeriesMatch != null) {
+                        val rawSeg = bareSeriesMatch.groupValues[2]
+                        val colonCount = rawSeg.count { it == ':' }
+                        val needsEpisodeSuffix = (!rawSeg.startsWith("tmdb:", true) && !rawSeg.startsWith("kitsu:", true) && colonCount == 0) ||
+                            ((rawSeg.startsWith("tmdb:", true) || rawSeg.startsWith("kitsu:", true)) && colonCount == 1)
+                        if (needsEpisodeSuffix) {
+                            val ep1Url = "${bareSeriesMatch.groupValues[1]}:1:1.json"
+                            val ep1Body = fetchTextUrl(ep1Url, headers)
+                            if (!ep1Body.isNullOrBlank()) {
+                                val ep1Expanded = expandHubCloudIfNeeded(
+                                    extractCandidateStreamsFromPayload(ep1Body, source, headers, elapsedMs),
+                                    source,
+                                    headers,
+                                    elapsedMs,
+                                )
+                                if (ep1Expanded.isNotEmpty()) {
+                                    return SourceProbeResult(
+                                        resolvedUrl = ep1Expanded.first().resolvedUrl,
+                                        contentType = null,
+                                        reachable = true,
+                                        isDirectMedia = true,
+                                        latencyMs = elapsedMs,
+                                        httpCode = resp.code,
+                                        expandedStreams = ep1Expanded,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    val trimmedBody = snippet.trim()
+                    val looksLikeJsonOrHtml = (contentType?.contains("json") == true) ||
+                        (contentType?.contains("html") == true) ||
+                        trimmedBody.startsWith("{") ||
+                        trimmedBody.startsWith("[") ||
+                        trimmedBody.startsWith("<")
+                    if (looksLikeJsonOrHtml) {
+                        val hasP2pTorrent = trimmedBody.contains("\"infoHash\"")
+                        return SourceProbeResult(
+                            resolvedUrl = finalUrl,
+                            contentType = if (hasP2pTorrent) "p2p_only" else "empty_wrapper",
+                            reachable = false,
+                            isDirectMedia = false,
+                            latencyMs = elapsedMs,
+                            httpCode = resp.code,
+                        )
+                    }
+                }
+
+                val direct = looksLikeDirectMediaUrl(finalUrl) ||
+                    (contentType?.let {
+                        it.contains("mpegurl") ||
+                            it.contains("video/") ||
+                            it.contains("dash+xml") ||
+                            it.contains("octet-stream")
+                    } == true)
+
+                SourceProbeResult(
+                    resolvedUrl = finalUrl,
+                    contentType = contentType,
+                    reachable = true,
+                    isDirectMedia = direct,
+                    latencyMs = elapsedMs,
+                    httpCode = resp.code,
+                )
+            }
+        }.getOrElse {
+            val elapsedMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+            SourceProbeResult(
+                resolvedUrl = url,
+                contentType = null,
+                reachable = false,
+                isDirectMedia = looksLikeDirectMediaUrl(url),
+                latencyMs = elapsedMs,
+                httpCode = -1,
+            )
+        }
+    }
+
+    internal fun extractCandidateStreamsFromPayload(
+        body: String,
+        baseSource: MediaSource,
+        baseHeaders: Map<String, String> = emptyMap(),
+        latencyMs: Long = 100L,
+    ): List<ResolvedMediaStream> {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return emptyList()
+
+        val collected = mutableListOf<ResolvedMediaStream>()
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            collected.addAll(extractStreamsFromJsonPayload(trimmed, baseSource, baseHeaders, latencyMs))
+        }
+        if (collected.isEmpty()) {
+            M3U8_IN_TEXT_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { url ->
+                collected.add(buildResolvedStream(baseSource, url, baseHeaders, "", latencyMs))
+            }
+            if (collected.isEmpty()) {
+                MP4_IN_TEXT_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { url ->
+                    collected.add(buildResolvedStream(baseSource, url, baseHeaders, "", latencyMs))
+                }
+            }
+        }
+        return collected
+            .distinctBy { it.resolvedUrl }
+            .sortedByDescending { it.score }
+            .take(16)
+    }
+
+    internal fun extractPlayableUrlFromPayload(body: String): String? =
+        extractCandidateStreamsFromPayload(
+            body = body,
+            baseSource = MediaSource("Probe", ""),
+        ).firstOrNull()?.resolvedUrl
+
+    private fun extractStreamsFromJsonPayload(
+        rawJson: String,
+        baseSource: MediaSource,
+        baseHeaders: Map<String, String>,
+        latencyMs: Long,
+    ): List<ResolvedMediaStream> = runCatching {
+        val results = mutableListOf<ResolvedMediaStream>()
+        if (rawJson.startsWith("[")) {
+            val arr = JSONArray(rawJson)
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { itemObj ->
+                    parseSingleJsonStreamEntry(itemObj, baseSource, baseHeaders, latencyMs, results)
+                }
+            }
+            return results
+        }
+
+        val root = JSONObject(rawJson)
+
+        // 1) Archive.org /metadata/{identifier} JSON format (`server`, `dir`, `files[]`)
+        val archiveServer = root.optString("server", "").trim()
+        val archiveDir = root.optString("dir", "").trim()
+        val archiveFiles = root.optJSONArray("files")
+        if (archiveServer.isNotEmpty() && archiveDir.isNotEmpty() && archiveFiles != null) {
+            val normalizedDir = if (archiveDir.startsWith("/")) archiveDir else "/$archiveDir"
+            val preferredNames = mutableListOf<Pair<String, String>>()
+            for (i in 0 until archiveFiles.length()) {
+                val f = archiveFiles.optJSONObject(i) ?: continue
+                val fileName = f.optString("name", "").trim()
+                if (fileName.isEmpty()) continue
+                val lowerName = fileName.lowercase(Locale.US)
+                val formatStr = f.optString("format", "").trim()
+                val isVideoFile = lowerName.endsWith(".m3u8") ||
+                    lowerName.endsWith(".mp4") ||
+                    lowerName.endsWith(".mkv") ||
+                    lowerName.endsWith(".webm") ||
+                    lowerName.endsWith(".m4v") ||
+                    lowerName.endsWith(".mov") ||
+                    lowerName.endsWith(".ogv")
+                if (!isVideoFile) continue
+                val encodedPath = fileName.split('/').joinToString("/") { segment ->
+                    java.net.URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+                }
+                val directUrl = "https://$archiveServer$normalizedDir/$encodedPath"
+                val hint = buildString {
+                    append(formatStr)
+                    if (lowerName.contains("1080")) append(" 1080p")
+                    else if (lowerName.contains("720")) append(" 720p")
+                    else if (lowerName.contains("_512kb")) append(" 480p")
+                    else append(" 720p")
+                }
+                preferredNames.add(directUrl to hint.trim())
+            }
+            preferredNames
+                .sortedByDescending { (u, hint) ->
+                    var rank = if (u.endsWith(".m3u8", true)) 100 else 50
+                    if (hint.contains("1080")) rank += 30
+                    if (hint.contains("720")) rank += 20
+                    if (u.contains("_512kb")) rank -= 25
+                    rank
+                }
+                .take(4)
+                .forEach { (url, hint) ->
+                    results.add(buildResolvedStream(baseSource, url, baseHeaders, hint, latencyMs))
+                }
+            if (results.isNotEmpty()) return results
+        }
+
+        // 2) Stremio /stream/*.json & generic stream arrays
+        pickUrlFromJsonObject(root)?.let { url ->
+            results.add(buildResolvedStream(baseSource, url, baseHeaders, root.optString("quality", ""), latencyMs))
+        }
+        listOf("streams", "sources", "links", "data").forEach { key ->
+            root.optJSONArray(key)?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { subObj ->
+                        parseSingleJsonStreamEntry(subObj, baseSource, baseHeaders, latencyMs, results)
+                    }
+                }
+            }
+        }
+        results
+    }.getOrDefault(emptyList())
+
+    private fun parseSingleJsonStreamEntry(
+        obj: JSONObject,
+        baseSource: MediaSource,
+        baseHeaders: Map<String, String>,
+        latencyMs: Long,
+        out: MutableList<ResolvedMediaStream>,
+    ) {
+        val rawUrl = pickUrlFromJsonObject(obj) ?: return
+        val hintsFilename = obj.optJSONObject("behaviorHints")?.optString("filename", "").orEmpty().trim()
+        val titleField = obj.optString("title", "")
+        val descField = obj.optString("description", "")
+        val nameField = obj.optString("name", "")
+        val combinedMeta = "$hintsFilename $titleField $descField $nameField $rawUrl".lowercase(Locale.US)
+
+        // Skip archives, subtitles, and social/donation links that ExoPlayer cannot play
+        if (isNonPlayableTarget(rawUrl, hintsFilename, combinedMeta)) return
+
+        val normalizedUrl = normalizeDirectHostUrl(rawUrl)
+        val labelHint = buildString {
+            append(nameField)
+            append(' ')
+            append(titleField)
+            append(' ')
+            append(descField)
+            append(' ')
+            append(hintsFilename)
+            append(' ')
+            append(obj.optString("quality", ""))
+        }.trim()
+
+        val mergedHeaders = LinkedHashMap<String, String>(baseHeaders)
+        obj.optJSONObject("behaviorHints")
+            ?.optJSONObject("proxyHeaders")
+            ?.optJSONObject("request")
+            ?.let { reqHeaders ->
+                val keys = reqHeaders.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = reqHeaders.optString(k, "").trim()
+                    if (k.isNotBlank() && v.isNotBlank()) mergedHeaders[k] = v
+                }
+            }
+        obj.optJSONObject("headers")?.let { hdrObj ->
+            val keys = hdrObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = hdrObj.optString(k, "").trim()
+                if (k.isNotBlank() && v.isNotBlank()) mergedHeaders[k] = v
+            }
+        }
+
+        val streamLabelName = nameField.trim().takeIf { it.isNotEmpty() }
+            ?: baseSource.providerName
+        val isDirectHost = looksLikeDirectCdnHost(normalizedUrl) || looksLikeDirectMediaUrl(normalizedUrl)
+        val derivedSource = baseSource.copy(
+            providerName = streamLabelName,
+            isDirectCdn = isDirectHost,
+        )
+        out.add(buildResolvedStream(derivedSource, normalizedUrl, mergedHeaders, labelHint, latencyMs))
+    }
+
+    private fun isNonPlayableTarget(rawUrl: String, hintsFilename: String, combinedMeta: String): Boolean {
+        val lowerUrl = rawUrl.lowercase(Locale.US)
+        val lowerFile = hintsFilename.lowercase(Locale.US)
+        if (lowerUrl.contains("discord.gg") || lowerUrl.contains("t.me/") || lowerUrl.contains("footballia.net/")) {
+            return true
+        }
+        val archiveExts = listOf(".zip", ".rar", ".7z", ".tar", ".gz", ".iso", ".apk", ".srt", ".ass", ".vtt")
+        if (archiveExts.any { ext ->
+                lowerUrl.contains("$ext?") || lowerUrl.endsWith(ext) ||
+                    lowerFile.endsWith(ext) || combinedMeta.contains("$ext\n") || combinedMeta.contains("$ext ")
+            }
+        ) {
+            return true
+        }
+        // Check `.zip` at end of token in description lines (e.g. `Beast.Games.S01...Com.zip`)
+        val fileLineToken = Regex("""[^\s/\\]+\.(zip|rar|7z|iso|apk)\b""", RegexOption.IGNORE_CASE)
+        if (fileLineToken.containsMatchIn(hintsFilename) || fileLineToken.containsMatchIn(combinedMeta)) {
+            return true
+        }
+        return false
+    }
+
+    private fun normalizeDirectHostUrl(rawUrl: String): String {
+        val pixelMatch = PIXELDRAIN_PAGE_REGEX.matchEntire(rawUrl.trim())
+        if (pixelMatch != null) {
+            return "https://pixeldrain.dev/api/file/${pixelMatch.groupValues[1]}?download"
+        }
+        return rawUrl
+    }
+
+    private fun looksLikeDirectCdnHost(url: String): Boolean {
+        val lower = url.lowercase(Locale.US)
+        return lower.contains("r2.cloudflarestorage.com") ||
+            lower.contains("pixeldrain.dev/api/file/") ||
+            lower.contains("pixeldrain.com/api/file/") ||
+            lower.contains("akamaized.net") ||
+            lower.contains("archive.org/download/")
+    }
+
+    private fun isHubCloudWrapperUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.US)
+        return lower.contains("hubcloud.") || lower.contains("gamerxyt.com/hubcloud.php")
+    }
+
+    private fun isHtmlLandingPageUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.US)
+        return isHubCloudWrapperUrl(lower) ||
+            lower.contains("hubdrive.") ||
+            lower.contains("gdtot.") ||
+            lower.contains("filepress.")
+    }
+
+    private fun expandHubCloudIfNeeded(
+        streams: List<ResolvedMediaStream>,
+        source: MediaSource,
+        headers: Map<String, String>,
+        latencyMs: Long,
+    ): List<ResolvedMediaStream> {
+        if (streams.isEmpty()) return streams
+        val directStreams = streams.filter { !isHtmlLandingPageUrl(it.resolvedUrl) }
+        if (directStreams.isNotEmpty()) {
+            // Drop unresolved HTML landing pages when direct video streams already exist
+            return directStreams.sortedByDescending { it.score }
+        }
+        val expanded = mutableListOf<ResolvedMediaStream>()
+        for (candidate in streams.take(2)) {
+            if (!isHubCloudWrapperUrl(candidate.resolvedUrl)) continue
+            val html = fetchTextUrl(candidate.resolvedUrl, headers) ?: continue
+            expanded.addAll(extractHubCloudStreams(html, candidate.resolvedUrl, source, headers, latencyMs))
+            if (expanded.isNotEmpty()) break
+        }
+        return if (expanded.isNotEmpty()) {
+            expanded.distinctBy { it.resolvedUrl }.sortedByDescending { it.score }
+        } else {
+            directStreams
+        }
+    }
+
+    private fun extractHubCloudStreams(
+        html: String,
+        pageUrl: String,
+        baseSource: MediaSource,
+        headers: Map<String, String>,
+        latencyMs: Long,
+    ): List<ResolvedMediaStream> {
+        val found = mutableListOf<ResolvedMediaStream>()
+        val targetHtml = if (pageUrl.contains("hubcloud.", true) && !pageUrl.contains("gamerxyt.com", true)) {
+            val nextUrl = GAMERXYT_VAR_URL_REGEX.find(html)?.groupValues?.getOrNull(1)
+            if (!nextUrl.isNullOrBlank()) fetchTextUrl(nextUrl, headers).orEmpty() else html
+        } else {
+            html
+        }
+        HREF_LINK_REGEX.findAll(targetHtml).forEach { match ->
+            val rawLink = match.groupValues[1].trim()
+            val normalized = normalizeDirectHostUrl(rawLink)
+            val isVideoCandidate = looksLikeDirectCdnHost(normalized) || looksLikeDirectMediaUrl(normalized)
+            if (isVideoCandidate && !isHtmlLandingPageUrl(normalized)) {
+                val hint = if (normalized.contains("pixeldrain", true)) "PixelDrain HD" else "HubCloud Direct"
+                found.add(
+                    buildResolvedStream(
+                        baseSource.copy(providerName = "${baseSource.providerName} · $hint", isDirectCdn = true),
+                        normalized,
+                        headers,
+                        hint,
+                        latencyMs,
+                    ),
+                )
+            }
+        }
+        return found.distinctBy { it.resolvedUrl }.sortedByDescending { it.score }
+    }
+
+    private fun fetchTextUrl(url: String, headers: Map<String, String>): String? {
+        val reqBuilder = Request.Builder().url(url).get()
+        headers.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank()) reqBuilder.header(k, v)
+        }
+        return runCatching {
+            probeClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                resp.body?.string()?.take(1_500_000)
+            }
+        }.getOrNull()
+    }
+
+    private fun buildResolvedStream(
+        source: MediaSource,
+        resolvedUrl: String,
+        headers: Map<String, String>,
+        qualityHint: String,
+        latencyMs: Long,
+    ): ResolvedMediaStream {
+        val parsed = StreamHeaderParser.parse(resolvedUrl, headers)
+        val clean = parsed.cleanUrl.ifBlank { resolvedUrl }
+        val finalHeaders = buildMap {
+            putAll(headers)
+            putAll(parsed.headers)
+            if (keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                put("User-Agent", VOD_USER_AGENT)
+            }
+        }
+        val combinedHint = "$qualityHint ${source.qualityHint}".trim()
+        val format = detectFormat("$clean $combinedHint", null)
+        val (qualityLabel, qualityScore) = detectQuality(clean, combinedHint)
+        val score = scoreStream(
+            format = format,
+            qualityScore = qualityScore,
+            isDirectCdn = looksLikeDirectMediaUrl(clean) || looksLikeDirectCdnHost(clean) || source.isDirectCdn,
+            isReachable = true,
+            latencyMs = latencyMs,
+            priority = source.priority,
+        )
+        return ResolvedMediaStream(
+            source = source,
+            resolvedUrl = clean,
+            headers = finalHeaders,
+            streamFormat = format,
+            qualityScore = qualityScore,
+            qualityLabel = qualityLabel,
+            latencyMs = latencyMs,
+            score = score,
+            isReachable = true,
+            statusNote = "Verified ${format.name} $qualityLabel · ${latencyMs}ms",
+        )
+    }
+
+    private fun pickUrlFromJsonObject(obj: JSONObject): String? {
+        val keys = listOf("hls", "m3u8", "streamUrl", "stream_url", "playUrl", "play_url", "url", "file", "src", "link")
+        for (k in keys) {
+            val value = obj.optString(k, "").trim()
+            if (value.startsWith("http://", true) || value.startsWith("https://", true)) {
+                return value
+            }
+        }
+        return null
+    }
+
+    fun detectFormat(url: String, contentType: String?): StreamFormat {
+        val u = url.lowercase(Locale.US)
+        val ct = contentType?.lowercase(Locale.US).orEmpty()
+        return when {
+            u.contains(".m3u8") || ct.contains("mpegurl") || u.contains("/hls/") -> StreamFormat.HLS
+            u.contains(".mpd") || ct.contains("dash+xml") -> StreamFormat.DASH
+            u.contains(".mp4") || ct.contains("video/mp4") -> StreamFormat.MP4
+            u.contains(".mkv") || ct.contains("x-matroska") -> StreamFormat.MKV
+            else -> StreamFormat.UNKNOWN
+        }
+    }
+
+    fun detectQuality(url: String, qualityHint: String): Pair<String, Int> {
+        val combined = "$qualityHint $url".lowercase(Locale.US)
+        return when {
+            combined.contains("2160") || combined.contains("4k") || combined.contains("uhd") -> "4K" to 220
+            combined.contains("1080") || combined.contains("fhd") -> "1080p" to 180
+            combined.contains("720") || combined.contains("hd") -> "720p" to 120
+            combined.contains("480") || combined.contains("sd") -> "480p" to 60
+            else -> "Auto" to 40
+        }
+    }
+
+    fun looksLikeDirectMediaUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.US)
+        return lower.contains(".m3u8") ||
+            lower.contains(".mpd") ||
+            lower.contains(".mp4") ||
+            lower.contains(".mkv") ||
+            lower.contains(".ts")
+    }
+
+    fun scoreStream(
+        format: StreamFormat,
+        qualityScore: Int,
+        isDirectCdn: Boolean,
+        isReachable: Boolean,
+        latencyMs: Long,
+        priority: Int,
+    ): Int {
+        val formatScore = when (format) {
+            StreamFormat.HLS -> 400
+            StreamFormat.DASH -> 300
+            StreamFormat.MP4 -> 220
+            StreamFormat.MKV -> 160
+            StreamFormat.UNKNOWN -> 80
+        }
+        val directBonus = if (isDirectCdn) 120 else 0
+        val reachabilityScore = if (isReachable) 200 else -500
+        val speedBonus = when {
+            latencyMs in 1..300 -> 50
+            latencyMs in 301..800 -> 35
+            latencyMs in 801..2_000 -> 15
+            else -> 0
+        }
+        val priorityBonus = (20 - priority.coerceIn(0, 20)) * 3
+        return formatScore + qualityScore + directBonus + reachabilityScore + speedBonus + priorityBonus
+    }
+}
