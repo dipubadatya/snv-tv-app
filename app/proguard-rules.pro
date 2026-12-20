@@ -1,12 +1,24 @@
 -keep class com.snv.ottplayer.domain.model.** { *; }
 -keep class com.snv.ottplayer.data.remote.** { *; }
--keepattributes *Annotation*, InnerClasses
+-keepattributes Signature, InnerClasses, EnclosingMethod, *Annotation*
+
 -keepclassmembers class * {
     @kotlinx.serialization.Serializable <init>(...);
 }
--keep,includedescriptorclasses class com.snv.ottplayer.data.remote.**$$serializer { *; }
--keepclassmembers class com.snv.ottplayer.data.remote.** {
+-keep,includedescriptorclasses class com.snv.ottplayer.**$$serializer { *; }
+-keepclassmembers class com.snv.ottplayer.** {
     *** Companion;
 }
+
+-keep @androidx.annotation.Keep class * { *; }
+-keepclassmembers class * {
+    @androidx.annotation.Keep *;
+}
+
 -keep class androidx.core.content.FileProvider { *; }
 -keepclassmembers class androidx.core.content.FileProvider { *; }
+
+-dontwarn javax.naming.**
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**
+-dontwarn org.bouncycastle.**

@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+
+    <!-- Deep obsidian studio background -->
+    <path
+        android:fillColor="#08080A"
+        android:pathData="M0,0h320v180h-320z" />
+
+    <!-- Subtle elevated studio frame -->
+    <path
+        android:fillColor="#121216"
+        android:pathData="M14,14h292v152h-292z" />
+    <path
+        android:pathData="M14,14h292v152h-292z"
+        android:strokeWidth="1.5"
+        android:strokeColor="#282830" />
+
+    <!-- Cinema accent underline strip -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M56,126h52v4h-52z" />
+
+    <!-- Bold geometric "S" -->
+    <path
+        android:fillColor="#FAFAFA"
+        android:pathData="M62,72h26v7h-18v8h16c4,0 6,2 6,6v13c0,4 -2,6 -6,6h-26v-7h18v-8h-16c-4,0 -6,-2 -6,-6v-13c0,-4 2,-6 6,-6z" />
+
+    <!-- Bold geometric "N" -->
+    <path
+        android:fillColor="#FAFAFA"
+        android:pathData="M100,72h8l16,25v-25h8v40h-8l-16,-25v25h-8z" />
+
+    <!-- Bold geometric "V" -->
+    <path
+        android:fillColor="#FAFAFA"
+        android:pathData="M142,72h9l9,28l9,-28h9l-14,40h-8z" />
+
+    <!-- Red Cinema Badge for "TV" -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M190,72h74v40h-74z" />
+
+    <!-- "T" inside badge -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M200,80h22v7h-7.5v25h-7v-25h-7.5z" />
+
+    <!-- "V" inside badge -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M227,80h7.5l6.5,22l6.5,-22h7.5l-10.5,32h-7z" />
+</vector>
