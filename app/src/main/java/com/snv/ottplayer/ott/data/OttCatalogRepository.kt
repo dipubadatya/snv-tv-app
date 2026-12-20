@@ -406,6 +406,7 @@ class OttCatalogRepository(
                             if (hasRequiredSearch) continue
                             val lowerId = catId.lowercase(Locale.US)
                             val lowerName = cat.optString("name", "").lowercase(Locale.US)
+                            if (lowerId.contains("last-videos") || lowerId.contains("calendar-videos")) continue
                             // Skip web-page-only scrapers like Footballia when real video catalogs exist
                             val htmlPagePenalty = if (lowerId.contains("footballia") || lowerName.contains("highlights")) 100 else 0
                             val priorityScore = when {
@@ -462,7 +463,7 @@ class OttCatalogRepository(
         val items = if (repo.type.equals("m3u", ignoreCase = true) || trimmed.startsWith("#EXTM3U", true)) {
             OttFeedParser.parseVodM3u(trimmed, repo)
         } else {
-            OttFeedParser.parseJsonCatalog(trimmed, repo)
+            OttFeedParser.parseJsonCatalog(trimmed, repo, allowDeferredSources = true)
         }
         return RepoFetchResult(items = items, isCloudStreamBinaryRepo = false)
     }
