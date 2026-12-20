@@ -79,6 +79,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -250,7 +251,7 @@ fun HomeScreen(
     var categoriesDrawerOpen by remember { mutableStateOf(false) }
     var settingsModalOpen by remember { mutableStateOf(false) }
     var addSourceModalOpen by remember { mutableStateOf(false) }
-    var searchTriggerCount by remember { mutableStateOf(0) }
+    var searchTriggerCount by remember { mutableIntStateOf(0) }
     var searchInputActive by remember { mutableStateOf(false) }
     var digitTunerBuffer by remember { mutableStateOf("") }
 

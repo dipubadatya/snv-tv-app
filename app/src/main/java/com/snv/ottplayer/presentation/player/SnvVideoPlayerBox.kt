@@ -625,6 +625,8 @@ fun SnvVideoPlayerBox(
 
             val widthDp = with(density) { targetW.toDp() }
             val heightDp = with(density) { targetH.toDp() }
+            val latestChannel by rememberUpdatedState(channel)
+            val latestResizeMode by rememberUpdatedState(config.resizeMode)
 
             LaunchedEffect(containerW, containerH, config.resizeMode, channel.id) {
                 onSurfaceLayoutChanged(containerW, containerH, config.resizeMode)
@@ -644,7 +646,7 @@ fun SnvVideoPlayerBox(
                         holder.addCallback(object : SurfaceHolder.Callback {
                             override fun surfaceCreated(holder: SurfaceHolder) {
                                 surfaceRef = this@apply
-                                onBindSurface(channel, this@apply)
+                                onBindSurface(latestChannel, this@apply)
                             }
 
                             override fun surfaceChanged(
@@ -653,7 +655,7 @@ fun SnvVideoPlayerBox(
                                 width: Int,
                                 height: Int,
                             ) {
-                                onSurfaceLayoutChanged(containerW, containerH, config.resizeMode)
+                                onSurfaceLayoutChanged(containerW, containerH, latestResizeMode)
                             }
 
                             override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -2521,6 +2523,7 @@ private fun StreamOfflineOverlay(
     ) {
         val compactBox = maxHeight < 290.dp
         val showHeaderBadge = maxHeight >= 240.dp
+        val showAlternateServers = isFullscreen || maxHeight >= 220.dp
 
         Surface(
             color = Color(0xF5131824),
@@ -2641,7 +2644,7 @@ private fun StreamOfflineOverlay(
                     }
                 }
 
-                if (alternateServers.isNotEmpty()) {
+                if (alternateServers.isNotEmpty() && showAlternateServers) {
                     Spacer(Modifier.height(if (compactBox) 12.dp else 16.dp))
                     HorizontalDivider(color = Color(0x1EFFFFFF))
                     Spacer(Modifier.height(if (compactBox) 9.dp else 12.dp))

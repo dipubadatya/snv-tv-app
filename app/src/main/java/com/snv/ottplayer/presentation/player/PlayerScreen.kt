@@ -98,7 +98,12 @@ fun PlayerScreen(
             controller.hide(WindowInsetsCompat.Type.systemBars())
         }
         onDispose {
-            controller?.show(WindowInsetsCompat.Type.systemBars())
+            controller?.apply {
+                show(WindowInsetsCompat.Type.statusBars())
+                systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsetsCompat.Type.navigationBars())
+            }
         }
     }
 

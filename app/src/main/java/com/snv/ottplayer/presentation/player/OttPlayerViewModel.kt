@@ -882,9 +882,12 @@ class OttPlayerViewModel(
                 var chosenPremiumId: String? = null
                 val checkedIds = mutableSetOf<String>()
                 if (!currentIsCustom && currentPid !in premiumIds && orderedPremium.isNotEmpty()) {
-                    val firstTarget = orderedPremium.first()
-                    selectedProviderId.value = firstTarget.id
-                    prefs.edit().putString(KEY_LAST_PROVIDER_ID, firstTarget.id).apply()
+                    val cachedCounts = cachedChannelCountsFlow.value
+                    val cachedWorking = orderedPremium.firstOrNull { (cachedCounts[it.id] ?: 0) > 0 }
+                    if (cachedWorking != null) {
+                        selectedProviderId.value = cachedWorking.id
+                        prefs.edit().putString(KEY_LAST_PROVIDER_ID, cachedWorking.id).apply()
+                    }
                     isSyncing.value = true
 
                     for (candidate in orderedPremium) {
@@ -900,6 +903,11 @@ class OttPlayerViewModel(
                             refreshEpgGuide(candidate.epgUrl)
                             break
                         }
+                    }
+                    if (chosenPremiumId == null && selectedProviderId.value !in premiumIds) {
+                        val fallbackId = orderedPremium.first().id
+                        selectedProviderId.value = fallbackId
+                        prefs.edit().putString(KEY_LAST_PROVIDER_ID, fallbackId).apply()
                     }
                     isSyncing.value = false
                 }

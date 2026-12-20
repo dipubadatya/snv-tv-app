@@ -67,8 +67,9 @@ object ChannelLogoCache {
 
     @Volatile
     private var sharedLogoClient: OkHttpClient? = null
+    private const val FAILED_RETRY_COOLDOWN_MS = 45_000L
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<ImageBitmap?>>()
-    private val failedUrls = ConcurrentHashMap.newKeySet<String>()
+    private val failedUrlsUntil = ConcurrentHashMap<String, Long>()
     private val fetchLimiter = Semaphore(6)
 
     private fun getLogoClient(context: Context): OkHttpClient? {
@@ -103,12 +104,12 @@ object ChannelLogoCache {
     fun trim(aggressive: Boolean) {
         if (aggressive) {
             lruCache?.evictAll()
-            failedUrls.clear()
+            failedUrlsUntil.clear()
         } else {
             val cache = lruCache ?: return
             cache.trimToSize(cache.maxSize() / 2)
-            if (failedUrls.size > 300) {
-                failedUrls.clear()
+            if (failedUrlsUntil.size > 300) {
+                failedUrlsUntil.clear()
             }
         }
     }
@@ -121,7 +122,12 @@ object ChannelLogoCache {
         val cacheKey = if (maxDim != 240) "$url@$maxDim" else url
         val cache = getCache(context)
         cache.get(cacheKey)?.let { return it }
-        if (url in failedUrls) return null
+        val nowMs = System.currentTimeMillis()
+        val retryAfterMs = failedUrlsUntil[url]
+        if (retryAfterMs != null) {
+            if (nowMs < retryAfterMs) return null
+            failedUrlsUntil.remove(url)
+        }
 
         val existing = inFlight[cacheKey]
         if (existing != null) {
@@ -142,8 +148,9 @@ object ChannelLogoCache {
             }
             if (bitmap != null) {
                 cache.put(cacheKey, bitmap)
-            } else if (failedUrls.size < 600) {
-                failedUrls.add(url)
+                failedUrlsUntil.remove(url)
+            } else if (failedUrlsUntil.size < 600) {
+                failedUrlsUntil[url] = System.currentTimeMillis() + FAILED_RETRY_COOLDOWN_MS
             }
             deferred.complete(bitmap)
             bitmap
