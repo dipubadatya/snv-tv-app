@@ -10,6 +10,9 @@ import com.snv.ottplayer.data.repository.WatchStateRepositoryImpl
 import com.snv.ottplayer.domain.repository.EpgRepository
 import com.snv.ottplayer.domain.repository.PlaylistRepository
 import com.snv.ottplayer.domain.repository.WatchStateRepository
+import com.snv.ottplayer.ott.data.OttCatalogRepository
+import com.snv.ottplayer.ott.data.OttWatchProgressStore
+import com.snv.ottplayer.ott.resolver.SourceResolver
 import com.snv.ottplayer.player.engine.OttPlayerController
 import com.snv.ottplayer.player.network.NetworkClients
 import com.snv.ottplayer.presentation.components.ChannelLogoCache
@@ -46,6 +49,21 @@ class AppContainer(app: Application) {
 
     val watchStateRepository: WatchStateRepository by lazy {
         WatchStateRepositoryImpl(database.watchStateDao())
+    }
+
+    val ottCatalogRepository: OttCatalogRepository by lazy {
+        OttCatalogRepository(
+            context = app,
+            httpClient = baseHttpClient,
+        )
+    }
+
+    val ottSourceResolver: SourceResolver by lazy {
+        SourceResolver(httpClient = baseHttpClient)
+    }
+
+    val ottWatchProgressStore: OttWatchProgressStore by lazy {
+        OttWatchProgressStore(app)
     }
 
     fun createPlayerController(app: Application): OttPlayerController {

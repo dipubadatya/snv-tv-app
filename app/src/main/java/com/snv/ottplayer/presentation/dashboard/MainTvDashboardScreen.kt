@@ -156,6 +156,7 @@ private enum class NetworkTransportState {
 
 private enum class LauncherSectionKind {
     LIVE_TV,
+    MOVIES_SERIES,
     TV_SHOWS,
     TV_GUIDE,
     SETTINGS,
@@ -184,6 +185,7 @@ private data class LauncherTileItem(
 fun MainTvDashboardScreen(
     overlayModalOpen: Boolean = false,
     onNavigateToLiveTv: () -> Unit,
+    onNavigateToMovies: () -> Unit = {},
     onNavigateToShows: () -> Unit,
     onNavigateToGuide: () -> Unit,
     onNavigateToSettings: () -> Unit,
@@ -205,10 +207,11 @@ fun MainTvDashboardScreen(
     var focusedTileIndex by remember { mutableIntStateOf(0) }
     var exitDialogOpen by remember { mutableStateOf(false) }
 
-    val tileRequesters = remember { List(4) { FocusRequester() } }
+    val tileRequesters = remember { List(5) { FocusRequester() } }
 
     val launcherTiles = remember(
         onNavigateToLiveTv,
+        onNavigateToMovies,
         onNavigateToShows,
         onNavigateToGuide,
         onNavigateToSettings,
@@ -221,6 +224,14 @@ fun MainTvDashboardScreen(
                 subtitle = "Live Indian & regional channels with instant channel zapping and seamless playback",
                 eyebrow = "SNV TV LIVE BROADCAST",
                 onActivate = onNavigateToLiveTv,
+            ),
+            LauncherTileItem(
+                id = "movies_series",
+                kind = LauncherSectionKind.MOVIES_SERIES,
+                title = "Movies & Series",
+                subtitle = "On-demand movies, web series & anime with multi-source auto best-stream playback",
+                eyebrow = "SNV CINEMA ON DEMAND",
+                onActivate = onNavigateToMovies,
             ),
             LauncherTileItem(
                 id = "tv_shows",
@@ -258,7 +269,7 @@ fun MainTvDashboardScreen(
     LaunchedEffect(overlayModalOpen, exitDialogOpen) {
         if (!overlayModalOpen && !exitDialogOpen) {
             delay(50L)
-            runCatching { tileRequesters[focusedTileIndex.coerceIn(0, 3)].requestFocus() }
+            runCatching { tileRequesters[focusedTileIndex.coerceIn(0, 4)].requestFocus() }
         }
     }
 
@@ -269,10 +280,11 @@ fun MainTvDashboardScreen(
     val activeTile = launcherTiles[focusedTileIndex.coerceIn(0, launcherTiles.lastIndex)]
     val focusCenterRatio by animateFloatAsState(
         targetValue = when (focusedTileIndex) {
-            0 -> 0.30f
-            1 -> 0.43f
-            2 -> 0.57f
-            else -> 0.70f
+            0 -> 0.22f
+            1 -> 0.36f
+            2 -> 0.50f
+            3 -> 0.64f
+            else -> 0.78f
         },
         animationSpec = tween(durationMillis = 220, easing = TileEase),
         label = "dashboardFloorFocusRatio",
@@ -403,14 +415,28 @@ fun MainTvDashboardScreen(
                                 }
                             }
                         }
+                        if (launcherTiles.size > 4) {
+                            DashboardLauncherTileSlot(
+                                tile = launcherTiles[4],
+                                index = 4,
+                                isPortrait = true,
+                                isCompact = true,
+                                tileWidth = tileWidth * 2 + portraitTileGap,
+                                tileHeight = (tileHeight * 0.72f).coerceAtLeast(88.dp),
+                                isFocused = focusedTileIndex == 4,
+                                tileRequesters = tileRequesters,
+                                onFocused = { focusedTileIndex = 4 },
+                                onRequestExit = { exitDialogOpen = true },
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(18.dp))
                 }
             } else {
                 val tileGap = (screenW * 0.014f).coerceIn(10.dp, 18.dp)
-                val tileWidth = (screenW * 0.132f).coerceIn(112.dp, 182.dp)
-                val tileHeight = (tileWidth * 1.12f).coerceIn(124.dp, 204.dp)
+                val tileWidth = (screenW * 0.122f).coerceIn(104.dp, 168.dp)
+                val tileHeight = (tileWidth * 1.12f).coerceIn(116.dp, 192.dp)
 
                 Column(
                     modifier = Modifier.fillMaxSize(),
@@ -505,21 +531,25 @@ private fun DashboardLauncherTileSlot(
 ) {
     val lastIndex = tileRequesters.lastIndex
     val leftTarget = when {
+        isPortrait && index == 4 -> FocusRequester.Cancel
         isPortrait -> if (index % 2 == 0) FocusRequester.Cancel else tileRequesters[index - 1]
         index == 0 -> FocusRequester.Cancel
         else -> tileRequesters[index - 1]
     }
     val rightTarget = when {
+        isPortrait && index == 4 -> FocusRequester.Cancel
         isPortrait -> if (index % 2 == 1) FocusRequester.Cancel else tileRequesters[index + 1]
         index == lastIndex -> FocusRequester.Cancel
         else -> tileRequesters[index + 1]
     }
     val upTarget = when {
+        isPortrait && index == 4 -> tileRequesters[2]
         isPortrait && index >= 2 -> tileRequesters[index - 2]
         else -> FocusRequester.Cancel
     }
     val downTarget = when {
         isPortrait && index < 2 -> tileRequesters[index + 2]
+        isPortrait && index in 2..3 && lastIndex >= 4 -> tileRequesters[4]
         else -> FocusRequester.Cancel
     }
 
@@ -549,7 +579,7 @@ private fun DashboardLauncherTileSlot(
                 when (native.keyCode) {
                     KeyEvent.KEYCODE_DPAD_LEFT -> {
                         if (isPortrait) {
-                            if (index % 2 == 1) runCatching { tileRequesters[index - 1].requestFocus() }
+                            if (index in 1..3 && index % 2 == 1) runCatching { tileRequesters[index - 1].requestFocus() }
                         } else if (index > 0) {
                             runCatching { tileRequesters[index - 1].requestFocus() }
                         }
@@ -557,14 +587,16 @@ private fun DashboardLauncherTileSlot(
                     }
                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
                         if (isPortrait) {
-                            if (index % 2 == 0) runCatching { tileRequesters[index + 1].requestFocus() }
+                            if (index < 4 && index % 2 == 0) runCatching { tileRequesters[index + 1].requestFocus() }
                         } else if (index < lastIndex) {
                             runCatching { tileRequesters[index + 1].requestFocus() }
                         }
                         true
                     }
                     KeyEvent.KEYCODE_DPAD_UP -> {
-                        if (isPortrait && index >= 2) {
+                        if (isPortrait && index == 4) {
+                            runCatching { tileRequesters[2].requestFocus() }
+                        } else if (isPortrait && index >= 2) {
                             runCatching { tileRequesters[index - 2].requestFocus() }
                         }
                         true
@@ -572,6 +604,8 @@ private fun DashboardLauncherTileSlot(
                     KeyEvent.KEYCODE_DPAD_DOWN -> {
                         if (isPortrait && index < 2) {
                             runCatching { tileRequesters[index + 2].requestFocus() }
+                        } else if (isPortrait && index in 2..3 && lastIndex >= 4) {
+                            runCatching { tileRequesters[4].requestFocus() }
                         }
                         true
                     }
@@ -898,6 +932,38 @@ private fun TileSectionVectorIcon(
                     strokeWidth = strokePx,
                     cap = StrokeCap.Round,
                 )
+            }
+
+            LauncherSectionKind.MOVIES_SERIES -> {
+                // Cinema clapperboard / film reel outline matching the monochrome icon aesthetic
+                val boxW = w * 0.70f
+                val boxH = h * 0.56f
+                val left = (w - boxW) / 2f
+                val top = (h - boxH) / 2f
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(left, top),
+                    size = Size(boxW, boxH),
+                    cornerRadius = CornerRadius(4.dp.toPx()),
+                    style = Stroke(width = strokePx),
+                )
+                val barY = top + boxH * 0.30f
+                drawLine(
+                    color = tint,
+                    start = Offset(left, barY),
+                    end = Offset(left + boxW, barY),
+                    strokeWidth = strokePx,
+                )
+                val cx = w * 0.51f
+                val cy = barY + (boxH * 0.70f) * 0.5f
+                val triR = boxH * 0.19f
+                val playPath = Path().apply {
+                    moveTo(cx - triR * 0.55f, cy - triR * 0.85f)
+                    lineTo(cx + triR * 0.90f, cy)
+                    lineTo(cx - triR * 0.55f, cy + triR * 0.85f)
+                    close()
+                }
+                drawPath(playPath, color = tint, style = Stroke(width = strokePx, cap = StrokeCap.Round))
             }
 
             LauncherSectionKind.TV_SHOWS -> {

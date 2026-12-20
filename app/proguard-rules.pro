@@ -1,4 +1,5 @@
 -keep class com.snv.ottplayer.domain.model.** { *; }
+-keep class com.snv.ottplayer.ott.model.** { *; }
 -keep class com.snv.ottplayer.data.remote.** { *; }
 -keepattributes Signature, InnerClasses, EnclosingMethod, *Annotation*
 

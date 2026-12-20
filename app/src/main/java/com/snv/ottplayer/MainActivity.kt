@@ -29,6 +29,8 @@ import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import android.content.Intent
+import com.snv.ottplayer.ott.ui.MovieHomeActivity
 import com.snv.ottplayer.presentation.components.OtaUpdateDialog
 import com.snv.ottplayer.presentation.components.SnvIntroOverlay
 import com.snv.ottplayer.presentation.components.SnvIntroSession
@@ -145,6 +147,9 @@ class MainActivity : ComponentActivity() {
                             MainTvDashboardScreen(
                                 overlayModalOpen = dashboardSettingsOpen || availableAppUpdate != null,
                                 onNavigateToLiveTv = { viewModel.openLiveTv() },
+                                onNavigateToMovies = {
+                                    startActivity(Intent(this@MainActivity, MovieHomeActivity::class.java))
+                                },
                                 onNavigateToShows = { viewModel.openTvShows() },
                                 onNavigateToGuide = { viewModel.openTvGuide() },
                                 onNavigateToSettings = {
