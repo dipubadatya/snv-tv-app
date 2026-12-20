@@ -1747,16 +1747,16 @@ private fun IptvChannelListColumn(
                                     modifier = Modifier.width(34.dp),
                                 )
 
-                                // Crisp White-Backed 16:10 Channel Logo Tile
+                                // Clean Adaptive Studio 16:10 Channel Logo Tile
                                 ChannelLogoImage(
                                     logoUrl = ch.logoUrl,
                                     channelName = ch.name,
-                                    shape = RoundedCornerShape(6.dp),
+                                    shape = RoundedCornerShape(8.dp),
                                     backgroundColor = CinemaPalette.TileBackdrop,
-                                    padding = 2.dp,
+                                    padding = 3.dp,
                                     modifier = Modifier
-                                        .width(44.dp)
-                                        .height(30.dp),
+                                        .width(48.dp)
+                                        .height(31.dp),
                                 )
 
                                 // Channel Name & Current Program Title
@@ -2811,7 +2811,7 @@ private fun SnvChannelSkeletonGrid(cols: Int, bottomPad: Dp = 104.dp) {
 }
 
 /* ========================================================================= */
-/* FULL-BLEED 16:9 CHANNEL STAGE (Full-sized artwork/logo, no tiny boxes)    */
+/* CLEAN APPLE TV / JIOTV FLAGSHIP CHANNEL LOGO TILE & CARD                  */
 /* ========================================================================= */
 @Composable
 private fun LiveTvCardStageHeader(
@@ -2821,118 +2821,29 @@ private fun LiveTvCardStageHeader(
     isFav: Boolean,
     onToggleFavorite: (() -> Unit)?,
 ) {
+    // Keep unused signature params clean & compatible while eliminating noisy overlays on artwork
+    val _keepMeta = numberBadge.isEmpty() && isCur && isFav && onToggleFavorite == null
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .aspectRatio(16f / 9f)
-            .background(CinemaPalette.TileBackdrop),
+            .aspectRatio(16f / 9.5f)
+            .padding(start = 8.dp, end = 8.dp, top = 8.dp),
     ) {
-        // Full edge-to-edge channel artwork/logo filling the entire 16:9 stage
+        // Pure unobstructed Apple TV / JioTV squircle channel icon tile
         ChannelLogoImage(
             logoUrl = channel.logoUrl,
             channelName = channel.name,
-            shape = RoundedCornerShape(0.dp),
+            shape = RoundedCornerShape(13.dp),
             backgroundColor = CinemaPalette.TileBackdrop,
-            padding = 6.dp,
+            padding = 10.dp,
+            adaptiveBackdrop = true,
             modifier = Modifier.fillMaxSize(),
         )
-
-        // Subtle top scrim so badges stay crisp over bright logos
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(38.dp)
-                .align(Alignment.TopCenter)
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(Color(0x4D000000), Color.Transparent),
-                    ),
-                ),
-        )
-
-        // Prominent Channel Number pill at top-left
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(8.dp)
-                .clip(CircleShape)
-                .background(Color(0xD90E0D0C))
-                .border(1.dp, Color(0x38FFFFFF), CircleShape)
-                .padding(horizontal = 9.dp, vertical = 3.5.dp),
-        ) {
-            Text(
-                text = numberBadge,
-                color = Color.White,
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 0.3.sp,
-                maxLines = 1,
-            )
-        }
-
-        // Top-right LIVE / HD / Favourite Star
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            if (isCur) {
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(CinemaPalette.LiveEmerald)
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                ) {
-                    Text(
-                        text = "LIVE",
-                        color = Color(0xFF031710),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        maxLines = 1,
-                    )
-                }
-            } else if (channel.isHd) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(Color(0xD90E0D0C))
-                        .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(5.dp))
-                        .padding(horizontal = 5.5.dp, vertical = 2.dp),
-                ) {
-                    Text(
-                        text = "HD",
-                        color = Color.White,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.4.sp,
-                    )
-                }
-            }
-            if (onToggleFavorite != null) {
-                Box(
-                    modifier = Modifier
-                        .size(26.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xD90E0D0C))
-                        .clickable(onClick = onToggleFavorite),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = if (isFav) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                        contentDescription = "Favourite",
-                        tint = if (isFav) SnvColors.FavGold else Color.White,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
-            }
-        }
     }
 }
 
 /* ========================================================================= */
-/* SMART TV FULL-BLEED CHANNEL CARD (Mobile, PC & Android TV)                */
+/* PREMIUM CHANNEL CARD (Mobile, PC & Android TV — JioTV x Apple TV feel)    */
 /* ========================================================================= */
 @Composable
 private fun LiveTvGlassCard(
@@ -2949,7 +2860,7 @@ private fun LiveTvGlassCard(
     val cardInteraction = remember { MutableInteractionSource() }
     val isFocused by cardInteraction.collectIsFocusedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) 1.04f else 1f,
+        targetValue = if (isFocused) 1.045f else 1f,
         animationSpec = spring(
             dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessMediumLow,
@@ -2959,20 +2870,25 @@ private fun LiveTvGlassCard(
     val borderColor by animateColorAsState(
         targetValue = when {
             isFocused -> Color.White
-            isCurrent -> CinemaPalette.LiveEmerald
-            else -> CinemaPalette.HairlineStrong
+            isCurrent -> CinemaPalette.LiveEmerald.copy(alpha = 0.85f)
+            else -> Color(0x1EFFFFFF)
         },
         label = "liveCardBorder",
     )
+    val cardSurface = when {
+        isCurrent -> Color(0xFF17221E)
+        isFocused -> Color(0xFF202026)
+        else -> Color(0xFF16161A)
+    }
 
     Surface(
-        color = Color.Transparent,
+        color = cardSurface,
         shape = RoundedCornerShape(18.dp),
         border = BorderStroke(
             width = if (isFocused || isCurrent) 2.dp else 1.dp,
             color = borderColor,
         ),
-        shadowElevation = if (isFocused) 18.dp else 8.dp,
+        shadowElevation = if (isFocused) 20.dp else 6.dp,
         modifier = modifier
             .fillMaxWidth()
             .graphicsLayer {
@@ -2980,7 +2896,6 @@ private fun LiveTvGlassCard(
                 scaleY = scale
             }
             .clip(RoundedCornerShape(18.dp))
-            .background(if (isCurrent) CinemaPalette.ActiveCardBrush else CinemaPalette.CardGradientBrush)
             .clickable(
                 interactionSource = cardInteraction,
                 indication = LocalIndication.current,
@@ -2988,7 +2903,7 @@ private fun LiveTvGlassCard(
             ),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Full edge-to-edge 16:9 artwork header
+            // Pure unobstructed Apple TV / JioTV logo tile
             LiveTvCardStageHeader(
                 channel = channel,
                 numberBadge = numberBadge,
@@ -2997,45 +2912,92 @@ private fun LiveTvGlassCard(
                 onToggleFavorite = onToggleFavorite,
             )
 
-            // Clean, crisp typography & progress footer
+            // Crisp Studio Metadata Footer: Title + Inline HD + Star / Sub-line + #CH / Thin Progress
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 11.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Text(
-                    text = channel.name,
-                    color = CinemaPalette.TextPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = nowProgram?.title ?: "${channel.language} · ${channel.genre}",
-                    color = if (isCurrent) CinemaPalette.LiveEmerald else CinemaPalette.TextSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (isCurrent) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.5.dp)
+                                .clip(CircleShape)
+                                .background(CinemaPalette.LiveEmerald),
+                        )
+                    }
+                    Text(
+                        text = channel.name,
+                        color = Color(0xFFFAFAFA),
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (channel.isHd) {
+                        HdBadge()
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onToggleFavorite),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (isFavorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                            contentDescription = "Favourite",
+                            tint = if (isFavorite) SnvColors.FavGold else Color(0xFF71717A),
+                            modifier = Modifier.size(14.5.dp),
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = nowProgram?.title ?: "${channel.language} · ${channel.genre}",
+                        color = if (isCurrent) CinemaPalette.LiveEmerald else Color(0xFFA1A1AA),
+                        fontSize = 11.5.sp,
+                        fontWeight = if (isCurrent) FontWeight.Medium else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = numberBadge.removePrefix("CH ").let { "#$it" },
+                        color = Color(0xFF71717A),
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
 
                 if (nowProgram != null) {
                     Spacer(Modifier.height(1.dp))
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(3.dp)
+                            .height(2.5.dp)
                             .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.14f)),
+                            .background(Color.White.copy(alpha = 0.10f)),
                     ) {
                         Box(
                             modifier = Modifier
                                 .fillMaxHeight()
                                 .fillMaxWidth(progressFraction)
                                 .background(
-                                    if (isCurrent) CinemaPalette.LiveEmerald else Color.White.copy(alpha = 0.80f),
+                                    if (isCurrent) CinemaPalette.LiveEmerald else Color.White.copy(alpha = 0.72f),
                                 ),
                         )
                     }

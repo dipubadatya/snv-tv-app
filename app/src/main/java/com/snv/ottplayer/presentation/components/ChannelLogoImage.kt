@@ -57,20 +57,31 @@ import okhttp3.Request
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 
+data class CachedLogoTile(
+    val bitmap: ImageBitmap,
+    val backdropColor: Color,
+    val isDarkBackdrop: Boolean,
+)
+
 /**
  * Lightweight bounded in-memory logo cache designed for sharp, 60fps channel logos
  * across Smart TV, Desktop, and Mobile without third-party image-library bloat.
+ * Analyzes broadcaster logo edges & foreground luminance so light, dark, and colored
+ * channel logos sit cleanly inside seamless Apple TV / JioTV style tiles.
  */
 object ChannelLogoCache {
     @Volatile
-    private var lruCache: LruCache<String, ImageBitmap>? = null
+    private var lruCache: LruCache<String, CachedLogoTile>? = null
 
     @Volatile
     private var sharedLogoClient: OkHttpClient? = null
     private const val FAILED_RETRY_COOLDOWN_MS = 45_000L
-    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<ImageBitmap?>>()
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<CachedLogoTile?>>()
     private val failedUrlsUntil = ConcurrentHashMap<String, Long>()
     private val fetchLimiter = Semaphore(6)
+
+    private val OBSIDIAN_TILE_BG = Color(0xFF131419)
+    private val ALABASTER_TILE_BG = Color(0xFFF6F7FA)
 
     private fun getLogoClient(context: Context): OkHttpClient? {
         sharedLogoClient?.let { return it }
@@ -83,7 +94,7 @@ object ChannelLogoCache {
         }
     }
 
-    private fun getCache(context: Context): LruCache<String, ImageBitmap> {
+    private fun getCache(context: Context): LruCache<String, CachedLogoTile> {
         lruCache?.let { return it }
         synchronized(this) {
             lruCache?.let { return it }
@@ -91,9 +102,9 @@ object ChannelLogoCache {
             val isLowRam = am?.isLowRamDevice == true
             val maxKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
             val cacheKb = (maxKb / if (isLowRam) 22 else 12).coerceIn(6_144, 24_576)
-            val created = object : LruCache<String, ImageBitmap>(cacheKb) {
-                override fun sizeOf(key: String, value: ImageBitmap): Int {
-                    return (value.width * value.height * 4) / 1024
+            val created = object : LruCache<String, CachedLogoTile>(cacheKb) {
+                override fun sizeOf(key: String, value: CachedLogoTile): Int {
+                    return (value.bitmap.width * value.bitmap.height * 4) / 1024
                 }
             }
             lruCache = created
@@ -115,10 +126,18 @@ object ChannelLogoCache {
     }
 
     fun getCached(context: Context, url: String): ImageBitmap? {
+        return getCache(context).get(url)?.bitmap
+    }
+
+    fun getCachedTile(context: Context, url: String): CachedLogoTile? {
         return getCache(context).get(url)
     }
 
     suspend fun load(context: Context, url: String, maxDim: Int = 240): ImageBitmap? {
+        return loadTile(context, url, maxDim)?.bitmap
+    }
+
+    suspend fun loadTile(context: Context, url: String, maxDim: Int = 240): CachedLogoTile? {
         val cacheKey = if (maxDim != 240) "$url@$maxDim" else url
         val cache = getCache(context)
         cache.get(cacheKey)?.let { return it }
@@ -134,26 +153,26 @@ object ChannelLogoCache {
             return existing.await()
         }
 
-        val deferred = CompletableDeferred<ImageBitmap?>()
+        val deferred = CompletableDeferred<CachedLogoTile?>()
         val prev = inFlight.putIfAbsent(cacheKey, deferred)
         if (prev != null) {
             return prev.await()
         }
 
         return try {
-            val bitmap = fetchLimiter.withPermit {
+            val tile = fetchLimiter.withPermit {
                 withContext(Dispatchers.IO) {
                     fetchAndDecode(context, url, maxDim)
                 }
             }
-            if (bitmap != null) {
-                cache.put(cacheKey, bitmap)
+            if (tile != null) {
+                cache.put(cacheKey, tile)
                 failedUrlsUntil.remove(url)
             } else if (failedUrlsUntil.size < 600) {
                 failedUrlsUntil[url] = System.currentTimeMillis() + FAILED_RETRY_COOLDOWN_MS
             }
-            deferred.complete(bitmap)
-            bitmap
+            deferred.complete(tile)
+            tile
         } catch (_: Throwable) {
             deferred.complete(null)
             null
@@ -162,7 +181,7 @@ object ChannelLogoCache {
         }
     }
 
-    private fun fetchAndDecode(context: Context, url: String, maxDim: Int = 240): ImageBitmap? {
+    private fun fetchAndDecode(context: Context, url: String, maxDim: Int = 240): CachedLogoTile? {
         val client = getLogoClient(context) ?: return null
         val req = Request.Builder()
             .url(url)
@@ -193,7 +212,101 @@ object ChannelLogoCache {
                 inScaled = false
             }
             val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return@use null
-            trimTransparentPadding(decoded).asImageBitmap()
+            val trimmed = trimTransparentPadding(decoded)
+            val (backdrop, isDark) = resolveStudioBackdrop(trimmed)
+            CachedLogoTile(
+                bitmap = trimmed.asImageBitmap(),
+                backdropColor = backdrop,
+                isDarkBackdrop = isDark,
+            )
+        }
+    }
+
+    /**
+     * Samples perimeter & foreground luminance so dark JPEG logos melt seamlessly into obsidian
+     * tiles, white transparent PNGs glow on charcoal tiles, and colored/dark logos sit on crisp light plates.
+     */
+    private fun resolveStudioBackdrop(bmp: Bitmap): Pair<Color, Boolean> {
+        val w = bmp.width
+        val h = bmp.height
+        if (w < 4 || h < 4) return ALABASTER_TILE_BG to false
+
+        val cornerCoords = listOf(
+            0 to 0,
+            w - 1 to 0,
+            0 to h - 1,
+            w - 1 to h - 1,
+            w / 2 to 0,
+            w / 2 to h - 1,
+            0 to h / 2,
+            w - 1 to h / 2,
+        )
+        var opaqueEdgeCount = 0
+        var sumR = 0L
+        var sumG = 0L
+        var sumB = 0L
+        val edgeSamples = ArrayList<Int>(cornerCoords.size)
+        for ((x, y) in cornerCoords) {
+            val px = bmp.getPixel(x, y)
+            val a = (px ushr 24) and 0xFF
+            if (a >= 230) {
+                opaqueEdgeCount++
+                sumR += (px ushr 16) and 0xFF
+                sumG += (px ushr 8) and 0xFF
+                sumB += px and 0xFF
+                edgeSamples.add(px)
+            }
+        }
+
+        if (opaqueEdgeCount >= 6) {
+            val avgR = (sumR / opaqueEdgeCount).toInt()
+            val avgG = (sumG / opaqueEdgeCount).toInt()
+            val avgB = (sumB / opaqueEdgeCount).toInt()
+            val uniformEdges = edgeSamples.count { px ->
+                val dr = kotlin.math.abs(((px ushr 16) and 0xFF) - avgR)
+                val dg = kotlin.math.abs(((px ushr 8) and 0xFF) - avgG)
+                val db = kotlin.math.abs((px and 0xFF) - avgB)
+                dr + dg + db < 48
+            } >= 5
+            if (uniformEdges) {
+                val lum = (0.299 * avgR + 0.587 * avgG + 0.114 * avgB) / 255.0
+                val normalized = when {
+                    avgR < 24 && avgG < 24 && avgB < 26 -> OBSIDIAN_TILE_BG
+                    avgR > 240 && avgG > 240 && avgB > 240 -> ALABASTER_TILE_BG
+                    else -> Color(avgR, avgG, avgB)
+                }
+                return normalized to (lum < 0.5)
+            }
+        }
+
+        // Transparent or irregular edge artwork: inspect foreground pixel luminance
+        var lumSum = 0.0
+        var lumCount = 0
+        val stepX = (w / 10).coerceAtLeast(1)
+        val stepY = (h / 10).coerceAtLeast(1)
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                val px = bmp.getPixel(x, y)
+                val a = (px ushr 24) and 0xFF
+                if (a > 90) {
+                    val r = (px ushr 16) and 0xFF
+                    val g = (px ushr 8) and 0xFF
+                    val b = px and 0xFF
+                    lumSum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+                    lumCount++
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+
+        val avgFgLum = if (lumCount > 0) lumSum / lumCount else 0.35
+        return if (avgFgLum > 0.72) {
+            OBSIDIAN_TILE_BG to true
+        } else {
+            ALABASTER_TILE_BG to false
         }
     }
 
@@ -318,54 +431,59 @@ fun ChannelLogoImage(
     shape: Shape = RoundedCornerShape(10.dp),
     backgroundColor: Color = SnvColors.LogoPlateLight,
     padding: Dp = 4.dp,
+    adaptiveBackdrop: Boolean = true,
 ) {
     val context = LocalContext.current
-    var bitmap by remember(logoUrl) {
-        mutableStateOf(logoUrl?.let { ChannelLogoCache.getCached(context, it) })
+    var tile by remember(logoUrl) {
+        mutableStateOf(logoUrl?.let { ChannelLogoCache.getCachedTile(context, it) })
     }
 
     LaunchedEffect(logoUrl) {
-        if (!logoUrl.isNullOrBlank() && bitmap == null) {
-            bitmap = ChannelLogoCache.load(context, logoUrl, maxDim = 240)
+        if (!logoUrl.isNullOrBlank() && tile == null) {
+            tile = ChannelLogoCache.loadTile(context, logoUrl, maxDim = 240)
         }
     }
 
-    val plateBrush = remember(backgroundColor) {
-        Brush.linearGradient(
-            colors = listOf(
-                Color.White,
-                backgroundColor,
-                Color(0xFFE2E8F0),
-            ),
-            start = Offset.Zero,
-            end = Offset(160f, 160f),
-        )
+    val loadedTile = tile
+    val isFallbackDark = loadedTile == null && backgroundColor == Color.Transparent
+    val resolvedBg = when {
+        loadedTile != null && adaptiveBackdrop -> loadedTile.backdropColor
+        isFallbackDark -> Color(0xFF1A1B20)
+        else -> backgroundColor
     }
+    val isDarkSurface = loadedTile?.isDarkBackdrop ?: isFallbackDark
+
+    val rimColor = if (isDarkSurface) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.06f)
 
     Box(
         modifier = modifier
             .clip(shape)
-            .background(plateBrush)
+            .background(resolvedBg)
             .drawBehind {
-                // Subtle top specular highlight & inner depth so both white and dark broadcaster logos pop
+                // Gentle Apple TV studio top-to-bottom lighting sheen without noisy diagonal seams
                 drawRect(
                     brush = Brush.verticalGradient(
                         colors = listOf(
-                            Color.White.copy(alpha = 0.65f),
+                            Color.White.copy(alpha = if (isDarkSurface) 0.07f else 0.35f),
                             Color.Transparent,
-                            Color(0x140F172A),
+                            Color.Black.copy(alpha = if (isDarkSurface) 0.16f else 0.04f),
                         ),
                     ),
                 )
             }
-            .border(1.dp, Color(0x280F172A), shape)
+            .then(
+                if (backgroundColor != Color.Transparent) {
+                    Modifier.border(0.75.dp, rimColor, shape)
+                } else {
+                    Modifier
+                },
+            )
             .padding(padding),
         contentAlignment = Alignment.Center,
     ) {
-        val loaded = bitmap
-        if (loaded != null) {
+        if (loadedTile != null) {
             Image(
-                bitmap = loaded,
+                bitmap = loadedTile.bitmap,
                 contentDescription = channelName,
                 contentScale = ContentScale.Fit,
                 filterQuality = FilterQuality.High,
@@ -375,10 +493,10 @@ fun ChannelLogoImage(
             val monogram = remember(channelName) { buildChannelMonogram(channelName) }
             Text(
                 text = monogram,
-                color = Color(0xFF0F172A),
+                color = if (isDarkSurface) Color(0xFFE4E4E7) else Color(0xFF18181B),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 0.3.sp,
+                letterSpacing = 0.4.sp,
                 textAlign = TextAlign.Center,
                 maxLines = 2,
                 overflow = TextOverflow.Clip,
