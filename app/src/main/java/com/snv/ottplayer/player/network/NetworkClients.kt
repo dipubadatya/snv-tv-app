@@ -46,6 +46,13 @@ import javax.net.ssl.X509TrustManager
  */
 class NetworkClients {
 
+    companion object {
+        const val DEFAULT_PLAYER_USER_AGENT =
+            "plaYtv/7.1.3 (Linux; Android 11; Build/RP1A.200720.011) ExoPlayerLib/2.18.7"
+        const val STREAM_CONNECT_TIMEOUT_MS = 15_000
+        const val STREAM_READ_TIMEOUT_MS = 15_000
+    }
+
     val cookieManager: CookieManager by lazy {
         CookieManager(null, CookiePolicy.ACCEPT_ALL).also { manager ->
             if (CookieHandler.getDefault() == null) {
@@ -120,10 +127,7 @@ class NetworkClients {
     }
 
     fun defaultUserAgent(): String {
-        defaultUserAgentOverride?.let { return it }
-        val release = Build.VERSION.RELEASE ?: "13"
-        val locale = Locale.getDefault().toString()
-        return "OTTPlayer/1.0.0 (Linux;Android $release; $locale) ExoPlayerLib/2.15.1"
+        return defaultUserAgentOverride ?: DEFAULT_PLAYER_USER_AGENT
     }
 
     fun setDefaultUserAgentOverride(ua: String?) {
@@ -153,8 +157,8 @@ class NetworkClients {
         cookieManager // ensure CookieHandler initialized
         val builder = OkHttpClient.Builder()
             .connectionPool(sharedConnectionPool)
-            .connectTimeout(10_000L, TimeUnit.MILLISECONDS)
-            .readTimeout(20_000L, TimeUnit.MILLISECONDS)
+            .connectTimeout(STREAM_CONNECT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(STREAM_READ_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
             .writeTimeout(20_000L, TimeUnit.MILLISECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
@@ -186,12 +190,14 @@ class NetworkClients {
         }
     }
 
-    /** Streaming client matching `Lu72.o`: 7s connect / 12s read / shared keep-alive pool for zero-delay segments. */
+    /** Streaming client: 15s connect/read, cross-protocol redirects, & shared keep-alive pool. */
     fun buildStreamingClient(base: OkHttpClient): OkHttpClient {
         streamingClientCache[base]?.let { return it }
         return base.newBuilder()
-            .connectTimeout(7L, TimeUnit.SECONDS)
-            .readTimeout(12L, TimeUnit.SECONDS)
+            .connectTimeout(STREAM_CONNECT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(STREAM_READ_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
             .retryOnConnectionFailure(true)
             .build()
             .also { streamingClientCache.putIfAbsent(base, it) }

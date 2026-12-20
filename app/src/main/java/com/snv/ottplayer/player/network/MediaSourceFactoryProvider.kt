@@ -9,6 +9,8 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.dash.DashMediaSource
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
@@ -99,6 +101,40 @@ class MediaSourceFactoryProvider(
         }
     }
 
+    fun cleanStreamUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        val pipeIdx = trimmed.indexOf('|')
+        return if (pipeIdx >= 0) trimmed.substring(0, pipeIdx).trim() else trimmed
+    }
+
+    fun createHttpDataSourceFactory(
+        httpClient: OkHttpClient,
+        userAgent: String,
+        headers: Map<String, String>,
+        usePlatformHttpStack: Boolean = true,
+    ): HttpDataSource.Factory {
+        val effectiveUa = networkClients.sanitizeHeaderValue(
+            userAgent.ifBlank { NetworkClients.DEFAULT_PLAYER_USER_AGENT },
+        )
+        val filteredHeaders = headers
+            .filterKeys { k -> k.isNotBlank() && !k.equals("User-Agent", ignoreCase = true) }
+            .mapValues { (_, v) -> networkClients.sanitizeHeaderValue(v) }
+            .filterValues { it.isNotEmpty() }
+
+        return if (usePlatformHttpStack) {
+            DefaultHttpDataSource.Factory()
+                .setUserAgent(effectiveUa)
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(NetworkClients.STREAM_CONNECT_TIMEOUT_MS)
+                .setReadTimeoutMs(NetworkClients.STREAM_READ_TIMEOUT_MS)
+                .setDefaultRequestProperties(filteredHeaders)
+        } else {
+            OkHttpDataSource.Factory(httpClient)
+                .setUserAgent(effectiveUa)
+                .setDefaultRequestProperties(filteredHeaders)
+        }
+    }
+
     fun createMediaSource(
         channel: Channel,
         httpClient: OkHttpClient,
@@ -107,6 +143,7 @@ class MediaSourceFactoryProvider(
         customUserAgent: String?,
         forcedFormatOverride: StreamFormat? = null,
         defaultFallbackFormat: StreamFormat = StreamFormat.HLS,
+        usePlatformHttpStack: Boolean = true,
     ): MediaSource {
         val parsed = StreamHeaderParser.parse(
             rawUrl = channel.streamUrl,
@@ -120,8 +157,7 @@ class MediaSourceFactoryProvider(
         val effectiveUa = networkClients.sanitizeHeaderValue(
             parsed.userAgent ?: networkClients.defaultUserAgent(),
         )
-        headers.remove("User-Agent")
-        headers.remove("user-agent")
+        headers.keys.removeAll { it.equals("User-Agent", ignoreCase = true) }
 
         val format = forcedFormatOverride ?: detectStreamFormat(
             url = parsed.cleanUrl,
@@ -129,10 +165,13 @@ class MediaSourceFactoryProvider(
             defaultFallback = defaultFallbackFormat,
         )
 
-        val okFactory = OkHttpDataSource.Factory(httpClient)
-            .setUserAgent(effectiveUa)
-            .setDefaultRequestProperties(headers)
-        val upstreamFactory: DataSource.Factory = DefaultDataSource.Factory(context, okFactory)
+        val httpFactory = createHttpDataSourceFactory(
+            httpClient = httpClient,
+            userAgent = effectiveUa,
+            headers = headers,
+            usePlatformHttpStack = usePlatformHttpStack,
+        )
+        val upstreamFactory: DataSource.Factory = DefaultDataSource.Factory(context, httpFactory)
 
         val mediaItem = buildMediaItem(parsed.cleanUrl, channel, format)
         val drmProvider = buildDrmSessionManagerProvider(channel.drmConfig, httpClient, effectiveUa, headers)
@@ -148,6 +187,8 @@ class MediaSourceFactoryProvider(
             StreamFormat.HLS -> {
                 val hlsExtractorFlags = resolveHlsFlags(extractorQualityMode, allowNonIdrKeyframes)
                 val hlsExtractorFactory = DefaultHlsExtractorFactory(hlsExtractorFlags, true)
+                // Use the exact same HttpDataSource.Factory (DefaultDataSource wraps http/https cleanly)
+                // so manifest, AES-128 #EXT-X-KEY fetches, and video chunks share identical UA, timeouts & headers.
                 HlsMediaSource.Factory(upstreamFactory)
                     .setExtractorFactory(hlsExtractorFactory)
                     .setAllowChunklessPreparation(true)
@@ -216,9 +257,10 @@ class MediaSourceFactoryProvider(
     }
 
     private fun buildMediaItem(url: String, channel: Channel, format: StreamFormat): MediaItem {
+        val cleanBaseUrl = cleanStreamUrl(url)
         val builder = MediaItem.Builder()
             .setMediaId(channel.id)
-            .setUri(Uri.parse(url.trim()))
+            .setUri(Uri.parse(cleanBaseUrl))
             .setLiveConfiguration(
                 MediaItem.LiveConfiguration.Builder()
                     .setMinOffsetMs(3_500L)
@@ -228,7 +270,7 @@ class MediaSourceFactoryProvider(
             )
 
         when (format) {
-            StreamFormat.HLS -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            StreamFormat.HLS, StreamFormat.AUTO -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
             StreamFormat.DASH -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
             StreamFormat.SMOOTH_STREAMING -> builder.setMimeType(MimeTypes.APPLICATION_SS)
             StreamFormat.RTSP -> builder.setMimeType(MimeTypes.APPLICATION_RTSP)

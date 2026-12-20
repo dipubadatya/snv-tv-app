@@ -17,6 +17,7 @@ import com.snv.ottplayer.domain.model.ProviderType
 import com.snv.ottplayer.domain.model.StreamFormat
 import com.snv.ottplayer.player.codec.AudioDelayProcessor
 import com.snv.ottplayer.player.config.BufferTiers
+import com.snv.ottplayer.player.network.NetworkClients
 import com.snv.ottplayer.player.network.StreamHeaderParser
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
@@ -377,5 +378,26 @@ class EngineAndParsersTest {
             RemotePlaylistConfigLoader.hashPremiumCode("SNV2025PRO") ==
                 RemotePlaylistConfigLoader.hashPremiumCode("SNV2026PRO"),
         )
+    }
+
+    @Test
+    fun `streaming http client sets playtv user agent, 15s timeouts, and cross-protocol redirects`() {
+        val clients = NetworkClients()
+        assertEquals(
+            "plaYtv/7.1.3 (Linux; Android 11; Build/RP1A.200720.011) ExoPlayerLib/2.18.7",
+            clients.defaultUserAgent(),
+        )
+
+        val base = clients.buildBaseClient()
+        val streaming = clients.buildStreamingClient(base)
+        assertEquals(15_000, streaming.connectTimeoutMillis)
+        assertEquals(15_000, streaming.readTimeoutMillis)
+        assertTrue(streaming.followRedirects)
+        assertTrue(streaming.followSslRedirects)
+
+        val httpPipe = StreamHeaderParser.parse("http://live.example.com/stream.m3u8|User-Agent=Custom/1.0")
+        assertEquals("http://live.example.com/stream.m3u8", httpPipe.cleanUrl)
+        val httpsPipe = StreamHeaderParser.parse("https://live.example.com/master.m3u8|Referer=https://ref.example.com")
+        assertEquals("https://live.example.com/master.m3u8", httpsPipe.cleanUrl)
     }
 }

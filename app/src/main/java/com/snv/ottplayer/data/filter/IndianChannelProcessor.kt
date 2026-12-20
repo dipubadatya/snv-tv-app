@@ -660,6 +660,7 @@ object IndianChannelProcessor {
 
         val userAgents = listOfNotNull(
             parsed.userAgent,
+            NetworkClients.DEFAULT_PLAYER_USER_AGENT,
             "VLC/3.0.21 LibVLC/3.0.21",
         ).distinct()
 

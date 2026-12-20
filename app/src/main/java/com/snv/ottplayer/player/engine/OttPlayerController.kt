@@ -16,11 +16,16 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import com.snv.ottplayer.domain.model.AudioExtensionMode
 import com.snv.ottplayer.domain.model.Channel
+import com.snv.ottplayer.domain.model.DohProvider
 import com.snv.ottplayer.domain.model.MediaKind
 import com.snv.ottplayer.domain.model.PlaybackTelemetry
 import com.snv.ottplayer.domain.model.PlaybackTrackInfo
@@ -91,6 +96,7 @@ class OttPlayerController(
     private var formatAttemptIndex: Int = 0
     private var uaAttemptIndex: Int = 0
     private var forceInsecureSslRetry: Boolean = false
+    private var useOkHttpFallbackRetry: Boolean = false
     private var activeTierOverride: Int? = null
     private val rebufferTimestampsMs = ArrayDeque<Long>()
 
@@ -117,6 +123,38 @@ class OttPlayerController(
     private val frameMetadataListener = VideoFrameMetadataListener { _, releaseTimeNs, _, _ ->
         fpsTracker.onFrame(releaseTimeNs)
     }
+    private val analyticsErrorLogger = object : AnalyticsListener {
+        override fun onLoadError(
+            eventTime: AnalyticsListener.EventTime,
+            loadEventInfo: LoadEventInfo,
+            mediaLoadData: MediaLoadData,
+            error: java.io.IOException,
+            wasCanceled: Boolean,
+        ) {
+            if (wasCanceled) return
+            val httpErr = generateSequence<Throwable>(error) { it.cause }
+                .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                .firstOrNull()
+            val kindLabel = when (mediaLoadData.dataType) {
+                C.DATA_TYPE_MANIFEST -> "MANIFEST"
+                C.DATA_TYPE_DRM -> "DRM_OR_KEY"
+                C.DATA_TYPE_MEDIA -> "CHUNK"
+                else -> "DATA(${mediaLoadData.dataType})"
+            }
+            if (httpErr != null) {
+                Log.e(
+                    TAG,
+                    "Load error [$kindLabel] HTTP ${httpErr.responseCode} (${httpErr.responseMessage}) uri=${loadEventInfo.uri}",
+                    httpErr,
+                )
+            } else {
+                Log.w(
+                    TAG,
+                    "Load error [$kindLabel] uri=${loadEventInfo.uri}: ${error.javaClass.simpleName}: ${error.message}",
+                )
+            }
+        }
+    }
 
     private val _telemetry = MutableStateFlow(PlaybackTelemetry())
     val telemetry: StateFlow<PlaybackTelemetry> = _telemetry.asStateFlow()
@@ -131,6 +169,7 @@ class OttPlayerController(
         private const val OFFLINE_NOTICE = "No internet connection"
 
         private val FALLBACK_USER_AGENTS = listOf(
+            NetworkClients.DEFAULT_PLAYER_USER_AGENT,
             "VLC/3.0.21 LibVLC/3.0.21",
             "Lavf/60.3.100",
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
@@ -201,6 +240,7 @@ class OttPlayerController(
         tracksDirty = true
         cachedTracks = emptyList()
         forceInsecureSslRetry = config.allowInsecureSsl
+        useOkHttpFallbackRetry = !config.proxyUri.isNullOrBlank() || config.dohProvider != DohProvider.NONE
         activeTierOverride = null
         rebufferTimestampsMs.clear()
 
@@ -392,6 +432,7 @@ class OttPlayerController(
         }
 
         player.setVideoFrameMetadataListener(frameMetadataListener)
+        player.addAnalyticsListener(analyticsErrorLogger)
 
         currentSurfaceView?.let { player.setVideoSurfaceView(it) }
 
@@ -492,6 +533,7 @@ class OttPlayerController(
             allowNonIdrKeyframes = provider?.allowNonIdrKeyframes ?: true,
             customUserAgent = attemptUa,
             forcedFormatOverride = candidateFormat,
+            usePlatformHttpStack = !useOkHttpFallbackRetry,
         )
         player.setMediaSource(mediaSource)
         player.playWhenReady = true
@@ -507,7 +549,21 @@ class OttPlayerController(
         streamingClient: OkHttpClient,
         error: PlaybackException,
     ) {
-        Log.w(TAG, "Playback error ${error.errorCodeName} on ${channel.name}, recovering silently")
+        val httpError = generateSequence<Throwable>(error) { it.cause }
+            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+            .firstOrNull()
+        val codecError = generateSequence<Throwable>(error) { it.cause }
+            .filterIsInstance<MediaCodecRenderer.DecoderInitializationException>()
+            .firstOrNull()
+        val baseUrl = mediaSourceProvider.cleanStreamUrl(channel.streamUrl)
+        Log.e(
+            TAG,
+            "PlaybackException [${error.errorCodeName}(${error.errorCode})] channel=${channel.name} " +
+                "http=${httpError?.responseCode ?: -1} httpUri=${httpError?.dataSpec?.uri ?: baseUrl} " +
+                "codec=${codecError?.mimeType ?: codecError?.codecInfo?.name ?: "none"} " +
+                "okHttpFallback=$useOkHttpFallbackRetry uaIdx=$uaAttemptIndex",
+            error,
+        )
 
         // 1. Live window drift recovery
         if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
@@ -526,18 +582,16 @@ class OttPlayerController(
             return
         }
 
-        // 3. SSL handshake failure -> auto-enable TrustAll SSL retry
+        // 3. SSL handshake failure -> switch to OkHttp TrustAll SSL stack
         val sslFailure = generateSequence<Throwable>(error) { it.cause }.any { it is SSLException }
-        if (sslFailure && !forceInsecureSslRetry) {
+        if (sslFailure && (!forceInsecureSslRetry || !useOkHttpFallbackRetry)) {
             forceInsecureSslRetry = true
+            useOkHttpFallbackRetry = true
             prepareCurrentAttempt()
             return
         }
 
-        // 4. HTTP 401/403/406/458 -> rotate User-Agent
-        val httpError = generateSequence<Throwable>(error) { it.cause }
-            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
-            .firstOrNull()
+        // 4. HTTP 401/403/406/458 -> alternate between DefaultHttpDataSource and OkHttpDataSource, then rotate User-Agent
         lastFailureCategory = when {
             DeviceCapabilityDetector.detectNetworkSpeed(context) == NetworkSpeedClass.OFFLINE -> FailureCategory.OFFLINE
             httpError?.responseCode in listOf(401, 403, 406, 458) -> FailureCategory.RESTRICTED
@@ -547,14 +601,20 @@ class OttPlayerController(
                 error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED -> FailureCategory.UNSUPPORTED
             else -> FailureCategory.UNREACHABLE
         }
-        if (httpError != null &&
-            httpError.responseCode in listOf(401, 403, 406, 458) &&
-            uaAttemptIndex < FALLBACK_USER_AGENTS.size
-        ) {
-            uaAttemptIndex += 1
-            _telemetry.value = _telemetry.value.copy(loadingStage = "Trying alternate route...")
-            prepareCurrentAttempt()
-            return
+        if (httpError != null && httpError.responseCode in listOf(401, 403, 406, 458)) {
+            if (!useOkHttpFallbackRetry) {
+                useOkHttpFallbackRetry = true
+                _telemetry.value = _telemetry.value.copy(loadingStage = "Retrying stream connection...")
+                prepareCurrentAttempt()
+                return
+            }
+            if (uaAttemptIndex < FALLBACK_USER_AGENTS.size) {
+                uaAttemptIndex += 1
+                useOkHttpFallbackRetry = !config.proxyUri.isNullOrBlank() || config.dohProvider != DohProvider.NONE
+                _telemetry.value = _telemetry.value.copy(loadingStage = "Trying alternate route...")
+                prepareCurrentAttempt()
+                return
+            }
         }
 
         // 5. Format / Parser / Input mismatch -> step through HLS <-> MPEG-TS <-> Progressive
@@ -631,9 +691,10 @@ class OttPlayerController(
                 return@launch
             }
 
-            // Reset candidate indices and rotate User-Agent for fresh retry
+            // Reset candidate indices, HTTP stack flag, and rotate User-Agent for fresh retry
             formatAttemptIndex = 0
             uaAttemptIndex = (uaAttemptIndex + 1) % (FALLBACK_USER_AGENTS.size + 1)
+            useOkHttpFallbackRetry = !config.proxyUri.isNullOrBlank() || config.dohProvider != DohProvider.NONE
             forceInsecureSslRetry = true
 
             val shouldRefreshToken = channelRefreshResolver != null &&
@@ -1000,6 +1061,7 @@ class OttPlayerController(
         exoPlayer?.let { player ->
             runCatching { player.stop() }
             runCatching { player.clearMediaItems() }
+            runCatching { player.removeAnalyticsListener(analyticsErrorLogger) }
             runCatching { player.clearVideoFrameMetadataListener(frameMetadataListener) }
             runCatching { player.setVideoSurfaceView(null) }
             runCatching { player.release() }
