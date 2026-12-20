@@ -1,0 +1,605 @@
+package com.snv.ottplayer.ott.player
+
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import com.snv.ottplayer.ott.model.ResolvedMediaStream
+import com.snv.ottplayer.ott.model.VodResizeMode
+import com.snv.ottplayer.ott.model.VodTrackKind
+import com.snv.ottplayer.ott.model.VodTrackOption
+import com.snv.ottplayer.ott.resolver.SourceResolver
+import com.snv.ottplayer.player.network.StreamHeaderParser
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.util.Locale
+
+data class VodPlayerTelemetry(
+    val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
+    val bufferingPercent: Int = 0,
+    val hasFirstFrame: Boolean = false,
+    val usingSoftwareDecoder: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val bufferedPositionMs: Long = 0L,
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val audioTracks: List<VodTrackOption> = emptyList(),
+    val subtitleTracks: List<VodTrackOption> = emptyList(),
+    val videoQualities: List<VodTrackOption> = emptyList(),
+    val resizeMode: VodResizeMode = VodResizeMode.FIT,
+    val errorMessage: String? = null,
+) {
+    val activeAudioLabel: String
+        get() = audioTracks.firstOrNull { it.isSelected }?.label ?: "Default"
+
+    val activeSubtitleLabel: String
+        get() = subtitleTracks.firstOrNull { it.isSelected }?.label ?: "Off"
+
+    val activeQualityLabel: String
+        get() = videoQualities.firstOrNull { it.isSelected }?.label
+            ?: if (videoHeight > 0) "${videoHeight}p" else "Auto"
+}
+
+/**
+ * Tuned Media3 ExoPlayer controller for Movies, Series, Anime, Kids, and OTT Live TV:
+ * - DefaultMediaSourceFactory auto-detects HLS, DASH, MP4, MKV cleanly
+ * - DefaultLoadControl: min=15s, max=50s, playback=2.5s, rebuffer=5s
+ * - Hardware decode first; automatically switches to software MediaCodec decoders on decoder error
+ * - Per-source Referer/Origin/User-Agent headers, allowCrossProtocolRedirects=true, 15s timeouts
+ * - Live buffering %, Audio/Subtitle/Quality switching, and clean release in onStop
+ */
+@OptIn(UnstableApi::class)
+class OttVodPlayerManager(
+    context: Context,
+) {
+    companion object {
+        private const val TAG = "OttVodPlayer"
+    }
+
+    private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var exoPlayer: ExoPlayer? = null
+    private var trackSelector: DefaultTrackSelector? = null
+    private var currentTracks: Tracks = Tracks.EMPTY
+    private var boundPlayerView: PlayerView? = null
+    private var onFatalOrHttpError: ((PlaybackException, String) -> Unit)? = null
+    private var onProgressCheckpoint: ((Long, Long) -> Unit)? = null
+    private var activeStream: ResolvedMediaStream? = null
+    private var lastCheckpointMs: Long = 0L
+    private var useSoftwareDecoderFallback: Boolean = false
+
+    private val _telemetry = MutableStateFlow(VodPlayerTelemetry())
+    val telemetry: StateFlow<VodPlayerTelemetry> = _telemetry.asStateFlow()
+
+    @Volatile
+    var lastSavedPositionMs: Long = 0L
+        private set
+
+    private val softwarePreferredSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+        val defaultList = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+        val sorted = ArrayList<MediaCodecInfo>(defaultList.size)
+        defaultList.filter { it.softwareOnly }.forEach { sorted.add(it) }
+        defaultList.filterNot { it.softwareOnly }.forEach { sorted.add(it) }
+        sorted
+    }
+
+    private val progressPoller = object : Runnable {
+        override fun run() {
+            val player = exoPlayer
+            if (player != null) {
+                val pos = player.currentPosition.coerceAtLeast(0L)
+                val dur = player.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
+                val buf = player.bufferedPosition.coerceAtLeast(0L)
+                val aheadMs = (buf - pos).coerceAtLeast(0L)
+                val computedBufPct = when {
+                    player.playbackState != Player.STATE_BUFFERING -> 100
+                    dur > 0L -> ((aheadMs * 100f) / 2_500f).toInt().coerceIn(8, 99)
+                    else -> player.bufferedPercentage.coerceIn(8, 99)
+                }
+                if (pos > 0L) {
+                    lastSavedPositionMs = pos
+                    if (kotlin.math.abs(pos - lastCheckpointMs) >= 5_000L) {
+                        lastCheckpointMs = pos
+                        onProgressCheckpoint?.invoke(pos, dur)
+                    }
+                }
+                _telemetry.update { cur ->
+                    if (cur.positionMs == pos && cur.durationMs == dur && cur.bufferedPositionMs == buf && cur.bufferingPercent == computedBufPct) {
+                        cur
+                    } else {
+                        cur.copy(
+                            positionMs = pos,
+                            durationMs = dur,
+                            bufferedPositionMs = buf,
+                            bufferingPercent = computedBufPct,
+                        )
+                    }
+                }
+                mainHandler.postDelayed(this, 450L)
+            }
+        }
+    }
+
+    private val playerListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val player = exoPlayer ?: return
+            val buffering = playbackState == Player.STATE_BUFFERING
+            _telemetry.update {
+                it.copy(
+                    isBuffering = buffering,
+                    bufferingPercent = if (buffering) it.bufferingPercent.coerceIn(5, 99) else 100,
+                    isPlaying = player.isPlaying,
+                    durationMs = player.duration.takeIf { d -> d > 0L && d != C.TIME_UNSET } ?: it.durationMs,
+                )
+            }
+            boundPlayerView?.keepScreenOn = player.playWhenReady && playbackState != Player.STATE_IDLE && playbackState != Player.STATE_ENDED
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            _telemetry.update { it.copy(isPlaying = isPlaying) }
+            boundPlayerView?.keepScreenOn = isPlaying
+        }
+
+        override fun onRenderedFirstFrame() {
+            _telemetry.update { it.copy(hasFirstFrame = true, isBuffering = false, bufferingPercent = 100, errorMessage = null) }
+        }
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            _telemetry.update {
+                it.copy(videoWidth = videoSize.width, videoHeight = videoSize.height)
+            }
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            currentTracks = tracks
+            val audio = mutableListOf<VodTrackOption>()
+            val text = mutableListOf<VodTrackOption>()
+            val video = mutableListOf<VodTrackOption>()
+
+            tracks.groups.forEachIndexed { gIdx, group ->
+                val fmtTrackGroup = group.mediaTrackGroup
+                when (group.type) {
+                    C.TRACK_TYPE_AUDIO -> {
+                        for (tIdx in 0 until group.length) {
+                            if (!group.isTrackSupported(tIdx)) continue
+                            val fmt = fmtTrackGroup.getFormat(tIdx)
+                            val langName = formatLanguageLabel(fmt.language, fmt.label, "Audio ${audio.size + 1}")
+                            val ch = when (fmt.channelCount) {
+                                6 -> "5.1"
+                                8 -> "7.1"
+                                2 -> "Stereo"
+                                1 -> "Mono"
+                                else -> ""
+                            }
+                            val codec = fmt.sampleMimeType?.substringAfter('/')?.uppercase(Locale.US).orEmpty()
+                            val detail = listOf(ch, codec).filter { it.isNotEmpty() }.joinToString(" · ")
+                            audio.add(
+                                VodTrackOption(
+                                    id = "a_${gIdx}_$tIdx",
+                                    groupIndex = gIdx,
+                                    trackIndex = tIdx,
+                                    kind = VodTrackKind.AUDIO,
+                                    label = langName,
+                                    language = fmt.language.orEmpty(),
+                                    detail = detail,
+                                    isSelected = group.isTrackSelected(tIdx),
+                                ),
+                            )
+                        }
+                    }
+                    C.TRACK_TYPE_TEXT -> {
+                        for (tIdx in 0 until group.length) {
+                            if (!group.isTrackSupported(tIdx)) continue
+                            val fmt = fmtTrackGroup.getFormat(tIdx)
+                            val langName = formatLanguageLabel(fmt.language, fmt.label, "Subtitles ${text.size + 1}")
+                            text.add(
+                                VodTrackOption(
+                                    id = "t_${gIdx}_$tIdx",
+                                    groupIndex = gIdx,
+                                    trackIndex = tIdx,
+                                    kind = VodTrackKind.TEXT,
+                                    label = langName,
+                                    language = fmt.language.orEmpty(),
+                                    detail = fmt.sampleMimeType?.substringAfter('/').orEmpty(),
+                                    isSelected = group.isTrackSelected(tIdx),
+                                ),
+                            )
+                        }
+                    }
+                    C.TRACK_TYPE_VIDEO -> {
+                        for (tIdx in 0 until group.length) {
+                            if (!group.isTrackSupported(tIdx)) continue
+                            val fmt = fmtTrackGroup.getFormat(tIdx)
+                            if (fmt.height <= 0) continue
+                            val kbps = if (fmt.bitrate > 0) "${fmt.bitrate / 1000} kbps" else ""
+                            video.add(
+                                VodTrackOption(
+                                    id = "v_${gIdx}_${tIdx}_${fmt.height}",
+                                    groupIndex = gIdx,
+                                    trackIndex = tIdx,
+                                    kind = VodTrackKind.VIDEO,
+                                    label = "${fmt.height}p",
+                                    language = "",
+                                    detail = kbps,
+                                    isSelected = group.isTrackSelected(tIdx),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+
+            _telemetry.update {
+                it.copy(
+                    audioTracks = audio,
+                    subtitleTracks = text,
+                    videoQualities = video.distinctBy { q -> q.label }.sortedByDescending { q ->
+                        q.label.removeSuffix("p").toIntOrNull() ?: 0
+                    },
+                )
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val pos = exoPlayer?.currentPosition?.takeIf { it > 0L } ?: lastSavedPositionMs
+            lastSavedPositionMs = pos
+
+            val streamToRecover = activeStream
+            if (!useSoftwareDecoderFallback && isDecoderFailure(error) && streamToRecover != null) {
+                Log.w(TAG, "Hardware decoder error detected — falling back to software decoder silently")
+                useSoftwareDecoderFallback = true
+                _telemetry.update { it.copy(usingSoftwareDecoder = true) }
+                rebuildPlayerForSoftwareFallback(streamToRecover, pos)
+                return
+            }
+
+            val reason = describePlaybackException(error)
+            Log.w(TAG, "VOD playback error ($reason): ${error.message}")
+            _telemetry.update {
+                it.copy(
+                    isBuffering = false,
+                    isPlaying = false,
+                    errorMessage = reason,
+                )
+            }
+            onFatalOrHttpError?.invoke(error, reason)
+        }
+    }
+
+    private fun isDecoderFailure(error: PlaybackException): Boolean {
+        if (error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED
+        ) {
+            return true
+        }
+        var cause: Throwable? = error.cause
+        while (cause != null) {
+            if (cause is MediaCodecRenderer.DecoderInitializationException ||
+                cause is MediaCodecUtil.DecoderQueryException
+            ) {
+                return true
+            }
+            cause = cause.cause
+        }
+        return false
+    }
+
+    private fun rebuildPlayerForSoftwareFallback(stream: ResolvedMediaStream, resumePosMs: Long) {
+        mainHandler.post {
+            savePositionAndRelease(preservePosition = true)
+            ensureInitialized()
+            playStream(stream, resumePositionMs = resumePosMs)
+        }
+    }
+
+    fun attachPlayerView(playerView: PlayerView?) {
+        boundPlayerView = playerView
+        playerView?.player = exoPlayer
+        applyResizeModeToView(_telemetry.value.resizeMode)
+        playerView?.keepScreenOn = exoPlayer?.isPlaying == true
+    }
+
+    fun setCallbacks(
+        onError: (PlaybackException, String) -> Unit,
+        onCheckpoint: (Long, Long) -> Unit,
+    ) {
+        onFatalOrHttpError = onError
+        onProgressCheckpoint = onCheckpoint
+    }
+
+    fun ensureInitialized(): ExoPlayer {
+        exoPlayer?.let { return it }
+
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ 50_000,
+                /* bufferForPlaybackMs = */ 2_500,
+                /* bufferForPlaybackAfterRebufferMs = */ 5_000,
+            )
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
+        val renderersFactory = DefaultRenderersFactory(appContext)
+            .setEnableDecoderFallback(true)
+            .apply {
+                if (useSoftwareDecoderFallback) {
+                    setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+                    setMediaCodecSelector(softwarePreferredSelector)
+                } else {
+                    setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+                }
+            }
+
+        val selector = DefaultTrackSelector(appContext).apply {
+            parameters = buildUponParameters()
+                .setPreferredTextLanguage("en")
+                .build()
+        }
+        trackSelector = selector
+
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+
+        val created = ExoPlayer.Builder(appContext, renderersFactory)
+            .setTrackSelector(selector)
+            .setLoadControl(loadControl)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .build()
+            .apply {
+                setAudioAttributes(audioAttributes, true)
+                setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                addListener(playerListener)
+            }
+
+        exoPlayer = created
+        boundPlayerView?.player = created
+        mainHandler.removeCallbacks(progressPoller)
+        mainHandler.post(progressPoller)
+        return created
+    }
+
+    fun playStream(
+        stream: ResolvedMediaStream,
+        resumePositionMs: Long = lastSavedPositionMs,
+    ) {
+        activeStream = stream
+        lastSavedPositionMs = resumePositionMs.coerceAtLeast(0L)
+        val player = ensureInitialized()
+        val parsed = StreamHeaderParser.parse(stream.resolvedUrl, stream.headers)
+        val cleanUrl = parsed.cleanUrl.ifBlank { stream.resolvedUrl }
+
+        val allHeaders = buildMap {
+            putAll(stream.headers)
+            putAll(parsed.headers)
+        }
+        val userAgent = allHeaders.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+            ?.takeIf { it.isNotBlank() }
+            ?: SourceResolver.VOD_USER_AGENT
+
+        val extraHeaders = allHeaders.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent(userAgent)
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(15_000)
+        if (extraHeaders.isNotEmpty()) {
+            httpFactory.setDefaultRequestProperties(extraHeaders)
+        }
+
+        // DefaultMediaSourceFactory auto-detects HLS (.m3u8), DASH (.mpd), MP4, and MKV seamlessly
+        val explicitMime = when {
+            cleanUrl.contains(".m3u8", ignoreCase = true) -> MimeTypes.APPLICATION_M3U8
+            cleanUrl.contains(".mpd", ignoreCase = true) -> MimeTypes.APPLICATION_MPD
+            else -> null
+        }
+
+        val mediaItem = MediaItem.Builder()
+            .setUri(Uri.parse(cleanUrl))
+            .apply { if (explicitMime != null) setMimeType(explicitMime) }
+            .build()
+
+        val mediaSource = DefaultMediaSourceFactory(httpFactory).createMediaSource(mediaItem)
+
+        _telemetry.update {
+            it.copy(
+                isBuffering = true,
+                bufferingPercent = 10,
+                hasFirstFrame = false,
+                errorMessage = null,
+            )
+        }
+
+        player.setMediaSource(mediaSource)
+        if (resumePositionMs > 0L) {
+            player.seekTo(resumePositionMs)
+        }
+        player.playWhenReady = true
+        player.prepare()
+    }
+
+    fun selectAudioTrack(option: VodTrackOption) {
+        val selector = trackSelector ?: return
+        val group = currentTracks.groups.getOrNull(option.groupIndex) ?: return
+        selector.parameters = selector.buildUponParameters()
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
+            .build()
+    }
+
+    fun selectSubtitleTrack(option: VodTrackOption?) {
+        val selector = trackSelector ?: return
+        val builder = selector.buildUponParameters()
+        if (option == null) {
+            selector.parameters = builder
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
+        } else {
+            val group = currentTracks.groups.getOrNull(option.groupIndex) ?: return
+            selector.parameters = builder
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
+                .build()
+        }
+    }
+
+    fun selectVideoQuality(option: VodTrackOption?) {
+        val selector = trackSelector ?: return
+        val builder = selector.buildUponParameters()
+        if (option == null) {
+            selector.parameters = builder.clearOverridesOfType(C.TRACK_TYPE_VIDEO).build()
+        } else {
+            val group = currentTracks.groups.getOrNull(option.groupIndex) ?: return
+            selector.parameters = builder
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
+                .build()
+        }
+    }
+
+    fun cycleResizeMode(): VodResizeMode {
+        val next = when (_telemetry.value.resizeMode) {
+            VodResizeMode.FIT -> VodResizeMode.FILL
+            VodResizeMode.FILL -> VodResizeMode.ZOOM
+            VodResizeMode.ZOOM -> VodResizeMode.FIT
+        }
+        _telemetry.update { it.copy(resizeMode = next) }
+        applyResizeModeToView(next)
+        return next
+    }
+
+    private fun applyResizeModeToView(mode: VodResizeMode) {
+        boundPlayerView?.resizeMode = when (mode) {
+            VodResizeMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+            VodResizeMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+            VodResizeMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+        }
+    }
+
+    fun togglePlayPause(): Boolean {
+        val player = exoPlayer ?: return false
+        val target = !player.playWhenReady
+        player.playWhenReady = target
+        return target
+    }
+
+    fun seekBy(deltaMs: Long) {
+        val player = exoPlayer ?: return
+        val dur = player.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: Long.MAX_VALUE
+        val target = (player.currentPosition + deltaMs).coerceIn(0L, dur)
+        lastSavedPositionMs = target
+        player.seekTo(target)
+    }
+
+    fun seekTo(positionMs: Long) {
+        val player = exoPlayer ?: return
+        val dur = player.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: Long.MAX_VALUE
+        val target = positionMs.coerceIn(0L, dur)
+        lastSavedPositionMs = target
+        player.seekTo(target)
+    }
+
+    fun savePositionAndRelease(preservePosition: Boolean = true) {
+        mainHandler.removeCallbacks(progressPoller)
+        exoPlayer?.let { player ->
+            val pos = player.currentPosition.coerceAtLeast(0L)
+            val dur = player.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
+            if (preservePosition && pos > 0L) {
+                lastSavedPositionMs = pos
+                onProgressCheckpoint?.invoke(pos, dur)
+            }
+            runCatching {
+                player.removeListener(playerListener)
+                player.stop()
+                player.release()
+            }
+        }
+        boundPlayerView?.keepScreenOn = false
+        boundPlayerView?.player = null
+        exoPlayer = null
+    }
+
+    private fun formatLanguageLabel(langCode: String?, rawLabel: String?, fallback: String): String {
+        val cleanLabel = rawLabel?.trim().orEmpty()
+        val cleanLang = langCode?.trim()?.lowercase(Locale.US).orEmpty()
+        val displayLang = if (cleanLang.isNotEmpty() && cleanLang != "und") {
+            Locale(cleanLang).displayLanguage.replaceFirstChar { it.uppercase(Locale.US) }
+        } else {
+            ""
+        }
+        return when {
+            displayLang.isNotEmpty() && cleanLabel.isNotEmpty() && !cleanLabel.equals(displayLang, true) ->
+                "$displayLang ($cleanLabel)"
+            displayLang.isNotEmpty() -> displayLang
+            cleanLabel.isNotEmpty() -> cleanLabel
+            else -> fallback
+        }
+    }
+
+    private fun describePlaybackException(error: PlaybackException): String {
+        var cause: Throwable? = error.cause
+        while (cause != null) {
+            when (cause) {
+                is HttpDataSource.InvalidResponseCodeException -> {
+                    return when (cause.responseCode) {
+                        403 -> "HTTP 403 Forbidden (CDN blocked link or expired token)"
+                        404, 410 -> "HTTP ${cause.responseCode} Stream not found / expired"
+                        429 -> "HTTP 429 Too many requests to server"
+                        in 500..599 -> "Server error HTTP ${cause.responseCode}"
+                        else -> "Server returned HTTP ${cause.responseCode}"
+                    }
+                }
+                is UnrecognizedInputFormatException ->
+                    return "Invalid video stream format (addon returned non-video response)"
+                is MediaCodecRenderer.DecoderInitializationException ->
+                    return "Device codec error on this stream"
+            }
+            cause = cause.cause
+        }
+        return when (error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+                -> "Network connection timed out"
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ->
+                "Unable to connect to stream server"
+            else -> error.localizedMessage ?: error.errorCodeName
+        }
+    }
+}
