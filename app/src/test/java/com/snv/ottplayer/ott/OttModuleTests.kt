@@ -8,8 +8,10 @@ import com.snv.ottplayer.ott.model.EpisodeItem
 import com.snv.ottplayer.ott.model.MediaSource
 import com.snv.ottplayer.ott.model.MediaType
 import com.snv.ottplayer.ott.model.OttRepositorySpec
+import com.snv.ottplayer.ott.model.ResolvedMediaStream
 import com.snv.ottplayer.ott.model.StreamFormat
 import com.snv.ottplayer.ott.model.UnifiedMedia
+import com.snv.ottplayer.ott.resolver.NuvioStreamResolver
 import com.snv.ottplayer.ott.resolver.SourceProbeResult
 import com.snv.ottplayer.ott.resolver.SourceProber
 import com.snv.ottplayer.ott.resolver.SourceResolver
@@ -17,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -564,10 +567,10 @@ class OttModuleTests {
         assertEquals(1, items.size)
         val clean = items.first()
         assertEquals("Dune: Part Two", clean.title)
-        assertEquals("https://image.tmdb.org/t/p/w342/dune.jpg", clean.poster)
-        assertEquals("https://image.tmdb.org/t/p/w780/dune_bg.jpg", clean.backdrop)
+        assertEquals("https://image.tmdb.org/t/p/w500/dune.jpg", clean.poster)
+        assertEquals("https://image.tmdb.org/t/p/w1280/dune_bg.jpg", clean.backdrop)
         assertEquals(
-            "https://image.tmdb.org/t/p/w342/abc.jpg",
+            "https://image.tmdb.org/t/p/w500/abc.jpg",
             OttImageUrlHelper.optimizePoster("https://image.tmdb.org/t/p/original/abc.jpg"),
         )
         assertEquals("plaYtv/7.1.3 (Linux; Android 11) ExoPlayerLib/2.18.7", com.snv.ottplayer.ott.resolver.SourceResolver.VOD_USER_AGENT)
@@ -677,5 +680,421 @@ class OttModuleTests {
         val epSources = updated!!.episodes.first().sources
         assertTrue(epSources.any { it.playUrl == "https://hdhub.example/stream/series/kitsu:7442:1.json" })
         assertTrue(epSources.any { it.playUrl == "https://hdhub.example/stream/series/tt2560140:1:1.json" })
+    }
+
+    @Test
+    fun ottLiveTvCategorizesIndianChannelsIntoKidsSportsMoviesAndExcludesForeign() {
+        val tvGardenB64 = java.util.Base64.getEncoder()
+            .encodeToString("TVGarden::https://cdn.example/pogo/index.m3u8".toByteArray(Charsets.UTF_8))
+        val sportsB64 = java.util.Base64.getEncoder()
+            .encodeToString("""{"url":"https://cdn.example/star_sports.m3u8","section":"ASIA SPORT"}""".toByteArray(Charsets.UTF_8))
+        val moviesB64 = java.util.Base64.getEncoder()
+            .encodeToString("""{"url":"https://cdn.example/cineplex.m3u8","nation":"Movies"}""".toByteArray(Charsets.UTF_8))
+
+        val tvRepo = OttRepositorySpec(id = "cnc", name = "CNCVerse India TV", url = "https://cnc.example/manifest.json", type = "tv")
+        val catalogJson = """
+            {
+              "metas": [
+                { "id": "cnc:$tvGardenB64", "type": "tv", "name": "Pogo Hindi", "poster": "https://img.example/pogo.png" },
+                { "id": "cnc:$sportsB64", "type": "tv", "name": "ASIA-IN| STAR SPORTS 1 HINDI FHD", "poster": "https://img.example/ss.png" },
+                { "id": "cnc:$moviesB64", "type": "tv", "name": "Colors Cineplex HD", "poster": "https://img.example/cc.png" }
+              ]
+            }
+        """.trimIndent()
+
+        val items = OttFeedParser.parseJsonCatalog(
+            rawJson = catalogJson,
+            repo = tvRepo,
+            stremioStreamBaseUrl = "https://cnc.example",
+            forcedType = MediaType.LIVE_TV,
+        )
+        assertEquals(3, items.size)
+        assertEquals("Kids", items[0].channelGroup)
+        assertEquals("https://cdn.example/pogo/index.m3u8", items[0].sources.first().playUrl)
+        assertEquals("Sports", items[1].channelGroup)
+        assertEquals("Movies", items[2].channelGroup)
+
+        assertFalse(OttFeedParser.isNonIndianLiveChannel("ASIA-IN| STAR SPORTS 1 HINDI FHD", "Sports"))
+        assertFalse(OttFeedParser.isNonIndianLiveChannel("Pogo Hindi", "Kids"))
+        assertTrue(OttFeedParser.isNonIndianLiveChannel("US| ESPN HD", "Sports"))
+        assertTrue(OttFeedParser.isNonIndianLiveChannel("PK| Geo News", "News"))
+        assertTrue(OttFeedParser.isNonIndianLiveChannel("UK| BBC One", "United Kingdom"))
+    }
+
+    @Test
+    fun sourceResolverPrefersStreamableWebDlOverHeavyRemux() {
+        val resolver = SourceResolver(OkHttpClient())
+        val payload = """
+            {
+              "streams": [
+                {
+                  "name": "4KHDHub 1080p",
+                  "description": "Attack.on.Titan.S01E01.1080p.BluRay.REMUX.mkv",
+                  "url": "https://cdn.example/remux.mkv",
+                  "behaviorHints": { "videoSize": 22000000000 }
+                },
+                {
+                  "name": "4KHDHub 1080p",
+                  "description": "Attack.on.Titan.S01E01.1080p.WEB-DL.mkv",
+                  "url": "https://cdn.example/webdl_1080p.mkv",
+                  "behaviorHints": { "videoSize": 1800000000 }
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = resolver.extractCandidateStreamsFromPayload(
+            body = payload,
+            baseSource = MediaSource("HdHub", "https://hdhub.example/stream/series/tt1:1:1.json"),
+        )
+        assertEquals(2, parsed.size)
+        assertEquals("https://cdn.example/webdl_1080p.mkv", parsed.first().resolvedUrl)
+        assertTrue(parsed.first().statusNote.contains("GB"))
+    }
+
+    @Test
+    fun sourceResolverExtractsHtmlVideoJsFileAndRtspStreams() {
+        val resolver = SourceResolver(OkHttpClient())
+        val htmlWithVideo = """
+            <html><body><video controls><source src="//cdn.example/embed/movie_1080p.mp4?token=abc" type="video/mp4"></video></body></html>
+        """.trimIndent()
+        val htmlStreams = resolver.extractCandidateStreamsFromPayload(
+            body = htmlWithVideo,
+            baseSource = MediaSource("EmbedHost", "https://embed.example/v/123"),
+        )
+        assertEquals(1, htmlStreams.size)
+        assertEquals("https://cdn.example/embed/movie_1080p.mp4?token=abc", htmlStreams.first().resolvedUrl)
+
+        val escapedJsPlayer = """
+            <script>jwplayer("v").setup({ file: "https:\/\/hls.example\/master.m3u8?e=1" });</script>
+        """.trimIndent()
+        val hlsStreams = resolver.extractCandidateStreamsFromPayload(
+            body = escapedJsPlayer,
+            baseSource = MediaSource("PlayerJS", "https://player.example/e/1"),
+        )
+        assertEquals(1, hlsStreams.size)
+        assertEquals(StreamFormat.HLS, hlsStreams.first().streamFormat)
+        assertEquals("https://hls.example/master.m3u8?e=1", hlsStreams.first().resolvedUrl)
+
+        assertEquals(StreamFormat.RTSP, resolver.detectFormat("rtsp://cam.example:554/live", null))
+        assertTrue(resolver.looksLikeDirectMediaUrl("rtsp://cam.example:554/live"))
+    }
+
+    @Test
+    fun ottSearchMatcherRanksExactTitleAboveSubstringAndIgnoresGenreNoise() {
+        val items = listOf(
+            com.snv.ottplayer.ott.model.UnifiedMedia(
+                id = "m_noise",
+                title = "Funny Movie",
+                genres = listOf("Dark Comedy"),
+                poster = "https://img.example/1.jpg",
+                type = MediaType.MOVIE,
+                rating = 9.0,
+            ),
+            com.snv.ottplayer.ott.model.UnifiedMedia(
+                id = "m_sub",
+                title = "Afterdark Stories",
+                poster = "https://img.example/2.jpg",
+                type = MediaType.MOVIE,
+                rating = 8.0,
+            ),
+            com.snv.ottplayer.ott.model.UnifiedMedia(
+                id = "m_prefix",
+                title = "Dark Knight",
+                poster = "https://img.example/3.jpg",
+                type = MediaType.MOVIE,
+                rating = 9.0,
+            ),
+            com.snv.ottplayer.ott.model.UnifiedMedia(
+                id = "m_exact",
+                title = "Dark",
+                poster = "https://img.example/4.jpg",
+                type = MediaType.SERIES,
+                rating = 8.7,
+            ),
+        )
+        val ranked = com.snv.ottplayer.ott.data.OttSearchMatcher.filterAndSort(items, "Dark")
+        assertEquals(listOf("m_exact", "m_prefix", "m_sub"), ranked.map { it.id })
+    }
+
+    @Test
+    fun sourceResolverDelegatesNuvioUriAndPreservesFastStreamsAcrossTimeout() = runBlocking {
+        val resolver = SourceResolver(
+            httpClient = OkHttpClient(),
+            customProber = SourceProber { url, _ ->
+                if (url.contains("slow.example")) {
+                    kotlinx.coroutines.delay(5_000L)
+                }
+                SourceProbeResult(
+                    resolvedUrl = url,
+                    contentType = "video/mp4",
+                    reachable = true,
+                    isDirectMedia = true,
+                    latencyMs = 200L,
+                )
+            },
+            nuvioResolver = com.snv.ottplayer.ott.resolver.NuvioStreamResolver { nuvioUri ->
+                assertTrue(nuvioUri.startsWith("nuvio://resolve?"))
+                listOf(
+                    ResolvedMediaStream(
+                        source = MediaSource("MovieBox · HD", "https://cdn.example/nuvio/master.m3u8", priority = 0, isDirectCdn = true),
+                        resolvedUrl = "https://cdn.example/nuvio/master.m3u8",
+                        streamFormat = StreamFormat.HLS,
+                        qualityLabel = "1080p",
+                        latencyMs = 90L,
+                        score = SourceResolver.scoreStream(StreamFormat.HLS, 180, true, true, 90L, 0),
+                        isReachable = true,
+                    ),
+                )
+            },
+        )
+        val report = resolver.resolveWithReport(
+            sources = listOf(
+                MediaSource("Nuvio", "nuvio://resolve?tmdb=27205&imdb=tt1375666&type=movie", priority = 0),
+                MediaSource("SlowMirror", "https://slow.example/video.mp4", priority = 1),
+            ),
+            timeoutMs = 600L,
+        )
+        assertTrue(report.playableStreams.isNotEmpty())
+        assertEquals("https://cdn.example/nuvio/master.m3u8", report.playableStreams.first().resolvedUrl)
+    }
+
+    @Test
+    fun stremioMetaOverlayExtractsMoviedbIdAndAttachesNuvioEpisodeSources() {
+        val base = com.snv.ottplayer.ott.model.UnifiedMedia(
+            id = "series_got",
+            title = "Game of Thrones",
+            type = MediaType.SERIES,
+            imdbId = "tt0944947",
+        )
+        val metaJson = """
+            {
+              "meta": {
+                "id": "tt0944947",
+                "moviedb_id": 1399,
+                "videos": [
+                  { "id": "tt0944947:1:1", "season": 1, "episode": 1, "title": "Winter Is Coming" }
+                ]
+              }
+            }
+        """.trimIndent()
+        val updated = OttFeedParser.parseStremioMetaOverlay(
+            rawJson = metaJson,
+            baseMedia = base,
+            streamBases = emptyList(),
+            includeNuvioSources = true,
+        )
+        assertNotNull(updated)
+        assertEquals("1399", updated!!.tmdbId)
+        val epUrl = updated.episodes.first().sources.first().playUrl
+        assertTrue(epUrl.contains("tmdb=1399"))
+        assertTrue(epUrl.contains("imdb=tt0944947"))
+        assertTrue(epUrl.contains("s=1&e=1"))
+    }
+
+    @Test
+    fun watchProgressJsonBackwardsCompatibleAndRetainsFallbackSources() {
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true; isLenient = true }
+        val legacyJson = """[{"mediaId":"m1","title":"Inception","positionMs":45000,"durationMs":600000,"updatedAtMs":123}]"""
+        val decodedLegacy = json.decodeFromString<List<com.snv.ottplayer.ott.model.VodWatchProgressItem>>(legacyJson)
+        assertEquals(1, decodedLegacy.size)
+        assertEquals("Inception", decodedLegacy.first().title)
+        assertTrue(decodedLegacy.first().fallbackSources.isEmpty())
+
+        val modern = com.snv.ottplayer.ott.model.VodWatchProgressItem(
+            mediaId = "m2",
+            episodeId = "tt0944947:1:1",
+            title = "Game of Thrones",
+            positionMs = 120_000L,
+            durationMs = 3_600_000L,
+            mediaType = MediaType.SERIES,
+            imdbId = "tt0944947",
+            tmdbId = "1399",
+            fallbackSources = listOf(MediaSource("Nuvio", "nuvio://resolve?tmdb=1399&imdb=tt0944947&type=series&s=1&e=1")),
+        )
+        val encoded = json.encodeToString(kotlinx.serialization.builtins.ListSerializer(com.snv.ottplayer.ott.model.VodWatchProgressItem.serializer()), listOf(modern))
+        val roundTrip = json.decodeFromString<List<com.snv.ottplayer.ott.model.VodWatchProgressItem>>(encoded)
+        assertEquals("1399", roundTrip.first().tmdbId)
+        assertEquals(1, roundTrip.first().fallbackSources.size)
+    }
+
+    @Test
+    fun tmdbClientParsesTrendingLogoCertificationAndDegradesSafelyWhenUnconfigured() = runBlocking {
+        val disabledClient = com.snv.ottplayer.ott.data.TmdbClient(OkHttpClient()) {
+            com.snv.ottplayer.ott.data.TmdbCredentials(apiKey = "", readToken = "")
+        }
+        assertFalse(disabledClient.isEnabled())
+        assertTrue(disabledClient.fetchTrendingCatalog().isEmpty())
+
+        val client = com.snv.ottplayer.ott.data.TmdbClient(OkHttpClient()) {
+            com.snv.ottplayer.ott.data.TmdbCredentials(apiKey = "test", readToken = "")
+        }
+        val logos = org.json.JSONArray(
+            """
+            [
+              {"file_path":"/logo_fr.png","iso_639_1":"fr","width":500,"vote_average":5.5},
+              {"file_path":"/logo_vec.svg","iso_639_1":"en","width":500,"vote_average":9.0},
+              {"file_path":"/logo_en.png","iso_639_1":"en","width":640,"vote_average":5.2}
+            ]
+            """.trimIndent(),
+        )
+        assertEquals("https://image.tmdb.org/t/p/w500/logo_en.png", client.extractBestLogoUrl(logos))
+
+        val certJson = org.json.JSONObject(
+            """
+            {
+              "release_dates": {
+                "results": [
+                  { "iso_3166_1": "US", "release_dates": [ {"certification": "PG-13"} ] },
+                  { "iso_3166_1": "IN", "release_dates": [ {"certification": "UA 13+"} ] }
+                ]
+              }
+            }
+            """.trimIndent(),
+        )
+        assertEquals("UA 13+", client.extractCertification(certJson, "movie"))
+
+        val trendingObj = org.json.JSONObject(
+            """
+            {
+              "id": 157336,
+              "title": "Interstellar",
+              "release_date": "2014-11-05",
+              "poster_path": "/gEU2QniE6E77NI6lCU6MxlNBvIx.jpg",
+              "backdrop_path": "/rAiYTfKGqDCRIIqo664sY9XZIvQ.jpg",
+              "overview": "A team of explorers travel through a wormhole in space.",
+              "vote_average": 8.43,
+              "vote_count": 35000,
+              "genre_ids": [12, 18, 878],
+              "original_language": "en"
+            }
+            """.trimIndent(),
+        )
+        val parsed = client.parseTmdbListItem(trendingObj, tmdbMediaType = "movie", isTrending = true)
+        assertNotNull(parsed)
+        assertEquals("157336", parsed!!.tmdbId)
+        assertEquals("https://image.tmdb.org/t/p/w500/gEU2QniE6E77NI6lCU6MxlNBvIx.jpg", parsed.poster)
+        assertEquals("https://image.tmdb.org/t/p/w1280/rAiYTfKGqDCRIIqo664sY9XZIvQ.jpg", parsed.backdrop)
+        assertEquals(MediaType.MOVIE, parsed.type)
+    }
+
+    @Test
+    fun sourceMetadataExtractionPreservesFullNameSizeLanguagesAndCodecTags() {
+        val resolver = SourceResolver(OkHttpClient())
+        val payload = """
+            {
+              "streams": [
+                {
+                  "name": "CinemaOS · HDHub · PixelDrain · 1080p",
+                  "description": "Scene.2026.1080p.NF.WEB-DL.Hindi-Multi.DDP5.1.ESub.x264-HDHub4u.mkv",
+                  "url": "https://cdn.example/scene_1080p.mkv",
+                  "behaviorHints": { "videoSize": 2265000000 }
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = resolver.extractCandidateStreamsFromPayload(
+            body = payload,
+            baseSource = MediaSource("HDHub", "https://hdhub.example/stream/movie/1.json"),
+        )
+        assertEquals(1, parsed.size)
+        val item = parsed.first()
+        assertEquals("CinemaOS · HDHub · PixelDrain · 1080p", item.source.providerName)
+        assertTrue(item.languages.contains("Hindi"))
+        assertTrue(item.codecTags.contains("H.264"))
+        assertTrue(item.codecTags.contains("WEB-DL"))
+        assertTrue(item.sizeLabel.endsWith("GB"))
+
+        val tmdb = com.snv.ottplayer.ott.data.TmdbClient(OkHttpClient()) {
+            com.snv.ottplayer.ott.data.TmdbCredentials(apiKey = "test", readToken = "")
+        }
+        assertEquals("Jujutsu Kaisen", tmdb.cleanSearchTitleForTmdb("Jujutsu Kaisen 2nd Season"))
+        assertEquals("Attack on Titan", tmdb.cleanSearchTitleForTmdb("Attack on Titan: Final Season Part 2"))
+    }
+
+    @Test
+    fun languagePriorityPrefersHindiAndDualAudioOverGenericStreams() {
+        val resolver = SourceResolver(OkHttpClient())
+        val payload = """
+            {
+              "streams": [
+                {
+                  "name": "Server A · 1080p",
+                  "description": "Movie.2026.1080p.WEB-DL.Japanese.x264.m3u8",
+                  "url": "https://cdn.example/japanese_1080p.m3u8"
+                },
+                {
+                  "name": "Server B · 1080p Hindi",
+                  "description": "Movie.2026.1080p.WEB-DL.Hindi.Dual.Audio.x264.m3u8",
+                  "url": "https://cdn.example/hindi_1080p.m3u8"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = resolver.extractCandidateStreamsFromPayload(
+            body = payload,
+            baseSource = MediaSource("Multi", "https://multi.example/stream/movie/1.json"),
+        )
+        assertEquals(2, parsed.size)
+        assertEquals("https://cdn.example/hindi_1080p.m3u8", parsed.first().resolvedUrl)
+        assertTrue(SourceResolver.languagePriorityBonus(listOf("Hindi")) > SourceResolver.languagePriorityBonus(listOf("English")))
+    }
+
+    @Test
+    fun resolveProgressiveStartsFastBeforeSlowProvidersComplete() = runBlocking {
+        val prober = SourceProber { url, _ ->
+            if (url.contains("fast")) {
+                kotlinx.coroutines.delay(50L)
+                SourceProbeResult(url, "application/vnd.apple.mpegurl", reachable = true, isDirectMedia = true, latencyMs = 50L)
+            } else {
+                kotlinx.coroutines.delay(1_200L)
+                SourceProbeResult(url, "video/mp4", reachable = true, isDirectMedia = true, latencyMs = 1_200L)
+            }
+        }
+        val resolver = SourceResolver(OkHttpClient(), customProber = prober)
+        var initialDelayMs = 0L
+        val start = System.currentTimeMillis()
+        var updatedCount = 0
+
+        val report = resolver.resolveProgressive(
+            sources = listOf(
+                MediaSource("SlowServer", "https://slow.example/video.mp4", priority = 2),
+                MediaSource("FastServer", "https://fast.example/master.m3u8", priority = 1),
+            ),
+            earlyStartGraceMs = 200L,
+            onInitialPlayable = { initial ->
+                initialDelayMs = System.currentTimeMillis() - start
+                assertEquals(1, initial.size)
+                assertEquals("https://fast.example/master.m3u8", initial.first().resolvedUrl)
+            },
+            onStreamsUpdated = { updated ->
+                updatedCount = updated.size
+            },
+        )
+        assertTrue("Expected initial callback to fire under 900ms, was $initialDelayMs", initialDelayMs < 900L)
+        assertEquals(2, report.playableStreams.size)
+        assertEquals(2, updatedCount)
+    }
+
+    @Test
+    fun deduplicationPreservesCuratedCollectionTagsAcrossMerges() {
+        val a = UnifiedMedia(
+            id = "tmdb_101",
+            title = "Kalki 2898 AD",
+            year = 2024,
+            type = MediaType.MOVIE,
+            tmdbId = "101",
+            collections = listOf("popular_movies"),
+        )
+        val b = UnifiedMedia(
+            id = "tmdb_101_alt",
+            title = "Kalki 2898 AD",
+            year = 2024,
+            type = MediaType.MOVIE,
+            tmdbId = "101",
+            collections = listOf("south_indian", "scifi_movies"),
+        )
+        val merged = DeduplicationMerger.merge(listOf(a, b))
+        assertEquals(1, merged.size)
+        assertEquals(setOf("popular_movies", "south_indian", "scifi_movies"), merged.first().collections.toSet())
     }
 }
