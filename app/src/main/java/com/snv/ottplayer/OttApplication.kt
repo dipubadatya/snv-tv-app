@@ -12,6 +12,7 @@ import com.snv.ottplayer.domain.repository.PlaylistRepository
 import com.snv.ottplayer.domain.repository.WatchStateRepository
 import com.snv.ottplayer.ott.data.OttCatalogRepository
 import com.snv.ottplayer.ott.data.OttWatchProgressStore
+import com.snv.ottplayer.ott.resolver.NuvioScraperEngine
 import com.snv.ottplayer.ott.resolver.SourceResolver
 import com.snv.ottplayer.player.engine.OttPlayerController
 import com.snv.ottplayer.player.network.NetworkClients
@@ -23,6 +24,11 @@ class AppContainer(app: Application) {
 
     val baseHttpClient: OkHttpClient by lazy {
         networkClients.buildBaseClient()
+    }
+
+    // Separate DoH-enabled HTTP client for OTT APIs & TMDB artwork (keeps Live TV client 100% untouched)
+    val ottHttpClient: OkHttpClient by lazy {
+        networkClients.buildBaseClient(dohProvider = com.snv.ottplayer.domain.model.DohProvider.CLOUDFLARE)
     }
 
     val database: OttDatabase by lazy {
@@ -54,12 +60,42 @@ class AppContainer(app: Application) {
     val ottCatalogRepository: OttCatalogRepository by lazy {
         OttCatalogRepository(
             context = app,
-            httpClient = baseHttpClient,
+            httpClient = ottHttpClient,
         )
     }
 
+    val nuvioScraperEngine: NuvioScraperEngine by lazy {
+        NuvioScraperEngine(
+            context = app,
+            baseHttpClient = ottHttpClient,
+            scraperSupplier = { ottCatalogRepository.getNuvioScrapers() },
+            tmdbFallbackLookup = { imdbId, mediaType ->
+                val targetType = if (mediaType == "series" || mediaType == "tv") {
+                    com.snv.ottplayer.ott.model.MediaType.SERIES
+                } else {
+                    com.snv.ottplayer.ott.model.MediaType.MOVIE
+                }
+                ottCatalogRepository.tmdbClient.findTmdbIdAndType(
+                    imdbId = imdbId,
+                    title = "",
+                    mediaType = targetType,
+                    year = null,
+                )?.first
+            },
+        )
+    }
+
+    init {
+        ottCatalogRepository.onNuvioScrapersAvailable = {
+            nuvioScraperEngine.warmUpInBackground()
+        }
+    }
+
     val ottSourceResolver: SourceResolver by lazy {
-        SourceResolver(httpClient = baseHttpClient)
+        SourceResolver(
+            httpClient = ottHttpClient,
+            nuvioResolver = nuvioScraperEngine,
+        )
     }
 
     val ottWatchProgressStore: OttWatchProgressStore by lazy {
@@ -79,6 +115,7 @@ class OttApplication : Application() {
         super.onCreate()
         container = AppContainer(this)
         container.networkClients.cookieManager
+        com.snv.ottplayer.ott.ui.OttCoilImageLoader.configureHttpClient(container.ottHttpClient)
     }
 
     override fun onTrimMemory(level: Int) {
