@@ -53,6 +53,12 @@ class OttWatchProgressStore(context: Context) {
         return entry.positionMs
     }
 
+    fun getProgressItem(mediaId: String, episodeId: String? = null): VodWatchProgressItem? {
+        val entry = _continueWatching.value.firstOrNull { it.mediaId == mediaId } ?: return null
+        if (episodeId != null && entry.episodeId != null && entry.episodeId != episodeId) return null
+        return entry
+    }
+
     fun toggleSaved(mediaId: String): Boolean {
         val current = _savedIds.value.toMutableSet()
         val nowSaved = if (mediaId in current) {
