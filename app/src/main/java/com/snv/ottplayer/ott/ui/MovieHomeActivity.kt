@@ -27,16 +27,19 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -72,6 +75,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -103,6 +107,7 @@ import com.snv.ottplayer.ott.model.UnifiedMedia
 import com.snv.ottplayer.ott.model.VodWatchProgressItem
 import com.snv.ottplayer.presentation.theme.SnvOttTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 class MovieHomeActivity : ComponentActivity() {
     private val viewModel: MovieHomeViewModel by viewModels {
@@ -134,10 +139,12 @@ class MovieHomeActivity : ComponentActivity() {
                     onSelectCategory = viewModel::selectCategory,
                     onSelectGenre = viewModel::selectGenre,
                     onSelectLiveGroup = viewModel::selectLiveGroup,
+                    onSelectProvider = viewModel::selectProvider,
                     onSearchChange = viewModel::setSearchQuery,
                     onOpenDetail = { media -> openDetail(media) },
                     onDirectPlayMedia = { media -> openPlayerDirectly(media) },
                     onResumeContinue = { item -> resumeFromContinueWatching(item) },
+                    onLoadMore = { tab -> viewModel.loadMoreForTab(tab) },
                 )
             }
         }
@@ -195,10 +202,12 @@ private fun MovieHomeScreenContent(
     onSelectCategory: (OttHomeCategoryFilter) -> Unit,
     onSelectGenre: (String) -> Unit,
     onSelectLiveGroup: (String) -> Unit,
+    onSelectProvider: (String?) -> Unit,
     onSearchChange: (String) -> Unit,
     onOpenDetail: (UnifiedMedia) -> Unit,
     onDirectPlayMedia: (UnifiedMedia) -> Unit,
     onResumeContinue: (VodWatchProgressItem) -> Unit,
+    onLoadMore: (OttHomeTab) -> Unit,
 ) {
     val context = LocalContext.current
 
@@ -320,6 +329,8 @@ private fun MovieHomeScreenContent(
                     onRefresh = onRefresh,
                     onSelectTab = onSelectTab,
                     onOpenDetail = onOpenDetail,
+                    isLoadingMore = false,
+                    onLoadMore = {},
                 )
             }
 
@@ -345,6 +356,9 @@ private fun MovieHomeScreenContent(
                     onRefresh = onRefresh,
                     onSelectTab = onSelectTab,
                     onOpenDetail = onOpenDetail,
+                    isLoadingMore = state.isLoadingMore,
+                    canLoadMore = state.canLoadMore,
+                    onLoadMore = { onLoadMore(state.activeTab) },
                 )
             }
 
@@ -454,58 +468,62 @@ private fun MovieHomeScreenContent(
                         }
                     }
 
-                    if (state.trendingRow.isNotEmpty()) {
-                        item(key = "row_trending") {
+                    if (state.providerOptions.isNotEmpty()) {
+                        item(key = "row_providers") {
+                            OttProvidersRail(
+                                providers = state.providerOptions,
+                                selectedKey = state.selectedProviderKey,
+                                onSelectProvider = onSelectProvider,
+                            )
+                        }
+                    }
+
+                    if (!state.selectedProviderKey.isNullOrBlank() && state.selectedProviderItems.isNotEmpty()) {
+                        val provName = state.providerOptions
+                            .firstOrNull { it.key == state.selectedProviderKey }
+                            ?.name
+                            ?: "Platform"
+                        item(key = "row_selected_provider_${state.selectedProviderKey}") {
                             MovieCategoryRow(
-                                title = "Trending Now",
-                                items = state.trendingRow,
+                                title = "$provName Highlights",
+                                items = state.selectedProviderItems,
                                 cardWidth = cardWidth,
                                 onOpenDetail = onOpenDetail,
                             )
                         }
                     }
 
-                    if (state.moviesRow.isNotEmpty()) {
-                        item(key = "row_movies") {
-                            MovieCategoryRow(
-                                title = "Movies",
-                                items = state.moviesRow,
-                                cardWidth = cardWidth,
-                                onOpenDetail = onOpenDetail,
-                            )
-                        }
-                    }
-
-                    if (state.seriesRow.isNotEmpty()) {
-                        item(key = "row_series") {
-                            MovieCategoryRow(
-                                title = "TV Series",
-                                items = state.seriesRow,
-                                cardWidth = cardWidth,
-                                onOpenDetail = onOpenDetail,
-                            )
-                        }
-                    }
-
-                    if (state.animeRow.isNotEmpty()) {
-                        item(key = "row_anime") {
-                            MovieCategoryRow(
-                                title = "Anime",
-                                items = state.animeRow,
-                                cardWidth = cardWidth,
-                                onOpenDetail = onOpenDetail,
-                            )
-                        }
-                    }
-
-                    if (state.kidsRow.isNotEmpty()) {
-                        item(key = "row_kids") {
-                            MovieCategoryRow(
-                                title = "Kids & Family",
-                                items = state.kidsRow,
-                                cardWidth = cardWidth,
-                                onOpenDetail = onOpenDetail,
-                            )
+                    val organizedHomeRows = listOf(
+                        Triple("row_trending", "Trending Now", state.trendingRow),
+                        Triple("row_featured_movies", "Featured Movies", state.featuredMoviesRow),
+                        Triple("row_featured_series", "Featured Series", state.featuredSeriesRow),
+                        Triple("row_new_movies_2026", "New Movies 2026", state.newMovies2026Row),
+                        Triple("row_new_series_2026", "New Series 2026", state.newSeries2026Row),
+                        Triple("row_bollywood_hindi", "Bollywood & Hindi Hits", state.bollywoodRow),
+                        Triple("row_south_indian", "South Indian & Hindi Dubbed", state.southIndianRow),
+                        Triple("row_popular_movies", "Popular Movies", state.popularMoviesRow),
+                        Triple("row_popular_series", "Popular Series", state.popularSeriesRow),
+                        Triple("row_top_dramas", "Top Rated Dramas", state.topDramasRow),
+                        Triple("row_action_movies", "Action Movies", state.actionMoviesRow),
+                        Triple("row_action_series", "Action Series", state.actionSeriesRow),
+                        Triple("row_comedy_series", "Comedy Series", state.comedySeriesRow),
+                        Triple("row_horror_series", "Horror & Mystery Series", state.horrorSeriesRow),
+                        Triple("row_scifi_movies", "Sci-Fi Movies", state.scifiMoviesRow),
+                        Triple("row_animation_movies", "Animation Movies", state.animationMoviesRow),
+                        Triple("row_animation_series", "Animation Series", state.animationSeriesRow),
+                        Triple("row_anime", "Anime", state.animeRow),
+                        Triple("row_kids", "Kids & Family", state.kidsRow),
+                    )
+                    organizedHomeRows.forEach { (rowKey, rowTitle, rowItems) ->
+                        if (rowItems.isNotEmpty()) {
+                            item(key = rowKey) {
+                                MovieCategoryRow(
+                                    title = rowTitle,
+                                    items = rowItems,
+                                    cardWidth = cardWidth,
+                                    onOpenDetail = onOpenDetail,
+                                )
+                            }
                         }
                     }
                 }
@@ -749,20 +767,66 @@ private fun CinemaHeroCarousel(
                         )
                     }
 
-                    Text(
-                        text = media.title,
-                        color = OttStudioPalette.StarkWhite,
-                        fontSize = if (isWide) 32.sp else 26.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.02).em,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (media.logoUrl.isNotBlank()) {
+                        var logoFailed by remember(media.id, media.logoUrl) { mutableStateOf(false) }
+                        if (!logoFailed) {
+                            AsyncImage(
+                                model = ImageRequest.Builder(context)
+                                    .data(media.logoUrl)
+                                    .crossfade(200)
+                                    .build(),
+                                imageLoader = imageLoader,
+                                contentDescription = media.title,
+                                contentScale = ContentScale.Fit,
+                                alignment = Alignment.BottomStart,
+                                onError = { logoFailed = true },
+                                modifier = Modifier
+                                    .widthIn(min = 120.dp, max = if (isWide) 290.dp else 230.dp)
+                                    .heightIn(min = 42.dp, max = if (isWide) 92.dp else 76.dp),
+                            )
+                        } else {
+                            Text(
+                                text = media.title,
+                                color = OttStudioPalette.StarkWhite,
+                                fontSize = if (isWide) 32.sp else 26.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.02).em,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = media.title,
+                            color = OttStudioPalette.StarkWhite,
+                            fontSize = if (isWide) 32.sp else 26.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.02).em,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
 
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        if (media.certification.isNotBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(Color.White.copy(alpha = 0.14f))
+                                    .border(1.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(5.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = media.certification,
+                                    color = OttStudioPalette.StarkWhite,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
                         if (media.rating > 0.0) {
                             ImdbRatingBadge(media.rating)
                         }
@@ -858,7 +922,7 @@ private fun LiveTvOttScreenContent(
             onSelectTab = onSelectTab,
         )
         OttSectionHeader(
-            title = "Live TV Channels",
+            title = "Indian Live TV",
             trailingCount = "${channels.size} live",
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
         )
@@ -951,6 +1015,9 @@ private fun StrictGridScreenContent(
     onRefresh: () -> Unit,
     onSelectTab: (OttHomeTab) -> Unit,
     onOpenDetail: (UnifiedMedia) -> Unit,
+    isLoadingMore: Boolean = false,
+    canLoadMore: Boolean = false,
+    onLoadMore: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -984,7 +1051,25 @@ private fun StrictGridScreenContent(
                 )
             }
         } else {
+            val gridState = remember(activeTab) { LazyGridState() }
+            if (activeTab != OttHomeTab.MY_LIST && canLoadMore) {
+                LaunchedEffect(gridState, items.size, isLoadingMore, canLoadMore, activeTab) {
+                    snapshotFlow {
+                        val info = gridState.layoutInfo
+                        val total = info.totalItemsCount
+                        val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+                        total > 0 && lastVisible >= total - 8
+                    }
+                        .distinctUntilChanged()
+                        .collect { nearBottom ->
+                            if (nearBottom && !isLoadingMore && canLoadMore) {
+                                onLoadMore()
+                            }
+                        }
+                }
+            }
             LazyVerticalGrid(
+                state = gridState,
                 columns = GridCells.Adaptive(minSize = cardWidth),
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = bottomPad),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -1001,6 +1086,33 @@ private fun StrictGridScreenContent(
                         cardWidth = cardWidth,
                         onClick = { onOpenDetail(media) },
                     )
+                }
+                if (activeTab != OttHomeTab.MY_LIST && isLoadingMore) {
+                    item(
+                        key = "load_more_$title",
+                        span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 14.dp),
+                        ) {
+                            androidx.compose.material3.CircularProgressIndicator(
+                                color = OttStudioPalette.StarkWhite,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = "Loading more titles...",
+                                color = OttStudioPalette.TextMuted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1117,6 +1229,13 @@ private fun DiscoverScreenContent(
                         .focusRequester(searchFocusRequester)
                         .onFocusChanged { searchFocused = it.hasFocus },
                 )
+                if (state.isSearchingRemote) {
+                    androidx.compose.material3.CircularProgressIndicator(
+                        color = OttStudioPalette.StarkWhite,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
                 if (localQuery.isNotEmpty()) {
                     Icon(
                         imageVector = Icons.Outlined.Close,
@@ -1304,6 +1423,125 @@ private fun FloatingBottomNavPill(
                             maxLines = 1,
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OttProvidersRail(
+    providers: List<OttProviderOption>,
+    selectedKey: String?,
+    onSelectProvider: (String?) -> Unit,
+) {
+    val context = LocalContext.current
+    val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
+        ) {
+            OttSectionHeader(
+                title = "Providers",
+                trailingCount = if (selectedKey != null) "Filtered" else "${providers.size}",
+                modifier = Modifier.weight(1f),
+            )
+            if (selectedKey != null) {
+                Text(
+                    text = "Show All",
+                    color = OttStudioPalette.StarkWhite,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(OttStudioPalette.CardSurface)
+                        .border(1.dp, OttStudioPalette.BorderHairline, CircleShape)
+                        .clickable { onSelectProvider(null) }
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                )
+            }
+        }
+
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            items(providers, key = { it.key }) { provider ->
+                val selected = selectedKey == provider.key
+                val interaction = remember { MutableInteractionSource() }
+                val focused by interaction.collectIsFocusedAsState()
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .width(74.dp)
+                        .focusable(interactionSource = interaction)
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                        ) { onSelectProvider(provider.key) },
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color(0xFF0D0E12))
+                            .border(
+                                width = if (selected || focused) 2.dp else 1.dp,
+                                color = when {
+                                    focused || selected -> OttStudioPalette.StarkWhite
+                                    else -> Color.White.copy(alpha = 0.12f)
+                                },
+                                shape = RoundedCornerShape(16.dp),
+                            ),
+                    ) {
+                        if (provider.logoUrl.isNotBlank()) {
+                            AsyncImage(
+                                model = ImageRequest.Builder(context)
+                                    .data(provider.logoUrl)
+                                    .crossfade(180)
+                                    .build(),
+                                imageLoader = imageLoader,
+                                contentDescription = provider.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(16.dp)),
+                            )
+                        } else {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color(provider.brandColorHex).copy(alpha = 0.18f)),
+                            ) {
+                                Text(
+                                    text = provider.shortBadge,
+                                    color = Color(provider.brandColorHex),
+                                    fontSize = if (provider.shortBadge.length <= 2) 22.sp else 14.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = provider.name,
+                        color = if (selected || focused) OttStudioPalette.TextPrimary else OttStudioPalette.TextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                    )
                 }
             }
         }

@@ -105,10 +105,20 @@ object OttCoilImageLoader {
     @Volatile
     private var instance: ImageLoader? = null
 
+    @Volatile
+    private var sharedOkHttpClient: okhttp3.OkHttpClient? = null
+
+    fun configureHttpClient(client: okhttp3.OkHttpClient) {
+        sharedOkHttpClient = client
+    }
+
     fun get(context: Context): ImageLoader {
         instance?.let { return it }
         return synchronized(this) {
             instance ?: ImageLoader.Builder(context.applicationContext)
+                .apply {
+                    sharedOkHttpClient?.let { okHttpClient(it) }
+                }
                 .crossfade(200)
                 .bitmapConfig(Bitmap.Config.RGB_565)
                 .allowHardware(true)

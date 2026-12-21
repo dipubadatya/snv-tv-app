@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.snv.ottplayer.AppContainer
+import com.snv.ottplayer.ott.data.OttCollections
 import com.snv.ottplayer.ott.model.MediaType
 import com.snv.ottplayer.ott.model.UnifiedMedia
 import com.snv.ottplayer.ott.model.VodWatchProgressItem
@@ -41,6 +42,14 @@ enum class OttHomeCategoryFilter(val label: String) {
     KIDS("Kids"),
 }
 
+data class OttProviderOption(
+    val key: String,
+    val name: String,
+    val shortBadge: String,
+    val brandColorHex: Long,
+    val logoUrl: String = "",
+)
+
 data class MovieHomeUiState(
     val isLoading: Boolean = true,
     val errorMessage: String? = null,
@@ -53,7 +62,26 @@ data class MovieHomeUiState(
     val searchQuery: String = "",
     val heroItems: List<UnifiedMedia> = emptyList(),
     val continueWatching: List<VodWatchProgressItem> = emptyList(),
+    val providerOptions: List<OttProviderOption> = emptyList(),
+    val selectedProviderKey: String? = null,
+    val selectedProviderItems: List<UnifiedMedia> = emptyList(),
     val trendingRow: List<UnifiedMedia> = emptyList(),
+    val featuredMoviesRow: List<UnifiedMedia> = emptyList(),
+    val featuredSeriesRow: List<UnifiedMedia> = emptyList(),
+    val popularMoviesRow: List<UnifiedMedia> = emptyList(),
+    val popularSeriesRow: List<UnifiedMedia> = emptyList(),
+    val newMovies2026Row: List<UnifiedMedia> = emptyList(),
+    val newSeries2026Row: List<UnifiedMedia> = emptyList(),
+    val bollywoodRow: List<UnifiedMedia> = emptyList(),
+    val southIndianRow: List<UnifiedMedia> = emptyList(),
+    val topDramasRow: List<UnifiedMedia> = emptyList(),
+    val actionMoviesRow: List<UnifiedMedia> = emptyList(),
+    val actionSeriesRow: List<UnifiedMedia> = emptyList(),
+    val comedySeriesRow: List<UnifiedMedia> = emptyList(),
+    val horrorSeriesRow: List<UnifiedMedia> = emptyList(),
+    val scifiMoviesRow: List<UnifiedMedia> = emptyList(),
+    val animationMoviesRow: List<UnifiedMedia> = emptyList(),
+    val animationSeriesRow: List<UnifiedMedia> = emptyList(),
     val moviesRow: List<UnifiedMedia> = emptyList(),
     val seriesRow: List<UnifiedMedia> = emptyList(),
     val animeRow: List<UnifiedMedia> = emptyList(),
@@ -65,6 +93,9 @@ data class MovieHomeUiState(
     val savedIds: Set<String> = emptySet(),
     val totalUniqueCount: Int = 0,
     val mergedDuplicatesSaved: Int = 0,
+    val isLoadingMore: Boolean = false,
+    val isSearchingRemote: Boolean = false,
+    val canLoadMore: Boolean = true,
 )
 
 class MovieHomeViewModel(
@@ -74,19 +105,25 @@ class MovieHomeViewModel(
 
     val isTvDevice: Boolean = DeviceCapabilityDetector.detect(application).isTv
 
-    private val rawItemsFlow = MutableStateFlow<List<UnifiedMedia>>(emptyList())
+    private val rawItemsFlow = MutableStateFlow(container.ottCatalogRepository.getCachedCatalog())
     private val activeTabFlow = MutableStateFlow(OttHomeTab.HOME)
     private val categoryFilterFlow = MutableStateFlow(OttHomeCategoryFilter.ALL)
     private val genreFilterFlow = MutableStateFlow("All")
     private val liveGroupFilterFlow = MutableStateFlow("All")
     private val searchQueryFlow = MutableStateFlow("")
-    private val metaFlow = MutableStateFlow(MetaSnapshot())
+    private val selectedProviderFlow = MutableStateFlow<String?>(null)
+    private val metaFlow = MutableStateFlow(
+        MetaSnapshot(isLoading = container.ottCatalogRepository.getCachedCatalog().isEmpty()),
+    )
     private var remoteSearchJob: Job? = null
 
     private data class MetaSnapshot(
         val isLoading: Boolean = true,
+        val isLoadingMore: Boolean = false,
+        val isSearchingRemote: Boolean = false,
         val errorMessage: String? = null,
         val mergedDuplicatesSaved: Int = 0,
+        val exhaustedTabs: Set<OttHomeTab> = emptySet(),
     )
 
     private data class FilterSnapshot(
@@ -95,6 +132,8 @@ class MovieHomeViewModel(
         val genre: String,
         val liveGroup: String,
         val query: String,
+        val providerKey: String?,
+        val providerLogos: Map<String, String>,
     )
 
     private data class PrimaryFilters(
@@ -109,8 +148,10 @@ class MovieHomeViewModel(
         combine(
             combine(activeTabFlow, categoryFilterFlow, genreFilterFlow, liveGroupFilterFlow, ::PrimaryFilters),
             searchQueryFlow,
-        ) { pf, q ->
-            FilterSnapshot(pf.tab, pf.category, pf.genre, pf.liveGroup, q)
+            selectedProviderFlow,
+            container.ottCatalogRepository.providerLogos,
+        ) { pf, q, provKey, provLogos ->
+            FilterSnapshot(pf.tab, pf.category, pf.genre, pf.liveGroup, q, provKey, provLogos)
         },
         container.ottWatchProgressStore.continueWatching,
         container.ottWatchProgressStore.savedIds,
@@ -126,9 +167,22 @@ class MovieHomeViewModel(
         val animeStrict = vodOnly.filter { it.type == MediaType.ANIME }
         val kidsStrict = vodOnly.filter { it.type == MediaType.KIDS }
 
-        val liveGroups = listOf("All") + liveOnly
-            .map { it.channelGroup.ifBlank { "General" } }
-            .distinct()
+        val preferredGroupOrder = listOf(
+            "Kids",
+            "Sports",
+            "Movies",
+            "News",
+            "Entertainment",
+            "Music",
+            "Devotional",
+            "Infotainment",
+            "Regional",
+            "General",
+        )
+        val rawGroups = liveOnly.map { it.channelGroup.ifBlank { "General" } }.distinct()
+        val orderedGroups = preferredGroupOrder.filter { p -> rawGroups.any { it.equals(p, true) } } +
+            rawGroups.filter { r -> preferredGroupOrder.none { it.equals(r, true) } }.sorted()
+        val liveGroups = listOf("All") + orderedGroups.distinct()
         val filteredLive = if (filters.liveGroup.equals("All", true)) {
             liveOnly
         } else {
@@ -162,11 +216,7 @@ class MovieHomeViewModel(
         val discoverList = if (cleanQuery.isEmpty()) {
             genreFiltered
         } else {
-            genreFiltered.filter { media ->
-                media.title.contains(cleanQuery, ignoreCase = true) ||
-                    media.genres.any { it.contains(cleanQuery, ignoreCase = true) } ||
-                    media.cast.any { it.contains(cleanQuery, ignoreCase = true) }
-            }
+            com.snv.ottplayer.ott.data.OttSearchMatcher.filterAndSort(genreFiltered, cleanQuery)
         }
 
         // Trending quality gate: exclude adult, missing poster, missing synopsis, vote_count < 50
@@ -192,6 +242,25 @@ class MovieHomeViewModel(
             .sortedWith(compareByDescending<UnifiedMedia> { it.isTrending }.thenByDescending { it.rating })
             .take(6)
 
+        fun byCollection(tag: String, fallback: () -> List<UnifiedMedia>): List<UnifiedMedia> =
+            vodOnly.filter { tag in it.collections && it.poster.isNotBlank() }
+                .ifEmpty { fallback().filter { it.poster.isNotBlank() }.take(20) }
+
+        val providersList = listOf(
+            OttProviderOption(OttCollections.PROV_NETFLIX, "Netflix", "N", 0xFFE50914, filters.providerLogos[OttCollections.PROV_NETFLIX].orEmpty()),
+            OttProviderOption(OttCollections.PROV_PRIME, "Prime Video", "prime", 0xFF00A8E1, filters.providerLogos[OttCollections.PROV_PRIME].orEmpty()),
+            OttProviderOption(OttCollections.PROV_HOTSTAR, "JioHotstar", "★", 0xFF1D4ED8, filters.providerLogos[OttCollections.PROV_HOTSTAR].orEmpty()),
+            OttProviderOption(OttCollections.PROV_APPLE_TV, "Apple TV+", "tv", 0xFF1D1E24, filters.providerLogos[OttCollections.PROV_APPLE_TV].orEmpty()),
+            OttProviderOption(OttCollections.PROV_SONYLIV, "SonyLIV", "LIV", 0xFF312E81, filters.providerLogos[OttCollections.PROV_SONYLIV].orEmpty()),
+            OttProviderOption(OttCollections.PROV_CRUNCHYROLL, "Crunchyroll", "CR", 0xFFF47521, filters.providerLogos[OttCollections.PROV_CRUNCHYROLL].orEmpty()),
+        )
+        val activeProvKey = filters.providerKey
+        val activeProvItems = if (!activeProvKey.isNullOrBlank()) {
+            vodOnly.filter { activeProvKey in it.collections && it.poster.isNotBlank() }
+        } else {
+            emptyList()
+        }
+
         MovieHomeUiState(
             isLoading = meta.isLoading,
             errorMessage = meta.errorMessage,
@@ -204,7 +273,70 @@ class MovieHomeViewModel(
             searchQuery = filters.query,
             heroItems = hero,
             continueWatching = continueList,
+            providerOptions = providersList,
+            selectedProviderKey = activeProvKey,
+            selectedProviderItems = activeProvItems,
             trendingRow = trendingStrict,
+            featuredMoviesRow = byCollection(OttCollections.FEATURED_MOVIES) {
+                moviesStrict.sortedByDescending { it.rating }.take(18)
+            },
+            featuredSeriesRow = byCollection(OttCollections.FEATURED_SERIES) {
+                seriesStrict.sortedByDescending { it.rating }.take(18)
+            },
+            popularMoviesRow = byCollection(OttCollections.POPULAR_MOVIES) {
+                moviesStrict.take(20)
+            },
+            popularSeriesRow = byCollection(OttCollections.POPULAR_SERIES) {
+                seriesStrict.take(20)
+            },
+            newMovies2026Row = byCollection(OttCollections.NEW_MOVIES_2026) {
+                moviesStrict.filter { (it.year ?: 0) >= 2025 }.sortedByDescending { it.year ?: 0 }
+            },
+            newSeries2026Row = byCollection(OttCollections.NEW_SERIES_2026) {
+                seriesStrict.filter { (it.year ?: 0) >= 2025 }.sortedByDescending { it.year ?: 0 }
+            },
+            bollywoodRow = byCollection(OttCollections.BOLLYWOOD_HINDI) {
+                vodOnly.filter {
+                    it.originalLanguage.equals("HI", true) ||
+                        it.title.contains("Hindi", true) ||
+                        it.originCountry.contains("IN", true)
+                }
+            },
+            southIndianRow = byCollection(OttCollections.SOUTH_INDIAN) {
+                vodOnly.filter {
+                    it.originalLanguage.uppercase(java.util.Locale.US) in setOf("TA", "TE", "ML", "KN")
+                }
+            },
+            topDramasRow = byCollection(OttCollections.TOP_DRAMAS) {
+                vodOnly.filter { it.genres.any { g -> g.contains("Drama", true) } }.sortedByDescending { it.rating }
+            },
+            actionMoviesRow = byCollection(OttCollections.ACTION_MOVIES) {
+                moviesStrict.filter { it.genres.any { g -> g.contains("Action", true) } }
+            },
+            actionSeriesRow = byCollection(OttCollections.ACTION_SERIES) {
+                seriesStrict.filter { it.genres.any { g -> g.contains("Action", true) } }
+            },
+            comedySeriesRow = byCollection(OttCollections.COMEDY_SERIES) {
+                seriesStrict.filter { it.genres.any { g -> g.contains("Comedy", true) } }
+            },
+            horrorSeriesRow = byCollection(OttCollections.HORROR_SERIES) {
+                seriesStrict.filter {
+                    it.genres.any { g -> g.contains("Horror", true) || g.contains("Mystery", true) || g.contains("Thriller", true) }
+                }
+            },
+            scifiMoviesRow = byCollection(OttCollections.SCIFI_MOVIES) {
+                moviesStrict.filter {
+                    it.genres.any { g -> g.contains("Sci-Fi", true) || g.contains("Science Fiction", true) }
+                }
+            },
+            animationMoviesRow = byCollection(OttCollections.ANIMATION_MOVIES) {
+                (moviesStrict + kidsStrict).filter { it.genres.any { g -> g.contains("Animation", true) } }
+            },
+            animationSeriesRow = byCollection(OttCollections.ANIMATION_SERIES) {
+                (seriesStrict + animeStrict + kidsStrict).filter {
+                    it.type != MediaType.MOVIE && (it.genres.any { g -> g.contains("Animation", true) } || it.type == MediaType.ANIME)
+                }
+            },
             moviesRow = moviesStrict,
             seriesRow = seriesStrict,
             animeRow = animeStrict,
@@ -216,6 +348,9 @@ class MovieHomeViewModel(
             savedIds = savedSet,
             totalUniqueCount = validItems.size,
             mergedDuplicatesSaved = meta.mergedDuplicatesSaved,
+            isLoadingMore = meta.isLoadingMore,
+            isSearchingRemote = meta.isSearchingRemote,
+            canLoadMore = filters.tab != OttHomeTab.MY_LIST && filters.tab !in meta.exhaustedTabs,
         )
     }
         .flowOn(Dispatchers.Default)
@@ -226,6 +361,14 @@ class MovieHomeViewModel(
         )
 
     init {
+        viewModelScope.launch {
+            container.ottCatalogRepository.catalogUpdates.collect { updated ->
+                if (updated.isNotEmpty() && updated != rawItemsFlow.value) {
+                    rawItemsFlow.value = updated
+                    metaFlow.update { it.copy(isLoading = false, errorMessage = null) }
+                }
+            }
+        }
         refreshCatalog(forceRefresh = false)
     }
 
@@ -245,6 +388,10 @@ class MovieHomeViewModel(
         liveGroupFilterFlow.value = group
     }
 
+    fun selectProvider(providerKey: String?) {
+        selectedProviderFlow.value = if (selectedProviderFlow.value == providerKey) null else providerKey
+    }
+
     fun toggleSaved(mediaId: String) {
         container.ottWatchProgressStore.toggleSaved(mediaId)
     }
@@ -253,32 +400,81 @@ class MovieHomeViewModel(
         searchQueryFlow.value = query
         remoteSearchJob?.cancel()
         val trimmed = query.trim()
-        if (trimmed.length >= 3) {
+        if (trimmed.length >= 2) {
             remoteSearchJob = viewModelScope.launch {
-                delay(350L)
-                val remoteHits = container.ottCatalogRepository.searchRemoteCatalogs(trimmed)
-                if (remoteHits.isNotEmpty()) {
-                    val existing = rawItemsFlow.value
-                    val knownIds = existing.map { it.id }.toSet()
-                    val newOnes = remoteHits.filter { it.id !in knownIds }
-                    if (newOnes.isNotEmpty()) {
-                        rawItemsFlow.value = existing + newOnes
+                delay(150L)
+                metaFlow.update { it.copy(isSearchingRemote = true) }
+                try {
+                    val remoteHits = container.ottCatalogRepository.searchRemoteCatalogsProgressive(trimmed) { fastHits ->
+                        if (fastHits.isNotEmpty()) {
+                            mergeSearchHitsIntoState(fastHits)
+                            metaFlow.update { it.copy(isSearchingRemote = false) }
+                        }
                     }
+                    if (remoteHits.isNotEmpty()) {
+                        mergeSearchHitsIntoState(remoteHits)
+                    }
+                } finally {
+                    metaFlow.update { it.copy(isSearchingRemote = false) }
                 }
             }
+        } else {
+            metaFlow.update { it.copy(isSearchingRemote = false) }
+        }
+    }
+
+    private fun mergeSearchHitsIntoState(hits: List<UnifiedMedia>) {
+        val existing = rawItemsFlow.value
+        val existingIds = existing.map { it.id }.toSet()
+        val newOnes = hits.filter { it.id !in existingIds }
+        if (newOnes.isNotEmpty()) {
+            rawItemsFlow.value = existing + newOnes
         }
     }
 
     fun refreshCatalog(forceRefresh: Boolean = true) {
-        metaFlow.update { it.copy(isLoading = true, errorMessage = null) }
+        if (forceRefresh || rawItemsFlow.value.isEmpty()) {
+            metaFlow.update { it.copy(isLoading = true, errorMessage = null, exhaustedTabs = emptySet()) }
+        }
         viewModelScope.launch {
             val outcome = container.ottCatalogRepository.loadMergedCatalog(forceRefresh = forceRefresh)
             rawItemsFlow.value = outcome.items
             metaFlow.value = MetaSnapshot(
                 isLoading = false,
+                isLoadingMore = false,
                 errorMessage = outcome.errorMessage,
                 mergedDuplicatesSaved = (outcome.rawItemCount - outcome.items.size).coerceAtLeast(0),
             )
+        }
+    }
+
+    fun loadMoreForTab(tab: OttHomeTab) {
+        if (metaFlow.value.isLoadingMore || tab in metaFlow.value.exhaustedTabs) return
+        val targetTypes = when (tab) {
+            OttHomeTab.MOVIES -> setOf(MediaType.MOVIE)
+            OttHomeTab.SERIES -> setOf(MediaType.SERIES)
+            OttHomeTab.ANIME -> setOf(MediaType.ANIME)
+            OttHomeTab.KIDS -> setOf(MediaType.KIDS)
+            else -> setOf(MediaType.MOVIE, MediaType.SERIES, MediaType.ANIME, MediaType.KIDS)
+        }
+        val previousCountForTab = rawItemsFlow.value.count { it.type in targetTypes }
+        metaFlow.update { it.copy(isLoadingMore = true) }
+        viewModelScope.launch {
+            val expanded = container.ottCatalogRepository.loadMoreCatalogForTypes(targetTypes)
+            if (expanded.isNotEmpty()) {
+                rawItemsFlow.value = expanded
+            }
+            val newCountForTab = expanded.count { it.type in targetTypes }
+            metaFlow.update { current ->
+                current.copy(
+                    isLoadingMore = false,
+                    exhaustedTabs = if (newCountForTab <= previousCountForTab) {
+                        current.exhaustedTabs + tab
+                    } else {
+                        current.exhaustedTabs
+                    },
+                )
+            }
         }
     }
 

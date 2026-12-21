@@ -18,6 +18,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -27,8 +28,8 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.source.UnrecognizedInputFormatException
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.snv.ottplayer.ott.model.ResolvedMediaStream
@@ -41,7 +42,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import okhttp3.OkHttpClient
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 data class VodPlayerTelemetry(
     val isPlaying: Boolean = false,
@@ -58,6 +61,7 @@ data class VodPlayerTelemetry(
     val subtitleTracks: List<VodTrackOption> = emptyList(),
     val videoQualities: List<VodTrackOption> = emptyList(),
     val resizeMode: VodResizeMode = VodResizeMode.FIT,
+    val playbackSpeed: Float = 1.0f,
     val errorMessage: String? = null,
 ) {
     val activeAudioLabel: String
@@ -82,6 +86,7 @@ data class VodPlayerTelemetry(
 @OptIn(UnstableApi::class)
 class OttVodPlayerManager(
     context: Context,
+    private val sharedHttpClient: OkHttpClient? = null,
 ) {
     companion object {
         private const val TAG = "OttVodPlayer"
@@ -98,6 +103,9 @@ class OttVodPlayerManager(
     private var activeStream: ResolvedMediaStream? = null
     private var lastCheckpointMs: Long = 0L
     private var useSoftwareDecoderFallback: Boolean = false
+    private var stallTickCount: Int = 0
+    private var lastStallCheckedPos: Long = -1L
+    private var lastStallCheckedBuf: Long = -1L
 
     private val _telemetry = MutableStateFlow(VodPlayerTelemetry())
     val telemetry: StateFlow<VodPlayerTelemetry> = _telemetry.asStateFlow()
@@ -105,6 +113,9 @@ class OttVodPlayerManager(
     @Volatile
     var lastSavedPositionMs: Long = 0L
         private set
+
+    private var pendingSeekTargetMs: Long? = null
+    private var pendingSeekExpiresAtMs: Long = 0L
 
     private val softwarePreferredSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
         val defaultList = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
@@ -118,22 +129,60 @@ class OttVodPlayerManager(
         override fun run() {
             val player = exoPlayer
             if (player != null) {
-                val pos = player.currentPosition.coerceAtLeast(0L)
+                val rawPos = player.currentPosition.coerceAtLeast(0L)
                 val dur = player.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
                 val buf = player.bufferedPosition.coerceAtLeast(0L)
+                val nowMs = System.currentTimeMillis()
+                val seekPending = pendingSeekTargetMs
+                val pos = if (seekPending != null && nowMs < pendingSeekExpiresAtMs) {
+                    if (rawPos > 0L &&
+                        player.playbackState == Player.STATE_READY &&
+                        kotlin.math.abs(rawPos - seekPending) <= 4_000L
+                    ) {
+                        pendingSeekTargetMs = null
+                        pendingSeekExpiresAtMs = 0L
+                        rawPos
+                    } else {
+                        seekPending
+                    }
+                } else {
+                    pendingSeekTargetMs = null
+                    rawPos
+                }
                 val aheadMs = (buf - pos).coerceAtLeast(0L)
                 val computedBufPct = when {
                     player.playbackState != Player.STATE_BUFFERING -> 100
                     dur > 0L -> ((aheadMs * 100f) / 2_500f).toInt().coerceIn(8, 99)
                     else -> player.bufferedPercentage.coerceIn(8, 99)
                 }
-                if (pos > 0L) {
+                if (pos > 0L && pendingSeekTargetMs == null) {
                     lastSavedPositionMs = pos
                     if (kotlin.math.abs(pos - lastCheckpointMs) >= 5_000L) {
                         lastCheckpointMs = pos
                         onProgressCheckpoint?.invoke(pos, dur)
                     }
                 }
+                // Gentle stall nudge: only nudge play() when buffer already exists ahead; never call prepare() mid-seek
+                if (player.playWhenReady &&
+                    player.playbackState == Player.STATE_BUFFERING &&
+                    rawPos == lastStallCheckedPos &&
+                    pendingSeekTargetMs == null
+                ) {
+                    stallTickCount++
+                    if (stallTickCount >= 18) {
+                        stallTickCount = 0
+                        if (aheadMs > 300L) {
+                            runCatching {
+                                player.seekTo((rawPos + 250L).coerceAtMost(if (dur > 0L) (dur - 500L).coerceAtLeast(0L) else Long.MAX_VALUE))
+                                player.play()
+                            }
+                        }
+                    }
+                } else {
+                    stallTickCount = 0
+                }
+                lastStallCheckedPos = rawPos
+                lastStallCheckedBuf = buf
                 _telemetry.update { cur ->
                     if (cur.positionMs == pos && cur.durationMs == dur && cur.bufferedPositionMs == buf && cur.bufferingPercent == computedBufPct) {
                         cur
@@ -345,9 +394,10 @@ class OttVodPlayerManager(
             .setBufferDurationsMs(
                 /* minBufferMs = */ 15_000,
                 /* maxBufferMs = */ 50_000,
-                /* bufferForPlaybackMs = */ 2_500,
-                /* bufferForPlaybackAfterRebufferMs = */ 5_000,
+                /* bufferForPlaybackMs = */ 1_200,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_500,
             )
+            .setBackBuffer(/* backBufferDurationMs = */ 12_000, /* retainBackBufferFromKeyframe = */ false)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -364,6 +414,7 @@ class OttVodPlayerManager(
 
         val selector = DefaultTrackSelector(appContext).apply {
             parameters = buildUponParameters()
+                .setPreferredAudioLanguages("hi", "hin", "en", "eng")
                 .setPreferredTextLanguage("en")
                 .build()
         }
@@ -415,28 +466,69 @@ class OttVodPlayerManager(
 
         val extraHeaders = allHeaders.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
 
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(userAgent)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(15_000)
-        if (extraHeaders.isNotEmpty()) {
-            httpFactory.setDefaultRequestProperties(extraHeaders)
+        val dataSourceFactory = if (sharedHttpClient != null) {
+            val tunedClient = sharedHttpClient.newBuilder()
+                .connectTimeout(15_000L, TimeUnit.MILLISECONDS)
+                .readTimeout(20_000L, TimeUnit.MILLISECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .retryOnConnectionFailure(true)
+                .build()
+            OkHttpDataSource.Factory(tunedClient)
+                .setUserAgent(userAgent)
+                .apply {
+                    if (extraHeaders.isNotEmpty()) {
+                        setDefaultRequestProperties(extraHeaders)
+                    }
+                }
+        } else {
+            DefaultHttpDataSource.Factory()
+                .setUserAgent(userAgent)
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(15_000)
+                .setReadTimeoutMs(20_000)
+                .apply {
+                    if (extraHeaders.isNotEmpty()) {
+                        setDefaultRequestProperties(extraHeaders)
+                    }
+                }
         }
 
-        // DefaultMediaSourceFactory auto-detects HLS (.m3u8), DASH (.mpd), MP4, and MKV seamlessly
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+
+        // DefaultMediaSourceFactory auto-detects HLS (.m3u8), DASH (.mpd), RTSP (rtsp://), MP4, WebM, and MKV cleanly
         val explicitMime = when {
+            cleanUrl.startsWith("rtsp://", ignoreCase = true) -> MimeTypes.APPLICATION_RTSP
             cleanUrl.contains(".m3u8", ignoreCase = true) -> MimeTypes.APPLICATION_M3U8
             cleanUrl.contains(".mpd", ignoreCase = true) -> MimeTypes.APPLICATION_MPD
             else -> null
         }
 
+        val subConfigs = stream.subtitles.mapNotNull { sub ->
+            val subUri = runCatching { Uri.parse(sub.url) }.getOrNull() ?: return@mapNotNull null
+            val subMime = when {
+                sub.url.contains(".vtt", ignoreCase = true) -> MimeTypes.TEXT_VTT
+                sub.url.contains(".ass", ignoreCase = true) || sub.url.contains(".ssa", ignoreCase = true) -> MimeTypes.TEXT_SSA
+                else -> MimeTypes.APPLICATION_SUBRIP
+            }
+            MediaItem.SubtitleConfiguration.Builder(subUri)
+                .setMimeType(subMime)
+                .setLanguage(sub.language.ifBlank { "en" })
+                .setLabel(sub.name.ifBlank { sub.language.uppercase(Locale.US) })
+                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                .build()
+        }
+
         val mediaItem = MediaItem.Builder()
             .setUri(Uri.parse(cleanUrl))
-            .apply { if (explicitMime != null) setMimeType(explicitMime) }
+            .apply {
+                if (explicitMime != null) setMimeType(explicitMime)
+                if (subConfigs.isNotEmpty()) setSubtitleConfigurations(subConfigs)
+            }
             .build()
 
-        val mediaSource = DefaultMediaSourceFactory(httpFactory).createMediaSource(mediaItem)
+        val mediaSource = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory).createMediaSource(mediaItem)
 
         _telemetry.update {
             it.copy(
@@ -449,7 +541,12 @@ class OttVodPlayerManager(
 
         player.setMediaSource(mediaSource)
         if (resumePositionMs > 0L) {
+            pendingSeekTargetMs = resumePositionMs
+            pendingSeekExpiresAtMs = System.currentTimeMillis() + 4_000L
             player.seekTo(resumePositionMs)
+        } else {
+            pendingSeekTargetMs = null
+            pendingSeekExpiresAtMs = 0L
         }
         player.playWhenReady = true
         player.prepare()
@@ -505,6 +602,19 @@ class OttVodPlayerManager(
         return next
     }
 
+    fun cyclePlaybackSpeed(): Float {
+        val next = when (_telemetry.value.playbackSpeed) {
+            1.0f -> 1.25f
+            1.25f -> 1.5f
+            1.5f -> 2.0f
+            2.0f -> 0.75f
+            else -> 1.0f
+        }
+        _telemetry.update { it.copy(playbackSpeed = next) }
+        exoPlayer?.setPlaybackSpeed(next)
+        return next
+    }
+
     private fun applyResizeModeToView(mode: VodResizeMode) {
         boundPlayerView?.resizeMode = when (mode) {
             VodResizeMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -522,17 +632,33 @@ class OttVodPlayerManager(
 
     fun seekBy(deltaMs: Long) {
         val player = exoPlayer ?: return
-        val dur = player.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: Long.MAX_VALUE
-        val target = (player.currentPosition + deltaMs).coerceIn(0L, dur)
+        val dur = player.duration.takeIf { it > 0L && it != C.TIME_UNSET }
+        if (dur == null && !player.isCurrentMediaItemSeekable) return
+        val nowMs = System.currentTimeMillis()
+        val basePos = if (nowMs < pendingSeekExpiresAtMs && pendingSeekTargetMs != null) {
+            pendingSeekTargetMs!!
+        } else {
+            player.currentPosition.coerceAtLeast(0L)
+        }
+        val maxTarget = if (dur != null && dur > 1_000L) dur - 500L else Long.MAX_VALUE
+        val target = (basePos + deltaMs).coerceIn(0L, maxTarget)
+        pendingSeekTargetMs = target
+        pendingSeekExpiresAtMs = nowMs + 3_500L
         lastSavedPositionMs = target
+        _telemetry.update { it.copy(positionMs = target) }
         player.seekTo(target)
     }
 
     fun seekTo(positionMs: Long) {
         val player = exoPlayer ?: return
-        val dur = player.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: Long.MAX_VALUE
-        val target = positionMs.coerceIn(0L, dur)
+        val dur = player.duration.takeIf { it > 0L && it != C.TIME_UNSET }
+        if (dur == null && !player.isCurrentMediaItemSeekable) return
+        val maxTarget = if (dur != null && dur > 1_000L) dur - 500L else Long.MAX_VALUE
+        val target = positionMs.coerceIn(0L, maxTarget)
+        pendingSeekTargetMs = target
+        pendingSeekExpiresAtMs = System.currentTimeMillis() + 3_500L
         lastSavedPositionMs = target
+        _telemetry.update { it.copy(positionMs = target) }
         player.seekTo(target)
     }
 
@@ -559,15 +685,27 @@ class OttVodPlayerManager(
     private fun formatLanguageLabel(langCode: String?, rawLabel: String?, fallback: String): String {
         val cleanLabel = rawLabel?.trim().orEmpty()
         val cleanLang = langCode?.trim()?.lowercase(Locale.US).orEmpty()
-        val displayLang = if (cleanLang.isNotEmpty() && cleanLang != "und") {
-            Locale(cleanLang).displayLanguage.replaceFirstChar { it.uppercase(Locale.US) }
-        } else {
-            ""
+        val mappedLang = when (cleanLang) {
+            "hi", "hin" -> "Hindi"
+            "en", "eng" -> "English"
+            "ta", "tam" -> "Tamil"
+            "te", "tel" -> "Telugu"
+            "ml", "mal" -> "Malayalam"
+            "kn", "kan" -> "Kannada"
+            "bn", "ben" -> "Bengali"
+            "mr", "mar" -> "Marathi"
+            "pa", "pan" -> "Punjabi"
+            "ja", "jpn" -> "Japanese"
+            "ko", "kor" -> "Korean"
+            "es", "spa" -> "Spanish"
+            "fr", "fre", "fra" -> "French"
+            "", "und" -> ""
+            else -> Locale(cleanLang).displayLanguage.replaceFirstChar { it.uppercase(Locale.US) }
         }
         return when {
-            displayLang.isNotEmpty() && cleanLabel.isNotEmpty() && !cleanLabel.equals(displayLang, true) ->
-                "$displayLang ($cleanLabel)"
-            displayLang.isNotEmpty() -> displayLang
+            mappedLang.isNotEmpty() && cleanLabel.isNotEmpty() && !cleanLabel.equals(mappedLang, true) ->
+                "$mappedLang ($cleanLabel)"
+            mappedLang.isNotEmpty() -> mappedLang
             cleanLabel.isNotEmpty() -> cleanLabel
             else -> fallback
         }
@@ -586,7 +724,7 @@ class OttVodPlayerManager(
                         else -> "Server returned HTTP ${cause.responseCode}"
                     }
                 }
-                is UnrecognizedInputFormatException ->
+                is androidx.media3.exoplayer.source.UnrecognizedInputFormatException ->
                     return "Invalid video stream format (addon returned non-video response)"
                 is MediaCodecRenderer.DecoderInitializationException ->
                     return "Device codec error on this stream"

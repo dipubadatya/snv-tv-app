@@ -12,6 +12,7 @@ import com.snv.ottplayer.ott.model.OttPlayerLaunchPayload
 import com.snv.ottplayer.ott.model.UnifiedMedia
 import com.snv.ottplayer.player.config.DeviceCapabilityDetector
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +27,7 @@ data class MovieDetailUiState(
     val selectedSeason: Int = 1,
     val seasons: List<Int> = emptyList(),
     val episodesForSelectedSeason: List<EpisodeItem> = emptyList(),
+    val isLoadingDetails: Boolean = false,
     val isResolvingBestSource: Boolean = false,
     val resolutionStatusText: String = "Finding best source...",
     val resolutionError: String? = null,
@@ -54,11 +56,7 @@ class MovieDetailViewModel(
         val seasons = loaded.episodes.map { it.season }.distinct().sorted()
         val firstSeason = seasons.firstOrNull() ?: 1
         val eps = loaded.episodes.filter { it.season == firstSeason }.sortedBy { it.episode }
-        val related = container.ottCatalogRepository.getCachedCatalog()
-            .asSequence()
-            .filter { it.id != loaded.id && (it.type == loaded.type || it.genres.any { g -> g in loaded.genres }) }
-            .take(10)
-            .toList()
+        val related = container.ottCatalogRepository.getRecommendedForMedia(loaded)
         val isSaved = mediaId in container.ottWatchProgressStore.savedIds.value
         val resumeMs = container.ottWatchProgressStore.getResumePositionMs(mediaId, eps.firstOrNull()?.id)
 
@@ -70,22 +68,33 @@ class MovieDetailViewModel(
             selectedSeason = firstSeason,
             seasons = seasons,
             episodesForSelectedSeason = eps,
+            isLoadingDetails = loaded.type != MediaType.LIVE_TV &&
+                (loaded.castMembers.isEmpty() || loaded.releaseStatus.isBlank() || loaded.logoUrl.isBlank()),
         )
 
         viewModelScope.launch {
-            val enriched = container.ottCatalogRepository.enrichMediaDetailsIfNeeded(mediaId)
-            if (enriched != null && enriched != _uiState.value.media) {
-                val updatedSeasons = enriched.episodes.map { it.season }.distinct().sorted()
-                val updatedSelectedSeason = updatedSeasons.firstOrNull() ?: 1
-                val updatedEps = enriched.episodes.filter { it.season == updatedSelectedSeason }.sortedBy { it.episode }
-                _uiState.update { cur ->
-                    cur.copy(
-                        media = enriched,
-                        seasons = updatedSeasons,
-                        selectedSeason = updatedSelectedSeason,
-                        episodesForSelectedSeason = updatedEps,
-                    )
+            try {
+                val enriched = container.ottCatalogRepository.enrichMediaDetailsIfNeeded(mediaId)
+                if (enriched != null) {
+                    val updatedSeasons = enriched.episodes.map { it.season }.distinct().sorted()
+                    val updatedSelectedSeason = updatedSeasons.firstOrNull() ?: 1
+                    val updatedEps = enriched.episodes.filter { it.season == updatedSelectedSeason }.sortedBy { it.episode }
+                    val updatedRelated = container.ottCatalogRepository.getRecommendedForMedia(enriched)
+                    _uiState.update { cur ->
+                        cur.copy(
+                            media = enriched,
+                            relatedMedia = if (updatedRelated.isNotEmpty()) updatedRelated else cur.relatedMedia,
+                            seasons = updatedSeasons,
+                            selectedSeason = updatedSelectedSeason,
+                            episodesForSelectedSeason = updatedEps,
+                            isLoadingDetails = false,
+                        )
+                    }
+                } else {
+                    _uiState.update { it.copy(isLoadingDetails = false) }
                 }
+            } catch (_: Throwable) {
+                _uiState.update { it.copy(isLoadingDetails = false) }
             }
         }
     }
@@ -108,119 +117,33 @@ class MovieDetailViewModel(
     }
 
     fun playBestSource(episode: EpisodeItem? = null) {
-        val initialMedia = _uiState.value.media ?: return
-        val needsSeriesEnrich = episode == null &&
-            (initialMedia.type == MediaType.SERIES || initialMedia.type == MediaType.ANIME) &&
-            initialMedia.episodes.isEmpty()
-
-        val initialSources = initialMedia.sourcesForEpisode(episode?.id)
-        if (initialSources.isEmpty() && !needsSeriesEnrich) {
-            _uiState.update {
-                it.copy(
-                    resolutionError = "No playable sources found for this title.",
-                    resolutionFailureDetails = listOf("This title has 0 configured HTTP stream or metadata URLs."),
-                )
-            }
-            return
+        val activeMedia = _uiState.value.media ?: return
+        val resumeMs = container.ottWatchProgressStore.getResumePositionMs(activeMedia.id, episode?.id)
+        val subtitle = if (episode != null) {
+            "S${episode.season} · E${episode.episode} · ${episode.title}"
+        } else {
+            listOfNotNull(
+                activeMedia.year?.toString(),
+                activeMedia.genres.firstOrNull(),
+            ).joinToString(" · ")
         }
 
-        resolveJob?.cancel()
+        // Launch player immediately so source fetching & connecting progress display directly inside the video player
         _uiState.update {
             it.copy(
-                isResolvingBestSource = true,
-                resolutionStatusText = if (needsSeriesEnrich) {
-                    "Fetching episodes & scanning best stream..."
-                } else {
-                    "Scanning ${initialSources.size} source${if (initialSources.size == 1) "" else "s"} in parallel..."
-                },
+                isResolvingBestSource = false,
                 resolutionError = null,
                 resolutionFailureDetails = emptyList(),
-                readyToLaunchPayload = null,
+                readyToLaunchPayload = OttPlayerLaunchPayload(
+                    mediaId = activeMedia.id,
+                    title = activeMedia.title,
+                    subtitle = subtitle,
+                    episodeId = episode?.id,
+                    resumePositionMs = resumeMs,
+                    rankedStreams = emptyList(),
+                    rawSources = activeMedia.sourcesForEpisode(episode?.id),
+                ),
             )
-        }
-
-        resolveJob = viewModelScope.launch {
-            var activeMedia = initialMedia
-            var activeEpisode = episode
-            if (needsSeriesEnrich) {
-                val enriched = container.ottCatalogRepository.enrichMediaDetailsIfNeeded(initialMedia.id)
-                if (enriched != null) {
-                    activeMedia = enriched
-                    val updatedSeasons = enriched.episodes.map { it.season }.distinct().sorted()
-                    val firstSeason = updatedSeasons.firstOrNull() ?: 1
-                    val updatedEps = enriched.episodes.filter { it.season == firstSeason }.sortedBy { it.episode }
-                    activeEpisode = updatedEps.firstOrNull()
-                    _uiState.update { cur ->
-                        cur.copy(
-                            media = enriched,
-                            seasons = updatedSeasons,
-                            selectedSeason = firstSeason,
-                            episodesForSelectedSeason = updatedEps,
-                        )
-                    }
-                }
-            }
-
-            val candidateSources = activeMedia.sourcesForEpisode(activeEpisode?.id)
-            if (candidateSources.isEmpty()) {
-                _uiState.update {
-                    it.copy(
-                        isResolvingBestSource = false,
-                        resolutionError = "No playable sources found for this title.",
-                        resolutionFailureDetails = listOf("This title has 0 configured HTTP stream or metadata URLs."),
-                    )
-                }
-                return@launch
-            }
-
-            _uiState.update {
-                it.copy(
-                    resolutionStatusText = "Scanning ${candidateSources.size} source${if (candidateSources.size == 1) "" else "s"} in parallel...",
-                )
-            }
-
-            val report = container.ottSourceResolver.resolveWithReport(sources = candidateSources)
-            val ranked = report.playableStreams
-            if (ranked.isEmpty()) {
-                _uiState.update {
-                    it.copy(
-                        isResolvingBestSource = false,
-                        resolutionError = "No playable HTTP video stream was returned.",
-                        resolutionFailureDetails = report.failureReasons.ifEmpty {
-                            listOf("All tested sources timed out or returned non-video payloads.")
-                        },
-                    )
-                }
-                return@launch
-            }
-
-            val cacheKey = buildStreamCacheKey(activeMedia.id, activeEpisode?.id)
-            container.ottCatalogRepository.cacheResolvedStreams(cacheKey, ranked)
-            val resumeMs = container.ottWatchProgressStore.getResumePositionMs(activeMedia.id, activeEpisode?.id)
-
-            val subtitle = if (activeEpisode != null) {
-                "S${activeEpisode.season} · E${activeEpisode.episode} · ${activeEpisode.title}"
-            } else {
-                listOfNotNull(
-                    activeMedia.year?.toString(),
-                    activeMedia.genres.firstOrNull(),
-                ).joinToString(" · ")
-            }
-
-            _uiState.update {
-                it.copy(
-                    isResolvingBestSource = false,
-                    readyToLaunchPayload = OttPlayerLaunchPayload(
-                        mediaId = activeMedia.id,
-                        title = activeMedia.title,
-                        subtitle = subtitle,
-                        episodeId = activeEpisode?.id,
-                        resumePositionMs = resumeMs,
-                        rankedStreams = ranked,
-                        rawSources = candidateSources,
-                    ),
-                )
-            }
         }
     }
 
