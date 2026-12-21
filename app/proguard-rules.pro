@@ -19,6 +19,10 @@
 -keep class androidx.core.content.FileProvider { *; }
 -keepclassmembers class androidx.core.content.FileProvider { *; }
 
+-keepclassmembers class com.snv.ottplayer.ott.resolver.** {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
 -dontwarn javax.naming.**
 -dontwarn org.conscrypt.**
 -dontwarn org.openjsse.**

@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,6 +7,13 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
     id("com.google.devtools.ksp")
 }
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val tmdbApiKeyProp: String = (localProps.getProperty("tmdb.apiKey") ?: "").trim()
+val tmdbReadTokenProp: String = (localProps.getProperty("tmdb.readToken") ?: "").trim()
 
 android {
     namespace = "com.snv.ottplayer"
@@ -19,6 +28,8 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
+        buildConfigField("String", "TMDB_API_KEY", "\"${tmdbApiKeyProp.replace("\"", "\\\"")}\"")
+        buildConfigField("String", "TMDB_READ_TOKEN", "\"${tmdbReadTokenProp.replace("\"", "\\\"")}\"")
     }
 
     buildTypes {

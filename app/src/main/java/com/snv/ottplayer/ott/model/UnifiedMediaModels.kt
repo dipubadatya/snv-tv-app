@@ -18,6 +18,7 @@ enum class StreamFormat {
     DASH,
     MP4,
     MKV,
+    RTSP,
     UNKNOWN,
 }
 
@@ -44,6 +45,13 @@ data class EpisodeItem(
 )
 
 @Serializable
+data class CastMember(
+    val name: String,
+    val character: String = "",
+    val profileUrl: String = "",
+)
+
+@Serializable
 data class UnifiedMedia(
     val id: String,
     val title: String,
@@ -58,7 +66,20 @@ data class UnifiedMedia(
     val imdbId: String? = null,
     val externalId: String? = null,
     val genres: List<String> = emptyList(),
+    val collections: List<String> = emptyList(),
     val cast: List<String> = emptyList(),
+    val castMembers: List<CastMember> = emptyList(),
+    val logoUrl: String = "",
+    val tagline: String = "",
+    val certification: String = "",
+    val director: String = "",
+    val writers: List<String> = emptyList(),
+    val productionCompanies: List<String> = emptyList(),
+    val productionLogos: List<String> = emptyList(),
+    val originCountry: String = "",
+    val originalLanguage: String = "",
+    val releaseStatus: String = "",
+    val relatedIds: List<String> = emptyList(),
     val episodes: MutableList<EpisodeItem> = mutableListOf(),
     val isTrending: Boolean = false,
     val runtimeMinutes: Int = 0,
@@ -91,6 +112,14 @@ data class OttRepositorySpec(
 )
 
 @Serializable
+data class ExternalSubtitleSpec(
+    val url: String,
+    val language: String = "en",
+    val name: String = "Subtitle",
+    val headers: Map<String, String> = emptyMap(),
+)
+
+@Serializable
 data class ResolvedMediaStream(
     val source: MediaSource,
     val resolvedUrl: String,
@@ -102,6 +131,11 @@ data class ResolvedMediaStream(
     val score: Int = 0,
     val isReachable: Boolean = true,
     val statusNote: String = "",
+    val sizeLabel: String = "",
+    val description: String = "",
+    val languages: List<String> = emptyList(),
+    val codecTags: List<String> = emptyList(),
+    val subtitles: List<ExternalSubtitleSpec> = emptyList(),
 )
 
 @Serializable
@@ -115,6 +149,11 @@ data class VodWatchProgressItem(
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val updatedAtMs: Long = 0L,
+    val mediaType: MediaType = MediaType.UNKNOWN,
+    val imdbId: String? = null,
+    val tmdbId: String? = null,
+    val year: Int? = null,
+    val fallbackSources: List<MediaSource> = emptyList(),
 ) {
     val progressFraction: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0.02f, 1f) else 0f
@@ -160,4 +199,54 @@ data class OttPlayerLaunchPayload(
     val resumePositionMs: Long = 0L,
     val rankedStreams: List<ResolvedMediaStream> = emptyList(),
     val rawSources: List<MediaSource> = emptyList(),
+)
+
+@Serializable
+data class OttStremioEndpointSpec(
+    val name: String,
+    val baseUrl: String,
+    val priority: Int,
+    val headers: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class OttCatalogFetchSpec(
+    val repo: OttRepositorySpec,
+    val baseUrl: String,
+    val catType: String,
+    val catId: String,
+    val supportsStreams: Boolean,
+    val supportsSkip: Boolean,
+    val supportsSearch: Boolean,
+    val pageSize: Int,
+    val forcedType: MediaType? = null,
+    val defaultLiveGroup: String = "",
+    val catalogPathOverride: String? = null,
+) {
+    val uniqueKey: String get() = "$baseUrl|$catType|$catId|${catalogPathOverride.orEmpty()}"
+}
+
+@Serializable
+data class NuvioScraperSpec(
+    val id: String,
+    val name: String,
+    val scriptUrl: String,
+    val supportedTypes: List<String> = listOf("movie", "tv"),
+    val formats: List<String> = emptyList(),
+    val contentLanguage: List<String> = emptyList(),
+    val priority: Int = 0,
+)
+
+@Serializable
+data class OttDiskCacheSnapshot(
+    val savedAtMs: Long,
+    val items: List<UnifiedMedia>,
+    val streamBases: List<OttStremioEndpointSpec> = emptyList(),
+    val metaBases: List<OttStremioEndpointSpec> = emptyList(),
+    val searchableCatalogs: List<OttCatalogFetchSpec> = emptyList(),
+    val paginatableCatalogs: List<OttCatalogFetchSpec> = emptyList(),
+    val activeRepos: List<OttRepositorySpec> = emptyList(),
+    val nextSkipByCatalog: Map<String, Int> = emptyMap(),
+    val nuvioScrapers: List<NuvioScraperSpec> = emptyList(),
+    val providerLogos: Map<String, String> = emptyMap(),
 )

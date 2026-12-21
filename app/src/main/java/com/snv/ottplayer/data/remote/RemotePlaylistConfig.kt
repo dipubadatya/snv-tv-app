@@ -52,6 +52,8 @@ data class RemoteOttRepositoryEntry(
 @Serializable
 data class RemoteOttSectionPayload(
     val repositories: List<RemoteOttRepositoryEntry> = emptyList(),
+    val tmdb_api_key: String = "",
+    val tmdb_read_token: String = "",
 )
 
 @Serializable
@@ -88,6 +90,8 @@ data class ParsedRemoteConfig(
     val playlists: List<ManagedPlaylistSpec>,
     val premiumCode: String = "",
     val ottRepositories: List<OttRepositorySpec> = emptyList(),
+    val tmdbApiKey: String = "",
+    val tmdbReadToken: String = "",
 )
 
 data class RemoteConfigLoadResult(
@@ -186,6 +190,8 @@ object RemotePlaylistConfigParser {
             playlists = playlists,
             premiumCode = cleanPremiumCode,
             ottRepositories = ottRepos,
+            tmdbApiKey = payload.ott?.tmdb_api_key?.trim().orEmpty(),
+            tmdbReadToken = payload.ott?.tmdb_read_token?.trim().orEmpty(),
         )
     }
 

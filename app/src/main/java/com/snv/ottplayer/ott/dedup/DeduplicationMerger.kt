@@ -226,10 +226,19 @@ object DeduplicationMerger {
             .filter { it.isNotEmpty() }
             .distinctBy { it.lowercase(Locale.US) }
 
+        val mergedCollections = (primary.collections + secondary.collections)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
         val mergedCast = (primary.cast + secondary.cast)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinctBy { it.lowercase(Locale.US) }
+
+        val mergedCastMembers = (primary.castMembers + secondary.castMembers)
+            .filter { it.name.isNotBlank() }
+            .distinctBy { it.name.trim().lowercase(Locale.US) }
 
         return primary.copy(
             title = cleanTitle,
@@ -242,7 +251,20 @@ object DeduplicationMerger {
             imdbId = primary.imdbId ?: normalizeImdbId(secondary.imdbId),
             externalId = primary.externalId ?: secondary.externalId,
             genres = mergedGenres,
+            collections = mergedCollections,
             cast = mergedCast,
+            castMembers = mergedCastMembers,
+            logoUrl = primary.logoUrl.ifBlank { secondary.logoUrl },
+            tagline = primary.tagline.ifBlank { secondary.tagline },
+            certification = primary.certification.ifBlank { secondary.certification },
+            director = primary.director.ifBlank { secondary.director },
+            writers = if (primary.writers.isNotEmpty()) primary.writers else secondary.writers,
+            productionCompanies = if (primary.productionCompanies.isNotEmpty()) primary.productionCompanies else secondary.productionCompanies,
+            productionLogos = if (primary.productionLogos.isNotEmpty()) primary.productionLogos else secondary.productionLogos,
+            originCountry = primary.originCountry.ifBlank { secondary.originCountry },
+            originalLanguage = primary.originalLanguage.ifBlank { secondary.originalLanguage },
+            releaseStatus = primary.releaseStatus.ifBlank { secondary.releaseStatus },
+            relatedIds = (primary.relatedIds + secondary.relatedIds).distinct(),
             isTrending = primary.isTrending || secondary.isTrending,
             runtimeMinutes = if (primary.runtimeMinutes > 0) primary.runtimeMinutes else secondary.runtimeMinutes,
             voteCount = listOfNotNull(primary.voteCount, secondary.voteCount).maxOrNull(),
