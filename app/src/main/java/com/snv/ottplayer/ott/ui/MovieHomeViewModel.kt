@@ -9,6 +9,7 @@ import com.snv.ottplayer.AppContainer
 import com.snv.ottplayer.ott.data.OttCollections
 import com.snv.ottplayer.ott.model.MediaType
 import com.snv.ottplayer.ott.model.UnifiedMedia
+import com.snv.ottplayer.ott.model.UserWatchlist
 import com.snv.ottplayer.ott.model.VodWatchProgressItem
 import com.snv.ottplayer.player.config.DeviceCapabilityDetector
 import kotlinx.coroutines.Dispatchers
@@ -50,8 +51,38 @@ data class OttProviderOption(
     val logoUrl: String = "",
 )
 
+enum class ProviderMediaKind(val apiKind: String, val label: String) {
+    MOVIES("movie", "Movies"),
+    SERIES("tv", "Series"),
+}
+
+enum class ProviderSortOption(val apiSort: String, val label: String) {
+    POPULAR("popular", "Popular"),
+    TOP_RATED("top_rated", "Top rated"),
+    NEWEST("newest", "Newest"),
+}
+
+enum class WatchlistFilterMode(val label: String) {
+    ALL("All"),
+    TO_WATCH("To Watch"),
+    COMPLETED("Completed"),
+}
+
+data class ProviderBrowseState(
+    val provider: OttProviderOption,
+    val mediaKind: ProviderMediaKind = ProviderMediaKind.MOVIES,
+    val sort: ProviderSortOption = ProviderSortOption.POPULAR,
+    val region: String = "IN",
+    val items: List<UnifiedMedia> = emptyList(),
+    val currentPage: Int = 1,
+    val totalPages: Int = 1,
+    val isLoading: Boolean = false,
+    val isLoadingMore: Boolean = false,
+)
+
 data class MovieHomeUiState(
     val isLoading: Boolean = true,
+    val isRefreshing: Boolean = false,
     val errorMessage: String? = null,
     val activeTab: OttHomeTab = OttHomeTab.HOME,
     val activeCategory: OttHomeCategoryFilter = OttHomeCategoryFilter.ALL,
@@ -91,6 +122,10 @@ data class MovieHomeUiState(
     val discoverGrid: List<UnifiedMedia> = emptyList(),
     val savedItems: List<UnifiedMedia> = emptyList(),
     val savedIds: Set<String> = emptySet(),
+    val completedIds: Set<String> = emptySet(),
+    val watchlists: List<UserWatchlist> = emptyList(),
+    val activeWatchlistId: String = "",
+    val activeWatchlistFilter: WatchlistFilterMode = WatchlistFilterMode.ALL,
     val totalUniqueCount: Int = 0,
     val mergedDuplicatesSaved: Int = 0,
     val isLoadingMore: Boolean = false,
@@ -112,13 +147,20 @@ class MovieHomeViewModel(
     private val liveGroupFilterFlow = MutableStateFlow("All")
     private val searchQueryFlow = MutableStateFlow("")
     private val selectedProviderFlow = MutableStateFlow<String?>(null)
+    private val activeWatchlistIdFlow = MutableStateFlow("")
+    private val watchlistFilterFlow = MutableStateFlow(WatchlistFilterMode.ALL)
+    private val _providerBrowseState = MutableStateFlow<ProviderBrowseState?>(null)
+    val providerBrowseState: StateFlow<ProviderBrowseState?> = _providerBrowseState
     private val metaFlow = MutableStateFlow(
         MetaSnapshot(isLoading = container.ottCatalogRepository.getCachedCatalog().isEmpty()),
     )
     private var remoteSearchJob: Job? = null
+    private var providerLoadJob: Job? = null
+    private var catalogRefreshJob: Job? = null
 
     private data class MetaSnapshot(
         val isLoading: Boolean = true,
+        val isRefreshing: Boolean = false,
         val isLoadingMore: Boolean = false,
         val isSearchingRemote: Boolean = false,
         val errorMessage: String? = null,
@@ -143,6 +185,25 @@ class MovieHomeViewModel(
         val liveGroup: String,
     )
 
+    private data class WatchlistSnapshot(
+        val watchlists: List<UserWatchlist>,
+        val savedIds: Set<String>,
+        val completedIds: Set<String>,
+        val savedSnapshots: Map<String, UnifiedMedia>,
+        val activeListId: String,
+        val filter: WatchlistFilterMode,
+    )
+
+    private val watchlistCombinedFlow = combine(
+        container.ottWatchProgressStore.watchlists,
+        container.ottWatchProgressStore.savedIds,
+        container.ottWatchProgressStore.completedIds,
+        container.ottWatchProgressStore.savedMediaSnapshots,
+        combine(activeWatchlistIdFlow, watchlistFilterFlow) { a, f -> a to f },
+    ) { lists, savedIds, completedIds, snapshots, (activeId, filter) ->
+        WatchlistSnapshot(lists, savedIds, completedIds, snapshots, activeId, filter)
+    }
+
     val uiState: StateFlow<MovieHomeUiState> = combine(
         rawItemsFlow,
         combine(
@@ -154,9 +215,9 @@ class MovieHomeViewModel(
             FilterSnapshot(pf.tab, pf.category, pf.genre, pf.liveGroup, q, provKey, provLogos)
         },
         container.ottWatchProgressStore.continueWatching,
-        container.ottWatchProgressStore.savedIds,
+        watchlistCombinedFlow,
         metaFlow,
-    ) { items, filters, continueList, savedSet, meta ->
+    ) { items, filters, continueList, wlSnap, meta ->
         val validItems = items.filter { it.type != MediaType.UNKNOWN }
         val vodOnly = validItems.filter { it.type != MediaType.LIVE_TV }
         val liveOnly = validItems.filter { it.type == MediaType.LIVE_TV }
@@ -215,6 +276,13 @@ class MovieHomeViewModel(
 
         val discoverList = if (cleanQuery.isEmpty()) {
             genreFiltered
+                .filter { it.poster.isNotBlank() }
+                .sortedWith(
+                    compareByDescending<UnifiedMedia> { it.isTrending }
+                        .thenByDescending { it.voteCount ?: 0 }
+                        .thenByDescending { it.rating }
+                        .thenByDescending { it.year ?: 0 },
+                )
         } else {
             com.snv.ottplayer.ott.data.OttSearchMatcher.filterAndSort(genreFiltered, cleanQuery)
         }
@@ -261,8 +329,21 @@ class MovieHomeViewModel(
             emptyList()
         }
 
+        val activeWatchlist = wlSnap.watchlists.firstOrNull { it.id == wlSnap.activeListId }
+            ?: wlSnap.watchlists.firstOrNull()
+        val vodById = vodOnly.associateBy { it.id }
+        val rawWatchlistMedia = activeWatchlist?.mediaIds?.mapNotNull { id ->
+            vodById[id] ?: wlSnap.savedSnapshots[id]
+        }.orEmpty()
+        val filteredWatchlistMedia = when (wlSnap.filter) {
+            WatchlistFilterMode.ALL -> rawWatchlistMedia
+            WatchlistFilterMode.TO_WATCH -> rawWatchlistMedia.filter { it.id !in wlSnap.completedIds }
+            WatchlistFilterMode.COMPLETED -> rawWatchlistMedia.filter { it.id in wlSnap.completedIds }
+        }
+
         MovieHomeUiState(
             isLoading = meta.isLoading,
+            isRefreshing = meta.isRefreshing,
             errorMessage = meta.errorMessage,
             activeTab = filters.tab,
             activeCategory = filters.category,
@@ -272,7 +353,7 @@ class MovieHomeViewModel(
             availableLiveGroups = liveGroups,
             searchQuery = filters.query,
             heroItems = hero,
-            continueWatching = continueList,
+            continueWatching = continueList.take(10),
             providerOptions = providersList,
             selectedProviderKey = activeProvKey,
             selectedProviderItems = activeProvItems,
@@ -344,8 +425,12 @@ class MovieHomeViewModel(
             liveTvChannels = liveOnly,
             filteredLiveTvChannels = filteredLive,
             discoverGrid = discoverList,
-            savedItems = vodOnly.filter { it.id in savedSet },
-            savedIds = savedSet,
+            savedItems = filteredWatchlistMedia,
+            savedIds = wlSnap.savedIds,
+            completedIds = wlSnap.completedIds,
+            watchlists = wlSnap.watchlists,
+            activeWatchlistId = activeWatchlist?.id.orEmpty(),
+            activeWatchlistFilter = wlSnap.filter,
             totalUniqueCount = validItems.size,
             mergedDuplicatesSaved = meta.mergedDuplicatesSaved,
             isLoadingMore = meta.isLoadingMore,
@@ -389,11 +474,160 @@ class MovieHomeViewModel(
     }
 
     fun selectProvider(providerKey: String?) {
-        selectedProviderFlow.value = if (selectedProviderFlow.value == providerKey) null else providerKey
+        if (providerKey.isNullOrBlank()) {
+            closeProviderScreen()
+            selectedProviderFlow.value = null
+            return
+        }
+        openProviderScreen(providerKey)
+    }
+
+    fun openProviderScreen(providerKey: String) {
+        val option = uiState.value.providerOptions.firstOrNull { it.key == providerKey } ?: return
+        val defaultRegion = when (providerKey) {
+            OttCollections.PROV_CRUNCHYROLL, OttCollections.PROV_APPLE_TV -> "US"
+            else -> "IN"
+        }
+        _providerBrowseState.value = ProviderBrowseState(
+            provider = option,
+            mediaKind = ProviderMediaKind.MOVIES,
+            sort = ProviderSortOption.POPULAR,
+            region = defaultRegion,
+            isLoading = true,
+        )
+        fetchProviderPage(page = 1, append = false)
+    }
+
+    fun closeProviderScreen() {
+        providerLoadJob?.cancel()
+        _providerBrowseState.value = null
+    }
+
+    fun setProviderMediaKind(kind: ProviderMediaKind) {
+        val current = _providerBrowseState.value ?: return
+        if (current.mediaKind == kind) return
+        _providerBrowseState.value = current.copy(
+            mediaKind = kind,
+            items = emptyList(),
+            currentPage = 1,
+            totalPages = 1,
+            isLoading = true,
+            isLoadingMore = false,
+        )
+        fetchProviderPage(page = 1, append = false)
+    }
+
+    fun setProviderSort(sort: ProviderSortOption) {
+        val current = _providerBrowseState.value ?: return
+        if (current.sort == sort) return
+        _providerBrowseState.value = current.copy(
+            sort = sort,
+            items = emptyList(),
+            currentPage = 1,
+            totalPages = 1,
+            isLoading = true,
+            isLoadingMore = false,
+        )
+        fetchProviderPage(page = 1, append = false)
+    }
+
+    fun refreshProviderScreen() {
+        val current = _providerBrowseState.value ?: return
+        if (current.isLoading) return
+        _providerBrowseState.value = current.copy(
+            currentPage = 1,
+            totalPages = 1,
+            isLoading = true,
+            isLoadingMore = false,
+        )
+        fetchProviderPage(page = 1, append = false)
+    }
+
+    fun loadMoreProviderPage() {
+        val current = _providerBrowseState.value ?: return
+        if (current.isLoading || current.isLoadingMore || current.currentPage >= current.totalPages) return
+        val nextPage = current.currentPage + 1
+        _providerBrowseState.value = current.copy(isLoadingMore = true)
+        fetchProviderPage(page = nextPage, append = true)
+    }
+
+    private fun fetchProviderPage(page: Int, append: Boolean) {
+        val snapshot = _providerBrowseState.value ?: return
+        providerLoadJob?.cancel()
+        providerLoadJob = viewModelScope.launch {
+            val result = container.ottCatalogRepository.loadProviderCatalogPage(
+                providerKey = snapshot.provider.key,
+                mediaKind = snapshot.mediaKind.apiKind,
+                sortKey = snapshot.sort.apiSort,
+                page = page,
+            )
+            _providerBrowseState.update { cur ->
+                if (cur == null ||
+                    cur.provider.key != snapshot.provider.key ||
+                    cur.mediaKind != snapshot.mediaKind ||
+                    cur.sort != snapshot.sort
+                ) {
+                    return@update cur
+                }
+                val combinedItems = if (append) {
+                    (cur.items + result.items).distinctBy { it.id }
+                } else {
+                    result.items
+                }
+                cur.copy(
+                    region = result.effectiveRegion,
+                    items = combinedItems,
+                    currentPage = page,
+                    totalPages = result.totalPages,
+                    isLoading = false,
+                    isLoadingMore = false,
+                )
+            }
+        }
     }
 
     fun toggleSaved(mediaId: String) {
         container.ottWatchProgressStore.toggleSaved(mediaId)
+    }
+
+    fun selectWatchlist(watchlistId: String) {
+        activeWatchlistIdFlow.value = watchlistId
+    }
+
+    fun setWatchlistFilter(filter: WatchlistFilterMode) {
+        watchlistFilterFlow.value = filter
+    }
+
+    fun createWatchlist(name: String) {
+        val created = container.ottWatchProgressStore.createWatchlist(name) ?: return
+        activeWatchlistIdFlow.value = created.id
+    }
+
+    fun renameWatchlist(watchlistId: String, newName: String) {
+        container.ottWatchProgressStore.renameWatchlist(watchlistId, newName)
+    }
+
+    fun deleteWatchlist(watchlistId: String) {
+        container.ottWatchProgressStore.deleteWatchlist(watchlistId)
+        if (activeWatchlistIdFlow.value == watchlistId) {
+            activeWatchlistIdFlow.value = container.ottWatchProgressStore.watchlists.value.firstOrNull()?.id.orEmpty()
+        }
+    }
+
+    fun removeFromWatchlist(watchlistId: String, mediaId: String) {
+        container.ottWatchProgressStore.removeFromWatchlist(watchlistId, mediaId)
+    }
+
+    fun toggleCompleted(mediaId: String) {
+        container.ottWatchProgressStore.toggleCompleted(mediaId)
+    }
+
+    fun removeFromContinueWatching(mediaId: String) {
+        container.ottWatchProgressStore.removeFromContinueWatching(mediaId)
+    }
+
+    fun ensureMediaRegisteredForDetail(media: UnifiedMedia) {
+        container.ottCatalogRepository.putMediaIfAbsent(media)
     }
 
     fun setSearchQuery(query: String) {
@@ -433,18 +667,44 @@ class MovieHomeViewModel(
     }
 
     fun refreshCatalog(forceRefresh: Boolean = true) {
-        if (forceRefresh || rawItemsFlow.value.isEmpty()) {
-            metaFlow.update { it.copy(isLoading = true, errorMessage = null, exhaustedTabs = emptySet()) }
+        if (forceRefresh && catalogRefreshJob?.isActive == true) return
+        val hasExistingContent = rawItemsFlow.value.isNotEmpty()
+        if (!hasExistingContent) {
+            metaFlow.update {
+                it.copy(
+                    isLoading = true,
+                    isRefreshing = forceRefresh,
+                    errorMessage = null,
+                    exhaustedTabs = emptySet(),
+                )
+            }
+        } else if (forceRefresh) {
+            // Non-blocking refresh: keep UI visible with spinning icon so there's zero flicker or blank screen
+            metaFlow.update {
+                it.copy(
+                    isRefreshing = true,
+                    errorMessage = null,
+                    exhaustedTabs = emptySet(),
+                )
+            }
         }
-        viewModelScope.launch {
-            val outcome = container.ottCatalogRepository.loadMergedCatalog(forceRefresh = forceRefresh)
-            rawItemsFlow.value = outcome.items
-            metaFlow.value = MetaSnapshot(
-                isLoading = false,
-                isLoadingMore = false,
-                errorMessage = outcome.errorMessage,
-                mergedDuplicatesSaved = (outcome.rawItemCount - outcome.items.size).coerceAtLeast(0),
-            )
+        catalogRefreshJob?.cancel()
+        catalogRefreshJob = viewModelScope.launch {
+            try {
+                val outcome = container.ottCatalogRepository.loadMergedCatalog(forceRefresh = forceRefresh)
+                if (outcome.items.isNotEmpty() || !hasExistingContent) {
+                    rawItemsFlow.value = outcome.items
+                }
+                metaFlow.value = MetaSnapshot(
+                    isLoading = false,
+                    isRefreshing = false,
+                    isLoadingMore = false,
+                    errorMessage = if (outcome.items.isEmpty() && !hasExistingContent) outcome.errorMessage else null,
+                    mergedDuplicatesSaved = (outcome.rawItemCount - outcome.items.size).coerceAtLeast(0),
+                )
+            } catch (_: Throwable) {
+                metaFlow.update { it.copy(isLoading = false, isRefreshing = false) }
+            }
         }
     }
 

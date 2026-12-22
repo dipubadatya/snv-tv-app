@@ -37,8 +37,10 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
@@ -64,9 +66,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -129,8 +133,11 @@ class MovieDetailActivity : ComponentActivity() {
                     state = state,
                     isTv = viewModel.isTvDevice,
                     onBack = { finish() },
-                    onToggleSaved = viewModel::toggleSavedInList,
+                    onToggleInWatchlist = viewModel::toggleInWatchlist,
+                    onCreateWatchlistAndAdd = viewModel::createWatchlistAndAdd,
+                    onToggleCompleted = viewModel::toggleCompleted,
                     onSelectSeason = viewModel::selectSeason,
+                    onSelectEpisodeRange = viewModel::selectEpisodeRange,
                     onPlayMain = {
                         val firstEp = state.episodesForSelectedSeason.firstOrNull()
                         viewModel.playBestSource(firstEp)
@@ -156,8 +163,11 @@ private fun MovieDetailScreenContent(
     state: MovieDetailUiState,
     isTv: Boolean,
     onBack: () -> Unit,
-    onToggleSaved: () -> Unit,
+    onToggleInWatchlist: (String) -> Unit,
+    onCreateWatchlistAndAdd: (String) -> Unit,
+    onToggleCompleted: () -> Unit,
     onSelectSeason: (Int) -> Unit,
+    onSelectEpisodeRange: (Int) -> Unit,
     onPlayMain: () -> Unit,
     onPlayEpisode: (EpisodeItem) -> Unit,
     onOpenRelated: (UnifiedMedia) -> Unit,
@@ -170,6 +180,8 @@ private fun MovieDetailScreenContent(
     val playFocusRequester = remember { FocusRequester() }
     var expandSynopsis by remember { mutableStateOf(false) }
     var previewSourcesOpen by remember { mutableStateOf(false) }
+    var watchlistPickerOpen by remember { mutableStateOf(false) }
+    var showSeasonPosters by remember { mutableStateOf(true) }
 
     LaunchedEffect(media?.id, isTv) {
         if (media != null && isTv) {
@@ -270,8 +282,8 @@ private fun MovieDetailScreenContent(
                             )
                             DetailGlassCircleBtn(
                                 icon = if (state.isSavedInList) Icons.Outlined.Check else Icons.Outlined.Add,
-                                contentDescription = if (state.isSavedInList) "Saved" else "My List",
-                                onClick = onToggleSaved,
+                                contentDescription = if (state.isSavedInList) "Watchlists" else "Add to Watchlist",
+                                onClick = { watchlistPickerOpen = true },
                             )
                         }
 
@@ -383,9 +395,9 @@ private fun MovieDetailScreenContent(
 
                         DetailGlassCircleBtn(
                             icon = if (state.isSavedInList) Icons.Outlined.Check else Icons.Outlined.Add,
-                            contentDescription = if (state.isSavedInList) "Saved" else "My List",
+                            contentDescription = if (state.isSavedInList) "Watchlists" else "Add to Watchlist",
                             sizeDp = 48,
-                            onClick = onToggleSaved,
+                            onClick = { watchlistPickerOpen = true },
                         )
                         DetailGlassCircleBtn(
                             icon = Icons.Outlined.Dns,
@@ -455,6 +467,30 @@ private fun MovieDetailScreenContent(
                                     color = Color(0xFF47C5E8),
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                        if (state.isCompleted) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xFF14241C))
+                                    .border(1.dp, OttStudioPalette.Emerald.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Check,
+                                    contentDescription = "Completed",
+                                    tint = OttStudioPalette.Emerald,
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = "Completed",
+                                    color = OttStudioPalette.Emerald,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
                             }
                         }
@@ -665,57 +701,164 @@ private fun MovieDetailScreenContent(
                 }
             }
 
-            // 5. Seasons & Episodes (for Series / Anime)
-            if (state.seasons.isNotEmpty()) {
+            // 5. Seasons & Horizontal Episodes Carousel (supports 1000+ episode seasons smoothly)
+            if (state.seasonItems.isNotEmpty() || state.episodesForSelectedSeason.isNotEmpty()) {
                 item(key = "detail_seasons") {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        OttSectionHeader(
-                            title = "Episodes",
-                            trailingCount = "${state.episodesForSelectedSeason.size} episodes",
-                            modifier = Modifier.padding(horizontal = 20.dp),
-                        )
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 20.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp),
                         ) {
-                            items(state.seasons, key = { it }) { seasonNum ->
-                                val selected = state.selectedSeason == seasonNum
-                                val interaction = remember { MutableInteractionSource() }
-                                val focused by interaction.collectIsFocusedAsState()
-                                Box(
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .background(if (selected) Color.White else Color(0xFF14151B))
-                                        .border(
-                                            width = if (focused) 2.dp else 1.dp,
-                                            color = if (focused) Color.White else Color.White.copy(alpha = 0.14f),
-                                            shape = CircleShape,
-                                        )
-                                        .focusable(interactionSource = interaction)
-                                        .clickable(
-                                            interactionSource = interaction,
-                                            indication = null,
-                                        ) { onSelectSeason(seasonNum) }
-                                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                            Text(
+                                text = "Seasons",
+                                color = Color.White,
+                                fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .border(1.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(8.dp))
+                                    .clickable { showSeasonPosters = !showSeasonPosters }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = if (showSeasonPosters) "Posters" else "List",
+                                    color = Color.White.copy(alpha = 0.88f),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        }
+
+                        if (state.seasonItems.isNotEmpty()) {
+                            if (showSeasonPosters) {
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 20.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    Text(
-                                        text = "Season $seasonNum",
-                                        color = if (selected) Color.Black else Color.White.copy(alpha = 0.78f),
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
+                                    items(state.seasonItems, key = { "season_poster_${it.seasonNumber}" }) { season ->
+                                        SeasonPosterCard(
+                                            season = season,
+                                            fallbackPoster = media.poster,
+                                            selected = state.selectedSeason == season.seasonNumber,
+                                            onClick = { onSelectSeason(season.seasonNumber) },
+                                        )
+                                    }
+                                }
+                            } else {
+                                LazyRow(
+                                    contentPadding = PaddingValues(horizontal = 20.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    items(state.seasonItems, key = { "season_tab_${it.seasonNumber}" }) { season ->
+                                        val selected = state.selectedSeason == season.seasonNumber
+                                        val interaction = remember { MutableInteractionSource() }
+                                        val focused by interaction.collectIsFocusedAsState()
+                                        val label = season.name.ifBlank {
+                                            if (season.seasonNumber == 0) "Specials" else "Season ${season.seasonNumber}"
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(if (selected) Color.White else Color(0xFF14151B))
+                                                .border(
+                                                    width = if (focused) 2.dp else 1.dp,
+                                                    color = if (focused) Color.White else Color.White.copy(alpha = 0.14f),
+                                                    shape = CircleShape,
+                                                )
+                                                .focusable(interactionSource = interaction)
+                                                .clickable(
+                                                    interactionSource = interaction,
+                                                    indication = null,
+                                                ) { onSelectSeason(season.seasonNumber) }
+                                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                                        ) {
+                                            Text(
+                                                text = if (season.episodeCount > 0) "$label (${season.episodeCount})" else label,
+                                                color = if (selected) Color.Black else Color.White.copy(alpha = 0.78f),
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (state.episodeRanges.size > 1) {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                items(state.episodeRanges.size, key = { "ep_range_$it" }) { idx ->
+                                    val r = state.episodeRanges[idx]
+                                    val startEp = state.episodesForSelectedSeason.getOrNull(r.first)?.episode ?: (r.first + 1)
+                                    val endEp = state.episodesForSelectedSeason.getOrNull(r.last)?.episode ?: (r.last + 1)
+                                    val activeRange = idx == state.selectedEpisodeRangeIndex
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(if (activeRange) Color.White else Color(0xFF14151B))
+                                            .border(
+                                                1.dp,
+                                                if (activeRange) Color.White else Color.White.copy(alpha = 0.14f),
+                                                CircleShape,
+                                            )
+                                            .clickable { onSelectEpisodeRange(idx) }
+                                            .padding(horizontal = 13.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = "$startEp–$endEp",
+                                            color = if (activeRange) Color.Black else Color.White.copy(alpha = 0.80f),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        val epRowState = rememberLazyListState(state.selectedSeason, state.selectedEpisodeRangeIndex)
+                        if (state.isLoadingEpisodes) {
+                            val shimmer = rememberOttShimmerBrush()
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                items(3, key = { "ep_skel_$it" }) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(276.dp)
+                                            .height(172.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(shimmer),
+                                    )
+                                }
+                            }
+                        } else if (state.visibleEpisodes.isNotEmpty()) {
+                            LazyRow(
+                                state = epRowState,
+                                contentPadding = PaddingValues(horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                items(
+                                    items = state.visibleEpisodes,
+                                    key = { "ep_${it.season}_${it.episode}_${it.id}" },
+                                    contentType = { "ep_card" },
+                                ) { ep ->
+                                    EpisodeBackdropCard(
+                                        episode = ep,
+                                        fallbackBackdrop = media.backdrop.ifBlank { media.poster },
+                                        onClick = { onPlayEpisode(ep) },
                                     )
                                 }
                             }
                         }
                     }
-                }
-
-                items(state.episodesForSelectedSeason, key = { it.id }) { ep ->
-                    EpisodeRowCard(
-                        episode = ep,
-                        onClick = { onPlayEpisode(ep) },
-                        modifier = Modifier.padding(horizontal = 20.dp),
-                    )
                 }
             }
 
@@ -838,6 +981,183 @@ private fun MovieDetailScreenContent(
                                 color = Color.White.copy(alpha = 0.48f),
                                 fontSize = 11.sp,
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Clean Save to Watchlist & Completed Picker Dialog
+        if (watchlistPickerOpen) {
+            var newListName by remember { mutableStateOf("") }
+            Dialog(
+                onDismissRequest = { watchlistPickerOpen = false },
+                properties = DialogProperties(usePlatformDefaultWidth = false),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xB8000000))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { watchlistPickerOpen = false },
+                        )
+                        .padding(24.dp),
+                ) {
+                    Surface(
+                        color = Color(0xFF0E1015),
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                        shadowElevation = 0.dp,
+                        modifier = Modifier
+                            .widthIn(min = 280.dp, max = 420.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = {},
+                            ),
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.padding(18.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "Save to Watchlist",
+                                    color = Color.White,
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                DetailGlassCircleBtn(
+                                    icon = Icons.Outlined.Close,
+                                    contentDescription = "Close",
+                                    sizeDp = 30,
+                                    onClick = { watchlistPickerOpen = false },
+                                )
+                            }
+
+                            LazyColumn(
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.heightIn(max = 220.dp),
+                            ) {
+                                items(state.watchlists, key = { it.id }) { wl ->
+                                    val inList = media.id in wl.mediaIds
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (inList) Color.White else Color(0xFF151820))
+                                            .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(10.dp))
+                                            .clickable { onToggleInWatchlist(wl.id) }
+                                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                                    ) {
+                                        Text(
+                                            text = "${wl.name} (${wl.mediaIds.size})",
+                                            color = if (inList) Color.Black else Color.White,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        if (inList) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Check,
+                                                contentDescription = "In list",
+                                                tint = Color.Black,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Inline Create New Watchlist
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.CenterStart,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0xFF14161D))
+                                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                ) {
+                                    if (newListName.isEmpty()) {
+                                        Text(
+                                            text = "New watchlist name...",
+                                            color = Color.White.copy(alpha = 0.42f),
+                                            fontSize = 13.sp,
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = newListName,
+                                        onValueChange = { newListName = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
+                                        cursorBrush = SolidColor(Color.White),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (newListName.isNotBlank()) Color.White else Color(0xFF1B1E28))
+                                        .clickable(enabled = newListName.isNotBlank()) {
+                                            onCreateWatchlistAndAdd(newListName)
+                                            newListName = ""
+                                        }
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                ) {
+                                    Text(
+                                        text = "Add",
+                                        color = if (newListName.isNotBlank()) Color.Black else Color.White.copy(alpha = 0.45f),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+
+                            // Watch Status Toggle (Completed vs To Watch)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (state.isCompleted) Color(0xFF13251D) else Color(0xFF14161D))
+                                    .border(
+                                        1.dp,
+                                        if (state.isCompleted) OttStudioPalette.Emerald.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.12f),
+                                        RoundedCornerShape(10.dp),
+                                    )
+                                    .clickable { onToggleCompleted() }
+                                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                            ) {
+                                Text(
+                                    text = if (state.isCompleted) "Watched · Completed" else "Mark as Completed",
+                                    color = if (state.isCompleted) OttStudioPalette.Emerald else Color.White,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Icon(
+                                    imageVector = Icons.Outlined.Check,
+                                    contentDescription = null,
+                                    tint = if (state.isCompleted) OttStudioPalette.Emerald else Color.White.copy(alpha = 0.45f),
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -1195,26 +1515,92 @@ private fun DetailActionPill(
 }
 
 @Composable
-private fun EpisodeRowCard(
-    episode: EpisodeItem,
+private fun SeasonPosterCard(
+    season: com.snv.ottplayer.ott.model.SeasonMeta,
+    fallbackPoster: String,
+    selected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
-    val interaction = remember { MutableInteractionSource() }
-    val focused by interaction.collectIsFocusedAsState()
     val context = LocalContext.current
     val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val posterUrl = OttImageUrlHelper.optimizePoster(season.posterUrl.ifBlank { fallbackPoster })
+    val seasonTitle = season.name.ifBlank {
+        if (season.seasonNumber == 0) "Specials" else "Season ${season.seasonNumber}"
+    }
 
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
-        modifier = modifier
-            .fillMaxWidth()
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .width(104.dp)
+            .focusable(interactionSource = interaction)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            ),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(104.dp)
+                .height(152.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFF14161D))
+                .border(
+                    width = if (selected || focused) 2.dp else 1.dp,
+                    color = if (selected || focused) Color.White else Color.White.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(10.dp),
+                ),
+        ) {
+            if (posterUrl.isNotBlank()) {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(posterUrl)
+                        .crossfade(180)
+                        .bitmapConfig(Bitmap.Config.RGB_565)
+                        .build(),
+                    imageLoader = imageLoader,
+                    contentDescription = seasonTitle,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+        Text(
+            text = seasonTitle,
+            color = if (selected || focused) Color.White else Color.White.copy(alpha = 0.62f),
+            fontSize = 13.sp,
+            fontWeight = if (selected || focused) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
+private fun EpisodeBackdropCard(
+    episode: EpisodeItem,
+    fallbackBackdrop: String,
+    onClick: () -> Unit,
+) {
+    val context = LocalContext.current
+    val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val artUrl = OttImageUrlHelper.optimizeBackdrop(episode.stillUrl.ifBlank { fallbackBackdrop })
+
+    Box(
+        modifier = Modifier
+            .width(276.dp)
+            .height(172.dp)
             .clip(RoundedCornerShape(14.dp))
-            .background(if (focused) OttStudioPalette.CardElevated else OttStudioPalette.CardSurface)
+            .background(Color(0xFF14161D))
             .border(
                 width = if (focused) 2.dp else 1.dp,
-                color = if (focused) OttStudioPalette.StarkWhite else OttStudioPalette.BorderHairline,
+                color = if (focused) Color.White else Color.White.copy(alpha = 0.14f),
                 shape = RoundedCornerShape(14.dp),
             )
             .focusable(interactionSource = interaction)
@@ -1222,75 +1608,90 @@ private fun EpisodeRowCard(
                 interactionSource = interaction,
                 indication = null,
                 onClick = onClick,
-            )
-            .padding(12.dp),
+            ),
     ) {
+        if (artUrl.isNotBlank()) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(artUrl)
+                    .crossfade(180)
+                    .bitmapConfig(Bitmap.Config.RGB_565)
+                    .build(),
+                imageLoader = imageLoader,
+                contentDescription = episode.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
         Box(
             modifier = Modifier
-                .width(106.dp)
-                .height(62.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color(0xFF1F222C)),
-            contentAlignment = Alignment.Center,
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color(0x14000000),
+                        0.45f to Color(0x78000000),
+                        1f to Color(0xEB000000),
+                    ),
+                ),
+        )
+        Column(
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
         ) {
-            if (episode.stillUrl.isNotBlank()) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context).data(episode.stillUrl).crossfade(180).build(),
-                    imageLoader = imageLoader,
-                    contentDescription = episode.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
             Box(
                 modifier = Modifier
-                    .size(32.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xAA090A0D)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.PlayArrow,
-                    contentDescription = "Play Episode",
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        }
-        Column(
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-            modifier = Modifier.weight(1f),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0x9E000000))
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
             ) {
                 Text(
-                    text = "${episode.episode}. ${episode.title}",
-                    color = OttStudioPalette.TextPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
+                    text = "S${episode.season} E${episode.episode}",
+                    color = Color.White,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
                 )
-                if (episode.durationMinutes > 0) {
-                    Text(
-                        text = "${episode.durationMinutes}m",
-                        color = OttStudioPalette.TextMuted,
-                        fontSize = 11.sp,
-                    )
-                }
             }
+            Text(
+                text = episode.title,
+                color = Color.White,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             if (episode.synopsis.isNotBlank()) {
                 Text(
                     text = episode.synopsis,
-                    color = OttStudioPalette.TextMuted,
-                    fontSize = 12.sp,
+                    color = Color.White.copy(alpha = 0.80f),
+                    fontSize = 11.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (episode.durationMinutes > 0 || episode.airDate.isNotBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = if (episode.durationMinutes > 0) "${episode.durationMinutes}m" else "",
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    if (episode.airDate.isNotBlank()) {
+                        Text(
+                            text = episode.airDate,
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
             }
         }
     }
