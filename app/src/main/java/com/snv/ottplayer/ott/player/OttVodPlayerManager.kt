@@ -13,6 +13,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
@@ -23,6 +24,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -37,6 +39,7 @@ import com.snv.ottplayer.ott.model.VodResizeMode
 import com.snv.ottplayer.ott.model.VodTrackKind
 import com.snv.ottplayer.ott.model.VodTrackOption
 import com.snv.ottplayer.ott.resolver.SourceResolver
+import com.snv.ottplayer.player.config.DeviceCapabilityDetector
 import com.snv.ottplayer.player.network.StreamHeaderParser
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -62,6 +65,7 @@ data class VodPlayerTelemetry(
     val videoQualities: List<VodTrackOption> = emptyList(),
     val resizeMode: VodResizeMode = VodResizeMode.FIT,
     val playbackSpeed: Float = 1.0f,
+    val isMuted: Boolean = false,
     val errorMessage: String? = null,
 ) {
     val activeAudioLabel: String
@@ -90,9 +94,53 @@ class OttVodPlayerManager(
 ) {
     companion object {
         private const val TAG = "OttVodPlayer"
+
+        data class AudioTrackCandidate(
+            val groupIndex: Int,
+            val trackIndex: Int,
+            val language: String,
+            val label: String,
+            val channelCount: Int,
+            val isSelected: Boolean,
+        )
+
+        private val HINDI_TRACK_REGEX = Regex("""\b(hi|hin|hindi|हिंदी|hin-in|hi-in)\b""", RegexOption.IGNORE_CASE)
+        private val ENGLISH_TRACK_REGEX = Regex("""\b(en|eng|english)\b""", RegexOption.IGNORE_CASE)
+        private val COMMENTARY_REGEX = Regex("""\b(commentary|description|descriptive)\b""", RegexOption.IGNORE_CASE)
+
+        /**
+         * Picks the best default audio track on stream load:
+         * 1) Hindi ("hi", "hin", "Hindi", "हिंदी") checking both ISO code & track label
+         * 2) English ("en", "eng", "English") fallback when Hindi is unavailable
+         * Returns null when the currently selected track already satisfies the top match or no language match exists.
+         */
+        fun pickPreferredAudioCandidate(candidates: List<AudioTrackCandidate>): AudioTrackCandidate? {
+            if (candidates.size <= 1) return candidates.firstOrNull()
+            fun scoreCandidate(c: AudioTrackCandidate): Int {
+                val combined = "${c.language} ${c.label}".trim()
+                val isHindi = HINDI_TRACK_REGEX.containsMatchIn(combined)
+                val isEnglish = !isHindi && ENGLISH_TRACK_REGEX.containsMatchIn(combined)
+                val isCommentary = COMMENTARY_REGEX.containsMatchIn(combined)
+                val langBase = when {
+                    isHindi -> 1_000
+                    isEnglish -> 500
+                    else -> 100
+                }
+                val commentaryPenalty = if (isCommentary) -300 else 0
+                val stereoBonus = if (c.channelCount in 1..2) 20 else 0
+                return langBase + commentaryPenalty + stereoBonus
+            }
+            val ranked = candidates.sortedWith(
+                compareByDescending<AudioTrackCandidate> { scoreCandidate(it) }
+                    .thenBy { it.groupIndex }
+                    .thenBy { it.trackIndex },
+            )
+            return ranked.firstOrNull()
+        }
     }
 
     private val appContext = context.applicationContext
+    private val isTvDevice: Boolean = DeviceCapabilityDetector.detect(appContext).isTv
     private val mainHandler = Handler(Looper.getMainLooper())
     private var exoPlayer: ExoPlayer? = null
     private var trackSelector: DefaultTrackSelector? = null
@@ -103,6 +151,8 @@ class OttVodPlayerManager(
     private var activeStream: ResolvedMediaStream? = null
     private var lastCheckpointMs: Long = 0L
     private var useSoftwareDecoderFallback: Boolean = false
+    private var useSoftwareAudioFallback: Boolean = false
+    private var hasUserManuallySelectedAudio: Boolean = false
     private var stallTickCount: Int = 0
     private var lastStallCheckedPos: Long = -1L
     private var lastStallCheckedBuf: Long = -1L
@@ -116,13 +166,24 @@ class OttVodPlayerManager(
 
     private var pendingSeekTargetMs: Long? = null
     private var pendingSeekExpiresAtMs: Long = 0L
+    private var pendingInitialResumeMs: Long = 0L
 
-    private val softwarePreferredSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+    private val stereoAudioAndSoftwareSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
         val defaultList = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
-        val sorted = ArrayList<MediaCodecInfo>(defaultList.size)
-        defaultList.filter { it.softwareOnly }.forEach { sorted.add(it) }
-        defaultList.filterNot { it.softwareOnly }.forEach { sorted.add(it) }
-        sorted
+        val isSurroundAudioMime = mimeType.startsWith("audio/", ignoreCase = true) &&
+            (mimeType.contains("ac3", true) ||
+                mimeType.contains("eac3", true) ||
+                mimeType.contains("dts", true) ||
+                mimeType.contains("true-hd", true) ||
+                mimeType.contains("mlp", true))
+        if (useSoftwareDecoderFallback || (useSoftwareAudioFallback && mimeType.startsWith("audio/", true)) || (isSurroundAudioMime && !isTvDevice)) {
+            val sorted = ArrayList<MediaCodecInfo>(defaultList.size)
+            defaultList.filter { it.softwareOnly }.forEach { sorted.add(it) }
+            defaultList.filterNot { it.softwareOnly }.forEach { sorted.add(it) }
+            sorted
+        } else {
+            defaultList
+        }
     }
 
     private val progressPoller = object : Runnable {
@@ -155,7 +216,7 @@ class OttVodPlayerManager(
                     dur > 0L -> ((aheadMs * 100f) / 2_500f).toInt().coerceIn(8, 99)
                     else -> player.bufferedPercentage.coerceIn(8, 99)
                 }
-                if (pos > 0L && pendingSeekTargetMs == null) {
+                if (pos > 0L && pendingSeekTargetMs == null && pendingInitialResumeMs <= 0L) {
                     lastSavedPositionMs = pos
                     if (kotlin.math.abs(pos - lastCheckpointMs) >= 5_000L) {
                         lastCheckpointMs = pos
@@ -203,6 +264,19 @@ class OttVodPlayerManager(
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
             val player = exoPlayer ?: return
+            if (playbackState == Player.STATE_READY && pendingInitialResumeMs > 2_000L) {
+                val targetResume = pendingInitialResumeMs
+                pendingInitialResumeMs = 0L
+                val cur = player.currentPosition.coerceAtLeast(0L)
+                val dur = player.duration.takeIf { d -> d > 0L && d != C.TIME_UNSET }
+                val safeTarget = if (dur != null && dur > 2_000L) targetResume.coerceIn(0L, dur - 1_500L) else targetResume
+                if (cur < safeTarget - 3_000L) {
+                    pendingSeekTargetMs = safeTarget
+                    pendingSeekExpiresAtMs = System.currentTimeMillis() + 3_500L
+                    lastSavedPositionMs = safeTarget
+                    player.seekTo(safeTarget)
+                }
+            }
             val buffering = playbackState == Player.STATE_BUFFERING
             _telemetry.update {
                 it.copy(
@@ -233,6 +307,7 @@ class OttVodPlayerManager(
         override fun onTracksChanged(tracks: Tracks) {
             currentTracks = tracks
             val audio = mutableListOf<VodTrackOption>()
+            val audioCandidates = mutableListOf<AudioTrackCandidate>()
             val text = mutableListOf<VodTrackOption>()
             val video = mutableListOf<VodTrackOption>()
 
@@ -253,6 +328,7 @@ class OttVodPlayerManager(
                             }
                             val codec = fmt.sampleMimeType?.substringAfter('/')?.uppercase(Locale.US).orEmpty()
                             val detail = listOf(ch, codec).filter { it.isNotEmpty() }.joinToString(" · ")
+                            val selected = group.isTrackSelected(tIdx)
                             audio.add(
                                 VodTrackOption(
                                     id = "a_${gIdx}_$tIdx",
@@ -262,7 +338,17 @@ class OttVodPlayerManager(
                                     label = langName,
                                     language = fmt.language.orEmpty(),
                                     detail = detail,
-                                    isSelected = group.isTrackSelected(tIdx),
+                                    isSelected = selected,
+                                ),
+                            )
+                            audioCandidates.add(
+                                AudioTrackCandidate(
+                                    groupIndex = gIdx,
+                                    trackIndex = tIdx,
+                                    language = fmt.language.orEmpty(),
+                                    label = fmt.label.orEmpty(),
+                                    channelCount = fmt.channelCount,
+                                    isSelected = selected,
                                 ),
                             )
                         }
@@ -318,6 +404,29 @@ class OttVodPlayerManager(
                     },
                 )
             }
+
+            // Auto-select Hindi track (or English fallback) even when track metadata only stores "und" + label "Hindi"
+            if (!hasUserManuallySelectedAudio && audioCandidates.size > 1) {
+                val best = pickPreferredAudioCandidate(audioCandidates)
+                if (best != null && !best.isSelected) {
+                    val selector = trackSelector
+                    val bestGroup = tracks.groups.getOrNull(best.groupIndex)
+                    if (selector != null && bestGroup != null) {
+                        selector.parameters = selector.buildUponParameters()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                            .setOverrideForType(TrackSelectionOverride(bestGroup.mediaTrackGroup, best.trackIndex))
+                            .build()
+                    }
+                }
+            } else if (audioCandidates.isEmpty() && tracks.groups.any { it.type == C.TRACK_TYPE_AUDIO }) {
+                // Multi-channel audio codec rejected by hardware constraints: fall back to software stereo PCM
+                val streamToRecover = activeStream
+                if (!useSoftwareAudioFallback && streamToRecover != null) {
+                    Log.w(TAG, "No hardware-supported audio track found — switching to stereo software audio decode")
+                    useSoftwareAudioFallback = true
+                    rebuildPlayerForSoftwareFallback(streamToRecover, exoPlayer?.currentPosition ?: lastSavedPositionMs)
+                }
+            }
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -325,9 +434,17 @@ class OttVodPlayerManager(
             lastSavedPositionMs = pos
 
             val streamToRecover = activeStream
+            if (isAudioFailure(error) && !useSoftwareAudioFallback && streamToRecover != null) {
+                Log.w(TAG, "Surround/Audio sink error detected — switching to stereo software audio downmix")
+                useSoftwareAudioFallback = true
+                _telemetry.update { it.copy(usingSoftwareDecoder = true) }
+                rebuildPlayerForSoftwareFallback(streamToRecover, pos)
+                return
+            }
             if (!useSoftwareDecoderFallback && isDecoderFailure(error) && streamToRecover != null) {
                 Log.w(TAG, "Hardware decoder error detected — falling back to software decoder silently")
                 useSoftwareDecoderFallback = true
+                useSoftwareAudioFallback = true
                 _telemetry.update { it.copy(usingSoftwareDecoder = true) }
                 rebuildPlayerForSoftwareFallback(streamToRecover, pos)
                 return
@@ -344,6 +461,25 @@ class OttVodPlayerManager(
             }
             onFatalOrHttpError?.invoke(error, reason)
         }
+    }
+
+    private fun isAudioFailure(error: PlaybackException): Boolean {
+        if (error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
+        ) {
+            return true
+        }
+        var cause: Throwable? = error.cause
+        while (cause != null) {
+            if (cause is AudioSink.InitializationException ||
+                cause is AudioSink.WriteException ||
+                cause is AudioSink.ConfigurationException
+            ) {
+                return true
+            }
+            cause = cause.cause
+        }
+        return false
     }
 
     private fun isDecoderFailure(error: PlaybackException): Boolean {
@@ -393,29 +529,46 @@ class OttVodPlayerManager(
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 /* minBufferMs = */ 15_000,
-                /* maxBufferMs = */ 50_000,
-                /* bufferForPlaybackMs = */ 1_200,
-                /* bufferForPlaybackAfterRebufferMs = */ 2_500,
+                /* maxBufferMs = */ 45_000,
+                /* bufferForPlaybackMs = */ 1_000,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_000,
             )
-            .setBackBuffer(/* backBufferDurationMs = */ 12_000, /* retainBackBufferFromKeyframe = */ false)
+            .setBackBuffer(/* backBufferDurationMs = */ 10_000, /* retainBackBufferFromKeyframe = */ false)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
         val renderersFactory = DefaultRenderersFactory(appContext)
             .setEnableDecoderFallback(true)
+            .setEnableAudioFloatOutput(false)
+            .setMediaCodecSelector(stereoAudioAndSoftwareSelector)
             .apply {
-                if (useSoftwareDecoderFallback) {
+                if (useSoftwareDecoderFallback || useSoftwareAudioFallback) {
                     setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
-                    setMediaCodecSelector(softwarePreferredSelector)
                 } else {
                     setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
                 }
             }
 
+        val offloadDisabled = TrackSelectionParameters.AudioOffloadPreferences.Builder()
+            .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
+            .build()
+
         val selector = DefaultTrackSelector(appContext).apply {
             parameters = buildUponParameters()
                 .setPreferredAudioLanguages("hi", "hin", "en", "eng")
+                .setPreferredAudioRoleFlags(C.ROLE_FLAG_MAIN)
                 .setPreferredTextLanguage("en")
+                .setAudioOffloadPreferences(offloadDisabled)
+                .setExceedAudioConstraintsIfNecessary(true)
+                .setAllowAudioMixedDecoderSupportAdaptiveness(true)
+                .setAllowAudioMixedMimeTypeAdaptiveness(true)
+                .setAllowAudioMixedChannelCountAdaptiveness(true)
+                .setAllowInvalidateSelectionsOnRendererCapabilitiesChange(true)
+                .apply {
+                    if (!isTvDevice || useSoftwareAudioFallback) {
+                        setMaxAudioChannelCount(2)
+                    }
+                }
                 .build()
         }
         trackSelector = selector
@@ -449,7 +602,10 @@ class OttVodPlayerManager(
         resumePositionMs: Long = lastSavedPositionMs,
     ) {
         activeStream = stream
-        lastSavedPositionMs = resumePositionMs.coerceAtLeast(0L)
+        hasUserManuallySelectedAudio = false
+        val safeResume = resumePositionMs.coerceAtLeast(0L)
+        lastSavedPositionMs = safeResume
+        pendingInitialResumeMs = safeResume
         val player = ensureInitialized()
         val parsed = StreamHeaderParser.parse(stream.resolvedUrl, stream.headers)
         val cleanUrl = parsed.cleanUrl.ifBlank { stream.resolvedUrl }
@@ -553,6 +709,7 @@ class OttVodPlayerManager(
     }
 
     fun selectAudioTrack(option: VodTrackOption) {
+        hasUserManuallySelectedAudio = true
         val selector = trackSelector ?: return
         val group = currentTracks.groups.getOrNull(option.groupIndex) ?: return
         selector.parameters = selector.buildUponParameters()
@@ -623,6 +780,14 @@ class OttVodPlayerManager(
         }
     }
 
+    fun toggleMute(): Boolean {
+        val player = exoPlayer ?: return false
+        val nextMuted = !_telemetry.value.isMuted
+        player.volume = if (nextMuted) 0f else 1f
+        _telemetry.update { it.copy(isMuted = nextMuted) }
+        return nextMuted
+    }
+
     fun togglePlayPause(): Boolean {
         val player = exoPlayer ?: return false
         val target = !player.playWhenReady
@@ -665,11 +830,16 @@ class OttVodPlayerManager(
     fun savePositionAndRelease(preservePosition: Boolean = true) {
         mainHandler.removeCallbacks(progressPoller)
         exoPlayer?.let { player ->
-            val pos = player.currentPosition.coerceAtLeast(0L)
+            val rawPos = player.currentPosition.coerceAtLeast(0L)
+            val effectivePos = if (rawPos < 2_000L && pendingInitialResumeMs > 2_000L) {
+                pendingInitialResumeMs
+            } else {
+                rawPos
+            }
             val dur = player.duration.takeIf { it > 0L && it != C.TIME_UNSET } ?: 0L
-            if (preservePosition && pos > 0L) {
-                lastSavedPositionMs = pos
-                onProgressCheckpoint?.invoke(pos, dur)
+            if (preservePosition && effectivePos > 0L) {
+                lastSavedPositionMs = effectivePos
+                onProgressCheckpoint?.invoke(effectivePos, dur)
             }
             runCatching {
                 player.removeListener(playerListener)

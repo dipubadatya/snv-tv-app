@@ -51,12 +51,48 @@ class SourceResolver(
         fun languagePriorityBonus(languages: List<String>, rawHint: String = ""): Int {
             val lower = rawHint.lowercase(Locale.US)
             return when {
-                "Dual Audio" in languages || lower.contains("dual audio") || lower.contains("multi") -> 80
-                "Hindi" in languages || lower.contains("hindi") -> 75
-                "English" in languages || lower.contains("english") -> 45
-                languages.any { it in setOf("Tamil", "Telugu", "Malayalam", "Kannada", "Bengali", "Punjabi", "Marathi") } -> 25
+                "Dual Audio" in languages || lower.contains("dual audio") || lower.contains("dual-audio") || lower.contains("multi") -> 180
+                "Hindi" in languages || lower.contains("hindi") || lower.contains("हिंदी") -> 165
+                "English" in languages || lower.contains("english") -> 65
+                languages.any { it in setOf("Tamil", "Telugu", "Malayalam", "Kannada", "Bengali", "Punjabi", "Marathi") } -> 45
                 else -> 0
             }
+        }
+
+        /**
+         * Boosts high-speed VIP / direct HTTP CDNs (Pengu, Plavio, FSL, PixelDrain, R2, HubCloud Direct)
+         * so fast streaming links always rise to the top above slow/unstable mirrors.
+         */
+        fun cdnPriorityBonus(url: String, providerName: String = "", isDirectCdn: Boolean = false): Int {
+            val combined = "$url $providerName".lowercase(Locale.US)
+            return when {
+                combined.contains("pengu") || combined.contains("plavio") -> 150
+                combined.contains("fsl") || combined.contains("r2.cloudflarestorage.com") -> 130
+                combined.contains("pixeldrain") || combined.contains("vip") || combined.contains("akamaized.net") -> 110
+                isDirectCdn -> 60
+                else -> 0
+            }
+        }
+
+        fun isP2pOrBlockedUrl(url: String): Boolean {
+            val lower = url.trim().lowercase(Locale.US)
+            if (lower.isEmpty()) return true
+            if (lower.startsWith("magnet:") ||
+                lower.startsWith("udp://") ||
+                lower.startsWith("acestream://") ||
+                lower.startsWith("sop://") ||
+                lower.startsWith("ftp://")
+            ) {
+                return true
+            }
+            if (lower.contains(".torrent") || lower.contains("xt=urn:btih:") || lower.contains("infohash")) {
+                return true
+            }
+            return !(lower.startsWith("http://") ||
+                lower.startsWith("https://") ||
+                lower.startsWith("rtsp://") ||
+                lower.startsWith("nuvio://") ||
+                lower.startsWith("//"))
         }
 
         fun detectFormat(url: String, contentType: String?): StreamFormat {
@@ -160,6 +196,7 @@ class SourceResolver(
             videoSizeBytes: Long = 0L,
             isRemux: Boolean = false,
             languageBonus: Int = 0,
+            cdnBonus: Int = 0,
         ): Int {
             val formatScore = when (format) {
                 StreamFormat.HLS -> 480
@@ -188,7 +225,7 @@ class SourceResolver(
                 else -> -260
             }
             val priorityBonus = (20 - priority.coerceIn(0, 20)) * 3
-            return formatScore + qualityScore + directBonus + reachabilityScore + speedBonus + bitrateSmoothnessScore + priorityBonus + languageBonus
+            return formatScore + qualityScore + directBonus + reachabilityScore + speedBonus + bitrateSmoothnessScore + priorityBonus + languageBonus + cdnBonus
         }
 
         private val M3U8_IN_TEXT_REGEX = Regex(
@@ -410,6 +447,22 @@ class SourceResolver(
             rawUrl = source.playUrl,
             channelHeaders = source.headers,
         )
+        if (isP2pOrBlockedUrl(parsed.cleanUrl)) {
+            return listOf(
+                ResolvedMediaStream(
+                    source = source,
+                    resolvedUrl = parsed.cleanUrl,
+                    headers = emptyMap(),
+                    streamFormat = StreamFormat.UNKNOWN,
+                    qualityScore = 0,
+                    qualityLabel = "Auto",
+                    latencyMs = 0L,
+                    score = -900,
+                    isReachable = false,
+                    statusNote = "Skipped unsupported P2P/torrent link",
+                ),
+            )
+        }
         if (parsed.cleanUrl.startsWith("nuvio://", ignoreCase = true)) {
             val nuvioStreams = withTimeoutOrNull(timeoutMs.coerceAtMost(PER_SOURCE_PROBE_TIMEOUT_MS)) {
                 if (onPartialStreams != null) {
@@ -888,6 +941,7 @@ class SourceResolver(
         out: MutableList<ResolvedMediaStream>,
     ) {
         val rawUrl = pickUrlFromJsonObject(obj) ?: return
+        if (obj.has("infoHash") || isP2pOrBlockedUrl(rawUrl)) return
         val hintsObj = obj.optJSONObject("behaviorHints")
         val hintsFilename = hintsObj?.optString("filename", "").orEmpty().trim()
         val videoSizeBytes = hintsObj?.optDouble("videoSize", 0.0)
@@ -962,12 +1016,16 @@ class SourceResolver(
     }
 
     private fun isNonPlayableTarget(rawUrl: String, hintsFilename: String, combinedMeta: String): Boolean {
+        if (isP2pOrBlockedUrl(rawUrl)) return true
         val lowerUrl = rawUrl.lowercase(Locale.US)
         val lowerFile = hintsFilename.lowercase(Locale.US)
         if (lowerUrl.contains("discord.gg") || lowerUrl.contains("t.me/") || lowerUrl.contains("footballia.net/")) {
             return true
         }
-        val archiveExts = listOf(".zip", ".rar", ".7z", ".tar", ".gz", ".iso", ".apk", ".srt", ".ass", ".vtt")
+        if (combinedMeta.contains("magnet:?") || combinedMeta.contains("btih:")) {
+            return true
+        }
+        val archiveExts = listOf(".zip", ".rar", ".7z", ".tar", ".gz", ".iso", ".apk", ".torrent", ".srt", ".ass", ".vtt")
         if (archiveExts.any { ext ->
                 lowerUrl.contains("$ext?") || lowerUrl.endsWith(ext) ||
                     lowerFile.endsWith(ext) || combinedMeta.contains("$ext\n") || combinedMeta.contains("$ext ")
@@ -1114,16 +1172,18 @@ class SourceResolver(
         val format = detectFormat("$clean $combinedHint", null)
         val (qualityLabel, qualityScore) = detectQuality(clean, combinedHint)
         val langs = extractLanguagesFromMeta(combinedHint)
+        val isDirect = looksLikeDirectMediaUrl(clean) || looksLikeDirectCdnHost(clean) || source.isDirectCdn
         val score = scoreStream(
             format = format,
             qualityScore = qualityScore,
-            isDirectCdn = looksLikeDirectMediaUrl(clean) || looksLikeDirectCdnHost(clean) || source.isDirectCdn,
+            isDirectCdn = isDirect,
             isReachable = true,
             latencyMs = latencyMs,
             priority = source.priority,
             videoSizeBytes = videoSizeBytes,
             isRemux = isRemux,
             languageBonus = languagePriorityBonus(langs, combinedHint),
+            cdnBonus = cdnPriorityBonus(clean, source.providerName, isDirect),
         )
         val sizeBadge = extractSizeLabelFromMeta(combinedHint, videoSizeBytes)
         val codecs = extractCodecTagsFromMeta(combinedHint, format)
@@ -1181,9 +1241,10 @@ class SourceResolver(
         for (k in keys) {
             val value = obj.optString(k, "").trim()
             val normalized = if (value.startsWith("//")) "https:$value" else value
-            if (normalized.startsWith("http://", true) ||
-                normalized.startsWith("https://", true) ||
-                normalized.startsWith("rtsp://", true)
+            if (!isP2pOrBlockedUrl(normalized) &&
+                (normalized.startsWith("http://", true) ||
+                    normalized.startsWith("https://", true) ||
+                    normalized.startsWith("rtsp://", true))
             ) {
                 return normalized
             }

@@ -262,8 +262,9 @@ class NuvioScraperEngine(
         val out = mutableListOf<ResolvedMediaStream>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
+            if (obj.has("infoHash")) continue
             val rawUrl = obj.optString("url", "").trim()
-            if (rawUrl.isBlank()) continue
+            if (rawUrl.isBlank() || SourceResolver.isP2pOrBlockedUrl(rawUrl)) continue
             val lowerUrl = rawUrl.lowercase(Locale.US)
             if (!lowerUrl.startsWith("http://") &&
                 !lowerUrl.startsWith("https://") &&
@@ -271,7 +272,7 @@ class NuvioScraperEngine(
             ) {
                 continue
             }
-            if (lowerUrl.endsWith(".zip") || lowerUrl.endsWith(".rar") || lowerUrl.endsWith(".7z")) continue
+            if (lowerUrl.endsWith(".zip") || lowerUrl.endsWith(".rar") || lowerUrl.endsWith(".7z") || lowerUrl.endsWith(".torrent")) continue
 
             val parsedUrl = StreamHeaderParser.parse(rawUrl, emptyMap())
             val cleanUrl = parsedUrl.cleanUrl.ifBlank { rawUrl }
@@ -308,6 +309,7 @@ class NuvioScraperEngine(
                 priority = scraper.priority,
                 isRemux = isRemux,
                 languageBonus = SourceResolver.languagePriorityBonus(langs, combinedHint),
+                cdnBonus = SourceResolver.cdnPriorityBonus(cleanUrl, scraper.name, true),
             )
 
             val subtitles = mutableListOf<ExternalSubtitleSpec>()
