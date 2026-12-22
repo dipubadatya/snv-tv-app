@@ -1,6 +1,7 @@
 package com.snv.ottplayer.ott.ui
 
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.os.Bundle
 import android.view.KeyEvent
@@ -47,15 +48,21 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.AspectRatio
 import androidx.compose.material.icons.outlined.Audiotrack
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ClosedCaption
+import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Forward10
 import androidx.compose.material.icons.outlined.HighQuality
@@ -64,6 +71,11 @@ import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Replay10
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.SkipNext
+import androidx.compose.material.icons.outlined.VideoLibrary
+import androidx.compose.material.icons.outlined.VolumeOff
+import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
@@ -79,6 +91,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,8 +104,10 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
@@ -105,11 +120,16 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.snv.ottplayer.OttApplication
+import com.snv.ottplayer.ott.data.OttImageUrlHelper
+import com.snv.ottplayer.ott.model.EpisodeItem
 import com.snv.ottplayer.ott.model.VodTrackOption
 import com.snv.ottplayer.ott.player.VodPlayerTelemetry
 import com.snv.ottplayer.presentation.theme.SnvOttTheme
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 private enum class PlayerSheetModal {
@@ -118,6 +138,7 @@ private enum class PlayerSheetModal {
     AUDIO,
     SUBTITLES,
     QUALITY,
+    EPISODES,
 }
 
 class MoviePlayerActivity : ComponentActivity() {
@@ -142,6 +163,7 @@ class MoviePlayerActivity : ComponentActivity() {
 
     @OptIn(UnstableApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -170,9 +192,13 @@ class MoviePlayerActivity : ComponentActivity() {
                     telemetry = telemetry,
                     onAttachPlayerView = viewModel::attachPlayerView,
                     onTogglePlayPause = { viewModel.playerManager.togglePlayPause() },
+                    onToggleMute = { viewModel.playerManager.toggleMute() },
                     onSeekBy = { delta -> viewModel.playerManager.seekBy(delta) },
                     onSeekTo = { pos -> viewModel.playerManager.seekTo(pos) },
                     onSelectManualSource = viewModel::selectManualSource,
+                    onSwitchEpisode = viewModel::switchEpisode,
+                    onNextEpisode = { viewModel.playNextEpisode() },
+                    onLoadSeasonEpisodes = viewModel::loadSeasonInPlayer,
                     onSelectAudioTrack = viewModel::selectAudioTrack,
                     onSelectSubtitleTrack = viewModel::selectSubtitleTrack,
                     onSelectVideoQuality = viewModel::selectVideoQuality,
@@ -228,9 +254,13 @@ private fun MoviePlayerScreenContent(
     telemetry: VodPlayerTelemetry,
     onAttachPlayerView: (PlayerView?) -> Unit,
     onTogglePlayPause: () -> Unit,
+    onToggleMute: () -> Unit,
     onSeekBy: (Long) -> Unit,
     onSeekTo: (Long) -> Unit,
     onSelectManualSource: (Int) -> Unit,
+    onSwitchEpisode: (EpisodeItem) -> Unit,
+    onNextEpisode: () -> Unit,
+    onLoadSeasonEpisodes: (Int) -> Unit,
     onSelectAudioTrack: (VodTrackOption) -> Unit,
     onSelectSubtitleTrack: (VodTrackOption?) -> Unit,
     onSelectVideoQuality: (VodTrackOption?) -> Unit,
@@ -243,6 +273,7 @@ private fun MoviePlayerScreenContent(
     onExit: () -> Unit,
 ) {
     val context = LocalContext.current
+    val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
     val audioManager = remember(context) {
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     }
@@ -255,13 +286,17 @@ private fun MoviePlayerScreenContent(
     var dragAccumulatedY by remember { mutableFloatStateOf(0f) }
 
     val playPauseFocus = remember { FocusRequester() }
+    val isStage1Splash = state.isResolvingSources && state.rankedStreams.isEmpty() && state.fatalError == null
     val isLoadingCenter = state.isResolvingSources || (telemetry.isBuffering && state.fatalError == null)
-    val activeProviderName = state.activeStream?.source?.providerName.orEmpty().ifBlank { "Stream" }
+    val compactProvider = state.activeStream?.source?.providerName
+        ?.let { MoviePlayerViewModel.compactProviderName(it) }
+        .orEmpty()
+        .ifBlank { "Stream" }
     val loadingStatusLine = when {
-        state.isResolvingSources -> state.statusBanner ?: "Fetching streams..."
-        !telemetry.hasFirstFrame -> "Connecting to $activeProviderName..."
+        state.isResolvingSources -> state.searchingSourceLabel.ifBlank { state.statusBanner ?: "Searching sources..." }
+        !telemetry.hasFirstFrame -> "Connecting to $compactProvider..."
         telemetry.usingSoftwareDecoder -> "Buffering ${telemetry.bufferingPercent}% · SW"
-        else -> "Buffering ${telemetry.bufferingPercent}%"
+        else -> "Connecting to $compactProvider..."
     }
 
     LaunchedEffect(controlsVisible, interactionTick, activeModal, isLoadingCenter, isLocked) {
@@ -406,34 +441,126 @@ private fun MoviePlayerScreenContent(
             onDispose { onAttachPlayerView(null) }
         }
 
-        // Single center loader ONLY when HUD is hidden during resolving/buffering
-        // (When HUD is visible, loading lives directly inside the center Play/Pause button below — zero duplicate spinners)
-        if (isLoadingCenter && !controlsVisible && state.fatalError == null) {
+        // Stage 1: Backdrop + Centered Marquee Logo + Compact Source Search (matches Reference Image 2)
+        AnimatedVisibility(
+            visible = isStage1Splash,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF07080B)),
+            ) {
+                val artUrl = OttImageUrlHelper.optimizeBackdrop(state.backdropUrl)
+                if (artUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(artUrl)
+                            .crossfade(220)
+                            .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                            .build(),
+                        imageLoader = imageLoader,
+                        contentDescription = state.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0f to Color(0x88000000),
+                                0.5f to Color(0xA6000000),
+                                1f to Color(0xCC000000),
+                            ),
+                        ),
+                )
+
+                // Back button cleanly placed for mobile/TV/PC
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(18.dp),
+                ) {
+                    CompactHudIconBtn(
+                        icon = Icons.AutoMirrored.Outlined.ArrowBack,
+                        contentDescription = "Back",
+                        size = 40,
+                        transparentBg = false,
+                        onClick = onExit,
+                    )
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 36.dp),
+                ) {
+                    var logoFailed by remember(state.logoUrl) { mutableStateOf(false) }
+                    if (state.logoUrl.isNotBlank() && !logoFailed) {
+                        AsyncImage(
+                            model = ImageRequest.Builder(context)
+                                .data(state.logoUrl)
+                                .crossfade(180)
+                                .build(),
+                            imageLoader = imageLoader,
+                            contentDescription = state.title,
+                            contentScale = ContentScale.Fit,
+                            onError = { logoFailed = true },
+                            modifier = Modifier
+                                .widthIn(max = 320.dp)
+                                .heightIn(max = 108.dp),
+                        )
+                    } else {
+                        Text(
+                            text = state.title,
+                            color = Color.White,
+                            fontSize = 30.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = state.searchingSourceLabel.ifBlank { "Searching sources..." },
+                        color = Color.White.copy(alpha = 0.86f),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        // Single center loader ONLY when HUD is hidden during connecting/buffering
+        if (!isStage1Splash && isLoadingCenter && !controlsVisible && state.fatalError == null) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.align(Alignment.Center),
             ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(54.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x80000000)),
-                ) {
-                    CircularProgressIndicator(
-                        color = OttStudioPalette.StarkWhite,
-                        trackColor = Color.White.copy(alpha = 0.22f),
-                        strokeWidth = 3.dp,
-                        strokeCap = StrokeCap.Round,
-                        modifier = Modifier.size(30.dp),
-                    )
-                }
+                CircularProgressIndicator(
+                    color = Color.White,
+                    trackColor = Color.White.copy(alpha = 0.18f),
+                    strokeWidth = 3.dp,
+                    strokeCap = StrokeCap.Round,
+                    modifier = Modifier.size(34.dp),
+                )
                 Text(
                     text = loadingStatusLine,
                     color = Color.White.copy(alpha = 0.90f),
-                    fontSize = 12.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -549,9 +676,9 @@ private fun MoviePlayerScreenContent(
             )
         }
 
-        // Compact Netflix / Cinema HUD
+        // Stage 2: Exact Clean Cinema HUD matching Reference Image 1 (hidden during Stage 1 splash, lock, or sheet overlays)
         AnimatedVisibility(
-            visible = controlsVisible && !isLocked && state.fatalError == null,
+            visible = !isStage1Splash && controlsVisible && !isLocked && activeModal == PlayerSheetModal.NONE && state.fatalError == null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize(),
@@ -561,19 +688,19 @@ private fun MoviePlayerScreenContent(
                     .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
-                            0f to Color(0xBD000000),
-                            0.25f to Color(0x18000000),
-                            0.72f to Color(0x18000000),
-                            1f to Color(0xD9000000),
+                            0f to Color(0x9E000000),
+                            0.24f to Color(0x00000000),
+                            0.74f to Color(0x00000000),
+                            1f to Color(0xB8000000),
                         ),
                     )
                     .windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
             ) {
-                // Compact Top Bar
+                // Top Bar: Back Arrow + Bold Movie/Series Title + Episode Line (for Series)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter),
@@ -582,79 +709,108 @@ private fun MoviePlayerScreenContent(
                         icon = Icons.AutoMirrored.Outlined.ArrowBack,
                         contentDescription = "Back",
                         size = 36,
+                        transparentBg = true,
                         onClick = onExit,
                     )
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(1.dp),
                         modifier = Modifier.weight(1f),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(CinemaRed),
-                            )
-                            Text(
-                                text = "PLAYING ON ${activeProviderName.uppercase()}",
-                                color = Color.White.copy(alpha = 0.72f),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.06.em,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
                         Text(
                             text = state.title,
-                            color = OttStudioPalette.StarkWhite,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                         if (state.subtitle.isNotBlank()) {
                             Text(
                                 text = state.subtitle,
-                                color = Color.White.copy(alpha = 0.68f),
-                                fontSize = 11.sp,
+                                color = Color.White.copy(alpha = 0.72f),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                    if (state.rankedStreams.size > 1) {
                         CompactHudIconBtn(
-                            icon = Icons.Outlined.LockOpen,
-                            contentDescription = "Lock screen",
+                            icon = Icons.Outlined.Dns,
+                            contentDescription = "Switch Source",
                             size = 34,
-                            onClick = { isLocked = true },
+                            transparentBg = true,
+                            onClick = { activeModal = PlayerSheetModal.SOURCES },
                         )
-                        if (state.rankedStreams.isNotEmpty()) {
-                            CompactHudTextBtn(
-                                icon = Icons.Outlined.Dns,
-                                label = "${state.activeSourceIndex + 1}/${state.rankedStreams.size}",
-                                onClick = { activeModal = PlayerSheetModal.SOURCES },
+                    }
+                }
+
+                // Mid-left Lock Toggle + Optional Skip Recap Pill matching Reference Image 2
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 4.dp, bottom = 78.dp),
+                ) {
+                    CompactHudIconBtn(
+                        icon = Icons.Outlined.LockOpen,
+                        contentDescription = "Lock screen",
+                        size = 34,
+                        transparentBg = true,
+                        onClick = { isLocked = true },
+                    )
+                    if (state.isSeriesContent && telemetry.positionMs in 1_000L..180_000L) {
+                        val skipInteraction = remember { MutableInteractionSource() }
+                        val skipFocused by skipInteraction.collectIsFocusedAsState()
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0xB8181A22))
+                                .border(
+                                    width = if (skipFocused) 2.dp else 1.dp,
+                                    color = if (skipFocused) Color.White else Color.White.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(12.dp),
+                                )
+                                .focusable(interactionSource = skipInteraction)
+                                .clickable(
+                                    interactionSource = skipInteraction,
+                                    indication = null,
+                                ) {
+                                    interactionTick = System.currentTimeMillis()
+                                    onSeekBy(85_000L)
+                                    gestureBadgeText = "Skipped Recap"
+                                    gestureBadgeTimestamp = System.currentTimeMillis()
+                                }
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.SkipNext,
+                                contentDescription = "Skip Recap",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "Skip Recap",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
                             )
                         }
                     }
                 }
 
-                // Single Center Transport Row — Play/Pause button morphs cleanly into loader when buffering/resolving
+                // Clean Center Transport Row: -10s | Spinner or Large Play/Pause | +10s + "Connecting to..."
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.align(Alignment.Center),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(28.dp),
+                        horizontalArrangement = Arrangement.spacedBy(42.dp),
                     ) {
                         CompactHudIconBtn(
                             icon = Icons.Outlined.Replay10,
@@ -666,17 +822,48 @@ private fun MoviePlayerScreenContent(
                                 onSeekBy(-10_000L)
                             },
                         )
-                        CenterPlayOrLoaderButton(
-                            isLoading = isLoadingCenter,
-                            isPlaying = telemetry.isPlaying,
-                            onClick = {
-                                interactionTick = System.currentTimeMillis()
-                                if (!state.isResolvingSources) {
-                                    onTogglePlayPause()
-                                }
-                            },
-                            modifier = Modifier.focusRequester(playPauseFocus),
-                        )
+                        if (isLoadingCenter) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                trackColor = Color.White.copy(alpha = 0.16f),
+                                strokeWidth = 3.2.dp,
+                                strokeCap = StrokeCap.Round,
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .focusRequester(playPauseFocus),
+                            )
+                        } else {
+                            val playInteraction = remember { MutableInteractionSource() }
+                            val playFocused by playInteraction.collectIsFocusedAsState()
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(62.dp)
+                                    .clip(CircleShape)
+                                    .background(if (playFocused) Color.White.copy(alpha = 0.18f) else Color.Transparent)
+                                    .border(
+                                        width = if (playFocused) 2.dp else 0.dp,
+                                        color = if (playFocused) Color.White else Color.Transparent,
+                                        shape = CircleShape,
+                                    )
+                                    .focusRequester(playPauseFocus)
+                                    .focusable(interactionSource = playInteraction)
+                                    .clickable(
+                                        interactionSource = playInteraction,
+                                        indication = null,
+                                    ) {
+                                        interactionTick = System.currentTimeMillis()
+                                        onTogglePlayPause()
+                                    },
+                            ) {
+                                Icon(
+                                    imageVector = if (telemetry.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                    contentDescription = if (telemetry.isPlaying) "Pause" else "Play",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(46.dp),
+                                )
+                            }
+                        }
                         CompactHudIconBtn(
                             icon = Icons.Outlined.Forward10,
                             contentDescription = "Forward 10s",
@@ -691,145 +878,34 @@ private fun MoviePlayerScreenContent(
                     if (isLoadingCenter) {
                         Text(
                             text = loadingStatusLine,
-                            color = Color.White.copy(alpha = 0.85f),
-                            fontSize = 12.sp,
+                            color = Color.White.copy(alpha = 0.88f),
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
 
-                // Compact Bottom Progress Bar + Icon Controls Row
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                // Isolated Scrubber + Compact Bottom Controls Row (matches Reference Image 1)
+                PlayerBottomScrubberBar(
+                    telemetry = telemetry,
+                    state = state,
+                    onInteraction = { interactionTick = System.currentTimeMillis() },
+                    onSeekTo = onSeekTo,
+                    onTogglePlayPause = onTogglePlayPause,
+                    onNextEpisode = onNextEpisode,
+                    onToggleMute = onToggleMute,
+                    onCycleResizeMode = onCycleResizeMode,
+                    onOpenModal = { modal -> activeModal = modal },
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.BottomCenter),
-                ) {
-                    val dur = telemetry.durationMs.coerceAtLeast(1L)
-                    val playerPos = telemetry.positionMs.coerceIn(0L, dur)
-                    var isScrubbing by remember { mutableStateOf(false) }
-                    var scrubFraction by remember { mutableFloatStateOf(0f) }
-                    val sliderFraction = if (isScrubbing) {
-                        scrubFraction
-                    } else {
-                        (playerPos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
-                    }
-                    val displayPos = if (isScrubbing) {
-                        (scrubFraction * dur).toLong().coerceIn(0L, dur)
-                    } else {
-                        playerPos
-                    }
-                    Slider(
-                        value = sliderFraction,
-                        onValueChange = { fraction ->
-                            interactionTick = System.currentTimeMillis()
-                            isScrubbing = true
-                            scrubFraction = fraction.coerceIn(0f, 1f)
-                        },
-                        onValueChangeFinished = {
-                            if (isScrubbing) {
-                                val targetMs = (scrubFraction * dur).toLong().coerceIn(0L, dur)
-                                onSeekTo(targetMs)
-                                isScrubbing = false
-                            }
-                        },
-                        colors = SliderDefaults.colors(
-                            thumbColor = OttStudioPalette.StarkWhite,
-                            activeTrackColor = CinemaRed,
-                            inactiveTrackColor = Color.White.copy(alpha = 0.24f),
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(26.dp),
-                    )
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            CompactHudIconBtn(
-                                icon = if (telemetry.isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
-                                contentDescription = if (telemetry.isPlaying) "Pause" else "Play",
-                                size = 34,
-                                onClick = {
-                                    interactionTick = System.currentTimeMillis()
-                                    onTogglePlayPause()
-                                },
-                            )
-                            val speedLabel = if (telemetry.playbackSpeed == 1.0f || telemetry.playbackSpeed == 2.0f) {
-                                "${telemetry.playbackSpeed.toInt()}x"
-                            } else {
-                                "${telemetry.playbackSpeed}x"
-                            }
-                            CompactHudTextBtn(
-                                label = speedLabel,
-                                onClick = {
-                                    interactionTick = System.currentTimeMillis()
-                                    onCyclePlaybackSpeed()
-                                },
-                            )
-                            Text(
-                                text = "${formatDurationMs(displayPos)} / ${formatDurationMs(telemetry.durationMs)}",
-                                color = Color.White.copy(alpha = 0.88f),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (state.rankedStreams.isNotEmpty()) {
-                                CompactHudTextBtn(
-                                    icon = Icons.Outlined.Dns,
-                                    label = state.activeStream?.qualityLabel ?: "Sources",
-                                    onClick = { activeModal = PlayerSheetModal.SOURCES },
-                                )
-                            }
-                            CompactHudIconBtn(
-                                icon = Icons.Outlined.Audiotrack,
-                                contentDescription = "Audio",
-                                size = 34,
-                                onClick = { activeModal = PlayerSheetModal.AUDIO },
-                            )
-                            if (telemetry.subtitleTracks.isNotEmpty()) {
-                                CompactHudIconBtn(
-                                    icon = Icons.Outlined.ClosedCaption,
-                                    contentDescription = "Subtitles",
-                                    size = 34,
-                                    onClick = { activeModal = PlayerSheetModal.SUBTITLES },
-                                )
-                            }
-                            if (telemetry.videoQualities.isNotEmpty()) {
-                                CompactHudIconBtn(
-                                    icon = Icons.Outlined.HighQuality,
-                                    contentDescription = "Quality",
-                                    size = 34,
-                                    onClick = { activeModal = PlayerSheetModal.QUALITY },
-                                )
-                            }
-                            CompactHudIconBtn(
-                                icon = Icons.Outlined.AspectRatio,
-                                contentDescription = "Screen Fit",
-                                size = 34,
-                                onClick = {
-                                    interactionTick = System.currentTimeMillis()
-                                    onCycleResizeMode()
-                                },
-                            )
-                        }
-                    }
-                }
+                )
             }
         }
 
-        // Modal Selector Sheets: Sources / Audio / Subtitles / Quality
+        // Translucent Overlay Sheets: Sources / Audio / Subtitles / Quality / Episodes
         when (activeModal) {
             PlayerSheetModal.NONE -> Unit
             PlayerSheetModal.SOURCES -> {
@@ -848,170 +924,259 @@ private fun MoviePlayerScreenContent(
                 )
             }
             PlayerSheetModal.AUDIO -> {
-                val indexedStreams = state.rankedStreams.mapIndexed { idx, stream -> idx to stream }
-                val languageStreams = indexedStreams.filter { (_, stream) ->
-                    stream.languages.any { lang ->
-                        lang.equals("Hindi", true) ||
-                            lang.equals("English", true) ||
-                            lang.equals("Dual Audio", true) ||
-                            lang.equals("Tamil", true) ||
-                            lang.equals("Telugu", true)
-                    }
-                }.ifEmpty { indexedStreams.take(4) }
-                PlayerSelectionModal(
-                    title = "Audio & Language",
-                    subtitle = buildString {
-                        if (telemetry.audioTracks.isNotEmpty()) {
-                            append("${telemetry.audioTracks.size} tracks")
-                        } else {
-                            append("Default track")
-                        }
-                        if (languageStreams.size > 1) {
-                            append(" · ${languageStreams.size} language sources")
-                        }
+                TranslucentAudioOverlay(
+                    title = state.title,
+                    audioTracks = telemetry.audioTracks,
+                    rankedStreams = state.rankedStreams,
+                    activeSourceIndex = state.activeSourceIndex,
+                    onSelectAudioTrack = { track ->
+                        onSelectAudioTrack(track)
+                        activeModal = PlayerSheetModal.NONE
                     },
-                    icon = Icons.Outlined.Audiotrack,
+                    onSelectStream = { idx ->
+                        onSelectManualSource(idx)
+                        activeModal = PlayerSheetModal.NONE
+                    },
                     onDismiss = { activeModal = PlayerSheetModal.NONE },
-                ) {
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.heightIn(max = 280.dp),
-                    ) {
-                        if (telemetry.audioTracks.isEmpty()) {
-                            item(key = "audio_default_info") {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(Color(0xFF14151C))
-                                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                ) {
-                                    Text(
-                                        text = "Embedded audio: Default track (switch stream below for Hindi / English).",
-                                        color = OttStudioPalette.TextSecondary,
-                                        fontSize = 12.sp,
-                                    )
-                                }
-                            }
-                        } else {
-                            items(telemetry.audioTracks, key = { it.id }) { track ->
-                                PlayerSelectionRow(
-                                    primaryText = track.label,
-                                    secondaryText = track.detail.ifBlank { "Embedded audio track" },
-                                    badgeText = track.language.uppercase(java.util.Locale.US).take(3).ifBlank { "AUD" },
-                                    selected = track.isSelected,
-                                    onClick = {
-                                        onSelectAudioTrack(track)
-                                        activeModal = PlayerSheetModal.NONE
-                                    },
-                                )
-                            }
-                        }
-
-                        if (languageStreams.size > 1) {
-                            item(key = "audio_streams_header") {
-                                Text(
-                                    text = "SWITCH LANGUAGE STREAM",
-                                    color = OttStudioPalette.TextMuted,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    letterSpacing = 0.08.em,
-                                    modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
-                                )
-                            }
-                            items(languageStreams.take(8), key = { (idx, s) -> "lang_src_${idx}_${s.resolvedUrl.hashCode()}" }) { (idx, stream) ->
-                                val langLabel = stream.languages.joinToString(" / ").ifBlank { "Multi / Original" }
-                                PlayerSelectionRow(
-                                    primaryText = "$langLabel · ${stream.qualityLabel}",
-                                    secondaryText = stream.source.providerName,
-                                    badgeText = (stream.languages.firstOrNull()?.take(3) ?: "SRC").uppercase(java.util.Locale.US),
-                                    selected = idx == state.activeSourceIndex,
-                                    onClick = {
-                                        onSelectManualSource(idx)
-                                        activeModal = PlayerSheetModal.NONE
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
+                )
             }
             PlayerSheetModal.SUBTITLES -> {
-                PlayerSelectionModal(
-                    title = "Subtitles",
-                    subtitle = "${telemetry.subtitleTracks.size} languages",
-                    icon = Icons.Outlined.ClosedCaption,
+                TranslucentSubtitlesOverlay(
+                    title = state.title,
+                    subtitleTracks = telemetry.subtitleTracks,
+                    onSelectSubtitleTrack = { track ->
+                        onSelectSubtitleTrack(track)
+                        activeModal = PlayerSheetModal.NONE
+                    },
                     onDismiss = { activeModal = PlayerSheetModal.NONE },
-                ) {
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.heightIn(max = 240.dp),
-                    ) {
-                        item(key = "sub_off") {
-                            PlayerSelectionRow(
-                                primaryText = "Off",
-                                secondaryText = "Disable captions",
-                                badgeText = "NONE",
-                                selected = telemetry.subtitleTracks.none { it.isSelected },
-                                onClick = {
-                                    onSelectSubtitleTrack(null)
-                                    activeModal = PlayerSheetModal.NONE
-                                },
-                            )
-                        }
-                        items(telemetry.subtitleTracks, key = { it.id }) { track ->
-                            PlayerSelectionRow(
-                                primaryText = track.label,
-                                secondaryText = track.detail.ifBlank { "Timed text" },
-                                badgeText = track.language.uppercase(java.util.Locale.US).take(3),
-                                selected = track.isSelected,
-                                onClick = {
-                                    onSelectSubtitleTrack(track)
-                                    activeModal = PlayerSheetModal.NONE
-                                },
-                            )
-                        }
-                    }
-                }
+                )
             }
             PlayerSheetModal.QUALITY -> {
-                PlayerSelectionModal(
-                    title = "Video Quality",
-                    subtitle = telemetry.activeQualityLabel,
-                    icon = Icons.Outlined.HighQuality,
+                TranslucentSettingsOverlay(
+                    title = state.title,
+                    telemetry = telemetry,
+                    onSelectVideoQuality = { opt ->
+                        onSelectVideoQuality(opt)
+                        activeModal = PlayerSheetModal.NONE
+                    },
+                    onCyclePlaybackSpeed = onCyclePlaybackSpeed,
+                    onCycleResizeMode = onCycleResizeMode,
                     onDismiss = { activeModal = PlayerSheetModal.NONE },
-                ) {
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.heightIn(max = 250.dp),
-                    ) {
-                        item(key = "q_auto") {
-                            PlayerSelectionRow(
-                                primaryText = "Auto (Adaptive)",
-                                secondaryText = "Adjusts bitrate smoothly to your connection",
-                                badgeText = "ABR",
-                                selected = telemetry.videoQualities.none { it.isSelected },
-                                onClick = {
-                                    onSelectVideoQuality(null)
-                                    activeModal = PlayerSheetModal.NONE
-                                },
-                            )
-                        }
-                        items(telemetry.videoQualities, key = { it.id }) { track ->
-                            PlayerSelectionRow(
-                                primaryText = track.label,
-                                secondaryText = track.detail.ifBlank { "Adaptive video track" },
-                                badgeText = track.label.substringBefore(' ').take(6),
-                                selected = track.isSelected,
-                                onClick = {
-                                    onSelectVideoQuality(track)
-                                    activeModal = PlayerSheetModal.NONE
-                                },
-                            )
-                        }
-                    }
+                )
+            }
+            PlayerSheetModal.EPISODES -> {
+                TranslucentEpisodesOverlay(
+                    title = state.title,
+                    backdropUrl = state.backdropUrl,
+                    seasonNumbers = state.seasonNumbers,
+                    episodes = state.episodes,
+                    activeEpisodeId = state.activeEpisodeId,
+                    isLoadingSeason = state.isLoadingSeasonEpisodes,
+                    onLoadSeason = onLoadSeasonEpisodes,
+                    onSelectEpisode = { ep ->
+                        onSwitchEpisode(ep)
+                        activeModal = PlayerSheetModal.NONE
+                    },
+                    onDismiss = { activeModal = PlayerSheetModal.NONE },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerBottomScrubberBar(
+    telemetry: VodPlayerTelemetry,
+    state: MoviePlayerUiState,
+    onInteraction: () -> Unit,
+    onSeekTo: (Long) -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onNextEpisode: () -> Unit,
+    onToggleMute: () -> Unit,
+    onCycleResizeMode: () -> Unit,
+    onOpenModal: (PlayerSheetModal) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = modifier,
+    ) {
+        val dur = telemetry.durationMs.coerceAtLeast(1L)
+        val playerPos = telemetry.positionMs.coerceIn(0L, dur)
+        var isScrubbing by remember { mutableStateOf(false) }
+        var scrubFraction by remember { mutableFloatStateOf(0f) }
+        val sliderFraction = if (isScrubbing) {
+            scrubFraction
+        } else {
+            (playerPos.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
+        }
+        val displayPos = if (isScrubbing) {
+            (scrubFraction * dur).toLong().coerceIn(0L, dur)
+        } else {
+            playerPos
+        }
+
+        Slider(
+            value = sliderFraction,
+            onValueChange = { fraction ->
+                onInteraction()
+                isScrubbing = true
+                scrubFraction = fraction.coerceIn(0f, 1f)
+            },
+            onValueChangeFinished = {
+                if (isScrubbing) {
+                    val targetMs = (scrubFraction * dur).toLong().coerceIn(0L, dur)
+                    onSeekTo(targetMs)
+                    isScrubbing = false
                 }
+            },
+            colors = SliderDefaults.colors(
+                thumbColor = Color.White,
+                activeTrackColor = CinemaRed,
+                inactiveTrackColor = Color.White.copy(alpha = 0.24f),
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(24.dp),
+        )
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            // Bottom-Left: Mute/Speaker + Next Episode (or Play/Pause for Movies) + Timestamp
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CompactHudIconBtn(
+                    icon = if (telemetry.isMuted) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp,
+                    contentDescription = if (telemetry.isMuted) "Unmute" else "Mute",
+                    size = 32,
+                    transparentBg = true,
+                    onClick = {
+                        onInteraction()
+                        onToggleMute()
+                    },
+                )
+                val hasNextEpisode = remember(state.episodes, state.activeEpisodeId) {
+                    val idx = state.episodes.indexOfFirst { it.id == state.activeEpisodeId }
+                    idx >= 0 && idx + 1 < state.episodes.size
+                }
+                if (state.isSeriesContent && hasNextEpisode) {
+                    CompactHudIconBtn(
+                        icon = Icons.Outlined.SkipNext,
+                        contentDescription = "Next Episode",
+                        size = 32,
+                        transparentBg = true,
+                        onClick = {
+                            onInteraction()
+                            onNextEpisode()
+                        },
+                    )
+                } else {
+                    CompactHudIconBtn(
+                        icon = if (telemetry.isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                        contentDescription = if (telemetry.isPlaying) "Pause" else "Play",
+                        size = 32,
+                        transparentBg = true,
+                        onClick = {
+                            onInteraction()
+                            onTogglePlayPause()
+                        },
+                    )
+                }
+                Text(
+                    text = "${formatDurationMs(displayPos)} / ${formatDurationMs(telemetry.durationMs)}",
+                    color = Color.White.copy(alpha = 0.90f),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+
+            // Bottom-Center: Clean "Episodes" button for Series & Anime
+            if (state.isSeriesContent || state.episodes.isNotEmpty()) {
+                val epInteraction = remember { MutableInteractionSource() }
+                val epFocused by epInteraction.collectIsFocusedAsState()
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (epFocused) Color.White.copy(alpha = 0.20f) else Color.Transparent)
+                        .border(
+                            width = if (epFocused) 1.5.dp else 0.dp,
+                            color = if (epFocused) Color.White else Color.Transparent,
+                            shape = RoundedCornerShape(8.dp),
+                        )
+                        .focusable(interactionSource = epInteraction)
+                        .clickable(
+                            interactionSource = epInteraction,
+                            indication = null,
+                        ) { onOpenModal(PlayerSheetModal.EPISODES) }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.VideoLibrary,
+                        contentDescription = "Episodes",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "Episodes",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            // Bottom-Right: Sources (Cloud) + Audio + CC + Aspect + Settings (all compact icons matching Image 1)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                CompactHudIconBtn(
+                    icon = Icons.Outlined.CloudQueue,
+                    contentDescription = "Sources",
+                    size = 32,
+                    transparentBg = true,
+                    onClick = { onOpenModal(PlayerSheetModal.SOURCES) },
+                )
+                CompactHudIconBtn(
+                    icon = Icons.Outlined.Audiotrack,
+                    contentDescription = "Audio & Language",
+                    size = 32,
+                    transparentBg = true,
+                    onClick = { onOpenModal(PlayerSheetModal.AUDIO) },
+                )
+                CompactHudIconBtn(
+                    icon = Icons.Outlined.ClosedCaption,
+                    contentDescription = "Subtitles",
+                    size = 32,
+                    transparentBg = true,
+                    onClick = { onOpenModal(PlayerSheetModal.SUBTITLES) },
+                )
+                CompactHudIconBtn(
+                    icon = Icons.Outlined.AspectRatio,
+                    contentDescription = "Screen Fit (${telemetry.resizeMode.label})",
+                    size = 32,
+                    transparentBg = true,
+                    onClick = {
+                        onInteraction()
+                        onCycleResizeMode()
+                    },
+                )
+                CompactHudIconBtn(
+                    icon = Icons.Outlined.Settings,
+                    contentDescription = "Quality & Settings",
+                    size = 32,
+                    transparentBg = true,
+                    onClick = { onOpenModal(PlayerSheetModal.QUALITY) },
+                )
             }
         }
     }
@@ -1059,9 +1224,9 @@ private fun FullscreenSourcesOverlay(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xF7000000))
+                .background(Color(0xC2050608))
                 .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(horizontal = 20.dp, vertical = 16.dp),
+                .padding(horizontal = 24.dp, vertical = 18.dp),
         ) {
             val isWidePane = maxWidth >= 600.dp
             Column(
@@ -1353,13 +1518,13 @@ private fun FullscreenSourceCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(if (isPlaying) Color(0xFF12141B) else Color(0xFF0A0B0F))
+            .background(if (isPlaying) Color(0x99161820) else Color(0x660B0D12))
             .border(
                 width = if (focused || isPlaying) 1.5.dp else 1.dp,
                 color = when {
                     focused -> Color.White
-                    isPlaying -> Color.White.copy(alpha = 0.85f)
-                    else -> Color.White.copy(alpha = 0.16f)
+                    isPlaying -> Color.White.copy(alpha = 0.72f)
+                    else -> Color.White.copy(alpha = 0.14f)
                 },
                 shape = RoundedCornerShape(14.dp),
             )
@@ -1434,20 +1599,19 @@ private fun FullscreenSourceCard(
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xFF1F222D))
-                        .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(6.dp))
+                        .background(Color.White)
                         .padding(horizontal = 8.dp, vertical = 3.dp),
                 ) {
                     Text(
                         text = stream.qualityLabel,
-                        color = Color.White,
+                        color = Color.Black,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                     )
                 }
                 Text(
                     text = stream.sizeLabel.ifBlank { "${stream.latencyMs}ms" },
-                    color = Color.White.copy(alpha = 0.65f),
+                    color = Color.White.copy(alpha = 0.72f),
                     fontSize = 11.sp,
                 )
             }
@@ -1480,128 +1644,60 @@ private fun FullscreenSourceCard(
 }
 
 @Composable
-private fun PlayerSelectionModal(
-    title: String,
+private fun TranslucentPlayerOverlayShell(
+    heading: String,
     subtitle: String,
-    icon: ImageVector,
     onDismiss: () -> Unit,
-    content: @Composable () -> Unit,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
-    val closeInteraction = remember { MutableInteractionSource() }
-    val closeFocused by closeInteraction.collectIsFocusedAsState()
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Box(
-            contentAlignment = Alignment.CenterEnd,
+        Column(
+            verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier
                 .fillMaxSize()
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
+                .background(Color(0xC2050608))
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 24.dp, vertical = 18.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = heading,
+                        color = Color.White,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    if (subtitle.isNotBlank()) {
+                        Text(
+                            text = subtitle,
+                            color = Color.White.copy(alpha = 0.62f),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                SourceHeaderPill(
+                    label = "Close",
                     onClick = onDismiss,
                 )
-                .padding(horizontal = 24.dp, vertical = 20.dp),
-        ) {
-            Surface(
-                color = Color(0xF50B0C10),
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                shadowElevation = 0.dp,
-                modifier = Modifier
-                    .widthIn(min = 280.dp, max = 380.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {},
-                    ),
-            ) {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(32.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color(0xFF171923))
-                                    .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(10.dp)),
-                            ) {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = null,
-                                    tint = CinemaRed,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                            Column {
-                                Text(
-                                    text = title,
-                                    color = OttStudioPalette.TextPrimary,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                if (subtitle.isNotBlank()) {
-                                    Text(
-                                        text = subtitle,
-                                        color = OttStudioPalette.TextMuted,
-                                        fontSize = 11.sp,
-                                    )
-                                }
-                            }
-                        }
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.08f))
-                                .border(
-                                    width = if (closeFocused) 2.dp else 1.dp,
-                                    color = if (closeFocused) Color.White else Color.White.copy(alpha = 0.12f),
-                                    shape = CircleShape,
-                                )
-                                .focusable(interactionSource = closeInteraction)
-                                .clickable(
-                                    interactionSource = closeInteraction,
-                                    indication = null,
-                                    onClick = onDismiss,
-                                ),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Close,
-                                contentDescription = "Close",
-                                tint = OttStudioPalette.TextPrimary,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    }
-                    content()
-                }
             }
+            content()
         }
     }
 }
 
 @Composable
-private fun PlayerSelectionRow(
-    primaryText: String,
-    secondaryText: String,
-    badgeText: String = "",
+private fun TranslucentPillOption(
+    label: String,
+    countOrBadge: String = "",
     selected: Boolean,
     onClick: () -> Unit,
 ) {
@@ -1609,23 +1705,23 @@ private fun PlayerSelectionRow(
     val focused by interaction.collectIsFocusedAsState()
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(
                 when {
-                    selected -> Color(0xFF1A151B)
-                    focused -> Color(0xFF1C1F2A)
-                    else -> Color(0xFF13151C)
+                    selected -> Color.White
+                    focused -> Color.White.copy(alpha = 0.20f)
+                    else -> Color.White.copy(alpha = 0.10f)
                 },
             )
             .border(
-                width = if (focused) 2.dp else 1.dp,
+                width = if (focused && !selected) 1.5.dp else 1.dp,
                 color = when {
+                    selected -> Color.White
                     focused -> Color.White
-                    selected -> CinemaRed.copy(alpha = 0.85f)
-                    else -> Color.White.copy(alpha = 0.07f)
+                    else -> Color.White.copy(alpha = 0.10f)
                 },
                 shape = RoundedCornerShape(12.dp),
             )
@@ -1635,57 +1731,731 @@ private fun PlayerSelectionRow(
                 indication = null,
                 onClick = onClick,
             )
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 11.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(8.dp)
-                .clip(CircleShape)
-                .background(if (selected) CinemaRed else Color.White.copy(alpha = 0.16f)),
+        Text(
+            text = label,
+            color = if (selected) Color.Black else Color.White,
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = primaryText,
-                color = OttStudioPalette.TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (secondaryText.isNotBlank()) {
+        if (countOrBadge.isNotBlank()) {
+            Spacer(Modifier.width(8.dp))
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (selected) Color.Black.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.18f))
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+            ) {
                 Text(
-                    text = secondaryText,
-                    color = OttStudioPalette.TextMuted,
+                    text = countOrBadge,
+                    color = if (selected) Color.Black else Color.White,
                     fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    fontWeight = FontWeight.SemiBold,
                 )
             }
         }
-        if (badgeText.isNotBlank()) {
-            Text(
-                text = badgeText,
-                color = if (selected) Color.White else OttStudioPalette.TextSecondary,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
+    }
+}
+
+@Composable
+private fun TranslucentSubtitlesOverlay(
+    title: String,
+    subtitleTracks: List<VodTrackOption>,
+    onSelectSubtitleTrack: (VodTrackOption?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val groupedByLang = remember(subtitleTracks) {
+        val groups = linkedMapOf<String, MutableList<VodTrackOption>>()
+        subtitleTracks.forEach { t ->
+            val key = t.label.substringBefore(" (").ifBlank { "Other" }
+            groups.getOrPut(key) { mutableListOf() }.add(t)
+        }
+        groups
+    }
+    var selectedLang by remember(subtitleTracks) {
+        val activeLang = subtitleTracks.firstOrNull { it.isSelected }?.label?.substringBefore(" (")
+        mutableStateOf(activeLang ?: "None")
+    }
+
+    TranslucentPlayerOverlayShell(
+        heading = "Subtitles",
+        subtitle = title,
+        onDismiss = onDismiss,
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(if (selected) CinemaRed.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.07f))
-                    .border(
-                        1.dp,
-                        if (selected) CinemaRed.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.08f),
-                        RoundedCornerShape(6.dp),
+                    .widthIn(min = 170.dp, max = 220.dp)
+                    .fillMaxHeight(),
+            ) {
+                Text(
+                    text = "Languages",
+                    color = Color.White.copy(alpha = 0.70f),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item(key = "lang_none") {
+                        TranslucentPillOption(
+                            label = "None",
+                            selected = selectedLang == "None",
+                            onClick = {
+                                selectedLang = "None"
+                                onSelectSubtitleTrack(null)
+                            },
+                        )
+                    }
+                    items(groupedByLang.keys.toList(), key = { it }) { lang ->
+                        val count = groupedByLang[lang]?.size ?: 0
+                        TranslucentPillOption(
+                            label = lang,
+                            countOrBadge = count.toString(),
+                            selected = selectedLang == lang,
+                            onClick = { selectedLang = lang },
+                        )
+                    }
+                }
+            }
+
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+            ) {
+                Text(
+                    text = "Subtitles",
+                    color = Color.White.copy(alpha = 0.70f),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                val tracksForLang = groupedByLang[selectedLang].orEmpty()
+                if (selectedLang == "None" || tracksForLang.isEmpty()) {
+                    Text(
+                        text = if (subtitleTracks.isEmpty()) "No subtitles embedded in this stream" else "None",
+                        color = Color.White.copy(alpha = 0.56f),
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(top = 6.dp),
                     )
-                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                } else {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(tracksForLang, key = { it.id }) { track ->
+                            TranslucentPillOption(
+                                label = track.label,
+                                countOrBadge = track.detail.ifBlank { track.language.uppercase(java.util.Locale.US) },
+                                selected = track.isSelected,
+                                onClick = { onSelectSubtitleTrack(track) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TranslucentAudioOverlay(
+    title: String,
+    audioTracks: List<VodTrackOption>,
+    rankedStreams: List<com.snv.ottplayer.ott.model.ResolvedMediaStream>,
+    activeSourceIndex: Int,
+    onSelectAudioTrack: (VodTrackOption) -> Unit,
+    onSelectStream: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val indexedStreams = remember(rankedStreams) {
+        val list = rankedStreams.mapIndexed { idx, s -> idx to s }
+        list.filter { (_, s) -> s.languages.isNotEmpty() }.ifEmpty { list.take(6) }
+    }
+    TranslucentPlayerOverlayShell(
+        heading = "Audio & Language",
+        subtitle = title,
+        onDismiss = onDismiss,
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+            ) {
+                Text(
+                    text = "Embedded Audio",
+                    color = Color.White.copy(alpha = 0.70f),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (audioTracks.isEmpty()) {
+                    Text(
+                        text = "Default audio active · pick a language stream on the right",
+                        color = Color.White.copy(alpha = 0.56f),
+                        fontSize = 13.sp,
+                    )
+                } else {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(audioTracks, key = { it.id }) { track ->
+                            TranslucentPillOption(
+                                label = track.label,
+                                countOrBadge = track.detail.ifBlank { track.language.uppercase(java.util.Locale.US).take(3) },
+                                selected = track.isSelected,
+                                onClick = { onSelectAudioTrack(track) },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (indexedStreams.size > 1) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                ) {
+                    Text(
+                        text = "Language Streams",
+                        color = Color.White.copy(alpha = 0.70f),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(indexedStreams.take(10), key = { (idx, s) -> "aud_${idx}_${s.resolvedUrl.hashCode()}" }) { (idx, stream) ->
+                            val langLabel = stream.languages.joinToString(" / ").ifBlank { "Multi / Original" }
+                            TranslucentPillOption(
+                                label = "$langLabel · ${stream.source.providerName}",
+                                countOrBadge = stream.qualityLabel,
+                                selected = idx == activeSourceIndex,
+                                onClick = { onSelectStream(idx) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TranslucentSettingsOverlay(
+    title: String,
+    telemetry: VodPlayerTelemetry,
+    onSelectVideoQuality: (VodTrackOption?) -> Unit,
+    onCyclePlaybackSpeed: () -> Unit,
+    onCycleResizeMode: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    TranslucentPlayerOverlayShell(
+        heading = "Playback Settings",
+        subtitle = title,
+        onDismiss = onDismiss,
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+        ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight(),
+            ) {
+                Text(
+                    text = "Video Quality",
+                    color = Color.White.copy(alpha = 0.70f),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item(key = "q_auto") {
+                        TranslucentPillOption(
+                            label = "Auto (Adaptive)",
+                            countOrBadge = "ABR",
+                            selected = telemetry.videoQualities.none { it.isSelected },
+                            onClick = { onSelectVideoQuality(null) },
+                        )
+                    }
+                    items(telemetry.videoQualities, key = { it.id }) { track ->
+                        TranslucentPillOption(
+                            label = track.label,
+                            countOrBadge = track.detail,
+                            selected = track.isSelected,
+                            onClick = { onSelectVideoQuality(track) },
+                        )
+                    }
+                }
+            }
+
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .widthIn(min = 180.dp, max = 240.dp)
+                    .fillMaxHeight(),
+            ) {
+                Text(
+                    text = "Player Options",
+                    color = Color.White.copy(alpha = 0.70f),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                val speedText = if (telemetry.playbackSpeed == 1.0f || telemetry.playbackSpeed == 2.0f) {
+                    "${telemetry.playbackSpeed.toInt()}x"
+                } else {
+                    "${telemetry.playbackSpeed}x"
+                }
+                TranslucentPillOption(
+                    label = "Speed",
+                    countOrBadge = speedText,
+                    selected = false,
+                    onClick = onCyclePlaybackSpeed,
+                )
+                TranslucentPillOption(
+                    label = "Screen Fit",
+                    countOrBadge = telemetry.resizeMode.label,
+                    selected = false,
+                    onClick = onCycleResizeMode,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TranslucentEpisodesOverlay(
+    title: String,
+    backdropUrl: String,
+    seasonNumbers: List<Int>,
+    episodes: List<EpisodeItem>,
+    activeEpisodeId: String?,
+    isLoadingSeason: Boolean,
+    onLoadSeason: (Int) -> Unit,
+    onSelectEpisode: (EpisodeItem) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val seasons = remember(seasonNumbers, episodes) {
+        (seasonNumbers + episodes.map { it.season })
+            .distinct()
+            .sortedWith(compareBy { if (it == 0) Int.MAX_VALUE else it })
+    }
+    val activeSeasonDefault = remember(seasons, episodes, activeEpisodeId) {
+        episodes.firstOrNull { it.id == activeEpisodeId }?.season
+            ?: seasons.firstOrNull { it >= 1 }
+            ?: seasons.firstOrNull()
+            ?: 1
+    }
+    var selectedSeason by remember(seasons) { mutableStateOf(activeSeasonDefault) }
+    val filteredEps = remember(episodes, selectedSeason) {
+        episodes.filter { it.season == selectedSeason }.sortedBy { it.episode }
+    }
+
+    LaunchedEffect(selectedSeason) {
+        onLoadSeason(selectedSeason)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xD8050608))
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(vertical = 14.dp),
+        ) {
+            val isWidePane = maxWidth >= 680.dp
+            val sideCardPad = if (isWidePane) ((maxWidth - 360.dp) / 2f).coerceAtLeast(32.dp) else 44.dp
+            val seasonHeading = if (selectedSeason == 0) "Specials" else "Season $selectedSeason"
+
+            Column(
+                verticalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                // Top Row: "Episodes" + count on left, Season Tabs pill centered, Close X on right
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp),
+                ) {
+                    Column(modifier = Modifier.widthIn(min = 120.dp)) {
+                        Text(
+                            text = "Episodes",
+                            color = Color.White,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = if (filteredEps.isNotEmpty()) {
+                                "$seasonHeading · ${filteredEps.size} episodes"
+                            } else {
+                                title
+                            },
+                            color = Color.White.copy(alpha = 0.62f),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
+                    if (seasons.isNotEmpty()) {
+                        Surface(
+                            color = Color(0xCC161820),
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                            shadowElevation = 0.dp,
+                            modifier = Modifier.weight(1f, fill = false),
+                        ) {
+                            LazyRow(
+                                contentPadding = PaddingValues(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                items(seasons, key = { "ov_s_$it" }) { sNum ->
+                                    val selected = sNum == selectedSeason
+                                    val label = if (sNum == 0) "Specials" else "Season $sNum"
+                                    val interaction = remember { MutableInteractionSource() }
+                                    val focused by interaction.collectIsFocusedAsState()
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(if (selected) Color.White else Color.Transparent)
+                                            .border(
+                                                width = if (focused && !selected) 1.5.dp else 0.dp,
+                                                color = if (focused && !selected) Color.White else Color.Transparent,
+                                                shape = CircleShape,
+                                            )
+                                            .focusable(interactionSource = interaction)
+                                            .clickable(
+                                                interactionSource = interaction,
+                                                indication = null,
+                                            ) { selectedSeason = sNum }
+                                            .padding(horizontal = 16.dp, vertical = 7.dp),
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = if (selected) Color.Black else Color.White.copy(alpha = 0.78f),
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    val closeInteraction = remember { MutableInteractionSource() }
+                    val closeFocused by closeInteraction.collectIsFocusedAsState()
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x991A1C24))
+                            .border(
+                                width = if (closeFocused) 2.dp else 1.dp,
+                                color = if (closeFocused) Color.White else Color.White.copy(alpha = 0.14f),
+                                shape = CircleShape,
+                            )
+                            .focusable(interactionSource = closeInteraction)
+                            .clickable(
+                                interactionSource = closeInteraction,
+                                indication = null,
+                                onClick = onDismiss,
+                            ),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Close Episodes",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
+                // Middle Center Stage: Swipeable HorizontalPager of Episode Backdrop Cards + Bottom Number Tiles
+                if (isLoadingSeason && filteredEps.isEmpty()) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    ) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 3.dp,
+                            modifier = Modifier.size(34.dp),
+                        )
+                    }
+                } else if (filteredEps.isEmpty()) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "No episodes available for $seasonHeading.",
+                            color = Color.White.copy(alpha = 0.65f),
+                            fontSize = 14.sp,
+                        )
+                    }
+                } else {
+                    val initialEpIdx = remember(selectedSeason, filteredEps.size, activeEpisodeId) {
+                        filteredEps.indexOfFirst { it.id == activeEpisodeId }.coerceAtLeast(0)
+                    }
+                    val pagerState = rememberPagerState(
+                        initialPage = initialEpIdx,
+                        pageCount = { filteredEps.size },
+                    )
+                    val numbersRowState = rememberLazyListState()
+                    val scope = rememberCoroutineScope()
+
+                    LaunchedEffect(pagerState.currentPage, filteredEps.size) {
+                        if (pagerState.currentPage in filteredEps.indices) {
+                            numbersRowState.animateScrollToItem(
+                                index = (pagerState.currentPage - 3).coerceAtLeast(0),
+                            )
+                        }
+                    }
+
+                    HorizontalPager(
+                        state = pagerState,
+                        contentPadding = PaddingValues(horizontal = sideCardPad),
+                        pageSpacing = 18.dp,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    ) { pageIdx ->
+                        val ep = filteredEps[pageIdx]
+                        val isCurrentlyPlaying = ep.id == activeEpisodeId
+                        val isFocusedPage = pageIdx == pagerState.currentPage
+                        PlayerEpisodePagerCard(
+                            episode = ep,
+                            fallbackBackdrop = backdropUrl,
+                            isPlaying = isCurrentlyPlaying,
+                            isCentered = isFocusedPage,
+                            onClick = { onSelectEpisode(ep) },
+                        )
+                    }
+
+                    // Bottom Episode Number Strip (1, 2, 3... matching Reference Image 1)
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp),
+                    ) {
+                        LazyRow(
+                            state = numbersRowState,
+                            contentPadding = PaddingValues(horizontal = 24.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            itemsIndexed(filteredEps, key = { idx, ep -> "num_${selectedSeason}_${ep.episode}_$idx" }) { idx, ep ->
+                                val selected = idx == pagerState.currentPage
+                                val interaction = remember { MutableInteractionSource() }
+                                val focused by interaction.collectIsFocusedAsState()
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) Color.White else Color(0x991A1C24))
+                                        .border(
+                                            width = if (focused) 2.dp else 1.dp,
+                                            color = if (focused) Color.White else Color.White.copy(alpha = 0.12f),
+                                            shape = RoundedCornerShape(8.dp),
+                                        )
+                                        .focusable(interactionSource = interaction)
+                                        .clickable(
+                                            interactionSource = interaction,
+                                            indication = null,
+                                        ) {
+                                            scope.launch { pagerState.animateScrollToPage(idx) }
+                                        },
+                                ) {
+                                    Text(
+                                        text = ep.episode.toString(),
+                                        color = if (selected) Color.Black else Color.White.copy(alpha = 0.78f),
+                                        fontSize = 13.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerEpisodePagerCard(
+    episode: EpisodeItem,
+    fallbackBackdrop: String,
+    isPlaying: Boolean,
+    isCentered: Boolean,
+    onClick: () -> Unit,
+) {
+    val context = LocalContext.current
+    val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val artUrl = OttImageUrlHelper.optimizeBackdrop(episode.stillUrl.ifBlank { fallbackBackdrop })
+    val cardAlpha = if (isCentered) 1f else 0.42f
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 185.dp, max = 232.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xFF101218))
+            .border(
+                width = if (isCentered || focused) 2.dp else 1.dp,
+                color = if (isCentered || focused) Color.White else Color.White.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(16.dp),
+            )
+            .focusable(interactionSource = interaction)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            ),
+    ) {
+        if (artUrl.isNotBlank()) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(artUrl)
+                    .crossfade(180)
+                    .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                    .build(),
+                imageLoader = imageLoader,
+                contentDescription = episode.title,
+                contentScale = ContentScale.Crop,
+                alpha = cardAlpha,
+                modifier = Modifier.fillMaxSize(),
             )
         }
-        if (selected) {
-            Icon(
-                imageVector = Icons.Outlined.Check,
-                contentDescription = "Selected",
-                tint = CinemaRed,
-                modifier = Modifier.size(16.dp),
-            )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color(0x18000000),
+                        0.45f to Color(0x70000000),
+                        1f to Color(0xEB000000),
+                    ),
+                ),
+        )
+
+        if (isPlaying) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(14.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black),
+                )
+                Text(
+                    text = "Playing",
+                    color = Color.Black,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        Row(
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .padding(16.dp),
+        ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                val metaParts = buildList {
+                    add("E${episode.episode}")
+                    if (episode.durationMinutes > 0) add("${episode.durationMinutes}M")
+                    if (episode.airDate.isNotBlank()) add(episode.airDate.uppercase(java.util.Locale.US))
+                }
+                Text(
+                    text = metaParts.joinToString("  ·  "),
+                    color = Color.White.copy(alpha = 0.78f),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.04.em,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "${episode.episode}. ${episode.title}",
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (episode.synopsis.isNotBlank()) {
+                    Text(
+                        text = episode.synopsis,
+                        color = Color.White.copy(alpha = 0.78f),
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (isCentered) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(Color.White)
+                        .clickable(onClick = onClick),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PlayArrow,
+                        contentDescription = "Play Episode",
+                        tint = Color.Black,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
         }
     }
 }

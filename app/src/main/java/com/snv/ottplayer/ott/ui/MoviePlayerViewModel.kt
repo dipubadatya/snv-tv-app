@@ -28,6 +28,14 @@ import kotlinx.coroutines.withContext
 data class MoviePlayerUiState(
     val title: String = "",
     val subtitle: String = "",
+    val backdropUrl: String = "",
+    val logoUrl: String = "",
+    val searchingSourceLabel: String = "",
+    val isSeriesContent: Boolean = false,
+    val seasonNumbers: List<Int> = emptyList(),
+    val isLoadingSeasonEpisodes: Boolean = false,
+    val episodes: List<com.snv.ottplayer.ott.model.EpisodeItem> = emptyList(),
+    val activeEpisodeId: String? = null,
     val isResolvingSources: Boolean = false,
     val rankedStreams: List<ResolvedMediaStream> = emptyList(),
     val activeSourceIndex: Int = 0,
@@ -47,6 +55,22 @@ class MoviePlayerViewModel(
 
     companion object {
         const val MAX_AUTO_FALLBACK_ATTEMPTS = 3
+
+        private val QUALITY_NOISE_REGEX = Regex(
+            """\s*[·|]\s*(?:2160p|4k|1080p|720p|480p|360p|auto|uhd|fhd|hd|sd|web-?dl|hevc|h\.?264|x264|x265)\b.*$""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        fun compactProviderName(rawName: String): String {
+            val cleaned = QUALITY_NOISE_REGEX.replace(rawName.trim(), "").trim()
+            val parts = cleaned.split("·").map { it.trim() }.filter { it.isNotEmpty() }
+            val joined = when {
+                parts.isEmpty() -> rawName.trim()
+                parts.size >= 2 -> "${parts[0]} · ${parts[1]}"
+                else -> parts[0]
+            }
+            return if (joined.length > 26) joined.take(25).trimEnd() + "…" else joined
+        }
     }
 
     val isTvDevice: Boolean = DeviceCapabilityDetector.detect(application).isTv
@@ -108,18 +132,49 @@ class MoviePlayerViewModel(
         hasAttemptedLiveReResolve = false
         val cachedRanked = container.ottCatalogRepository.getCachedResolvedStreams(cacheKey)
         val media = container.ottCatalogRepository.findMediaByIdOrTitle(mediaId, fallbackTitle)
-        val progressEntry = container.ottWatchProgressStore.getProgressItem(mediaId, episodeId)
+        val (epSeason, epNumber) = com.snv.ottplayer.ott.data.OttWatchProgressStore.extractSeasonEpisode(episodeId)
+        val progressEntry = container.ottWatchProgressStore.getProgressItem(
+            mediaId = mediaId,
+            episodeId = episodeId,
+            tmdbId = media?.tmdbId,
+            imdbId = media?.imdbId,
+            title = media?.title ?: fallbackTitle,
+            season = epSeason,
+            episode = epNumber,
+        )
         val storedResume = if (initialResumeMs > 0L) {
             initialResumeMs
         } else {
-            progressEntry?.positionMs ?: container.ottWatchProgressStore.getResumePositionMs(mediaId, episodeId)
+            progressEntry?.positionMs ?: container.ottWatchProgressStore.getResumePositionMs(
+                mediaId = mediaId,
+                episodeId = episodeId,
+                tmdbId = media?.tmdbId,
+                imdbId = media?.imdbId,
+                title = media?.title ?: fallbackTitle,
+                season = epSeason,
+                episode = epNumber,
+            )
         }
 
         val resolvedTitle = media?.title ?: progressEntry?.title?.takeIf { it.isNotBlank() } ?: fallbackTitle
-        val resolvedSub = fallbackSubtitle.ifBlank {
-            progressEntry?.subtitle?.takeIf { it.isNotBlank() }
-                ?: listOfNotNull(media?.year?.toString(), media?.genres?.firstOrNull()).joinToString(" · ")
+        val isEpisodeContext = !episodeId.isNullOrBlank() ||
+            media?.type == MediaType.SERIES ||
+            media?.type == MediaType.ANIME ||
+            !media?.episodes.isNullOrEmpty()
+        val matchedEpisode = media?.episodes?.firstOrNull { it.id == episodeId }
+        val resolvedSub = when {
+            matchedEpisode != null -> "S${matchedEpisode.season} E${matchedEpisode.episode}  ${matchedEpisode.title}"
+            isEpisodeContext -> fallbackSubtitle.replace(" · ", "  ").ifBlank { progressEntry?.subtitle.orEmpty() }
+            else -> ""
         }
+        val resolvedBackdrop = media?.backdrop?.takeIf { it.isNotBlank() }
+            ?: progressEntry?.backdrop?.takeIf { it.isNotBlank() }
+            ?: media?.poster?.takeIf { it.isNotBlank() }
+            ?: progressEntry?.poster.orEmpty()
+        val resolvedLogo = media?.logoUrl.orEmpty()
+        val mediaEpisodes = media?.episodes?.sortedWith(compareBy({ it.season }, { it.episode })).orEmpty()
+        val seasonNums = buildSeasonList(media)
+        val isSeries = isEpisodeContext || seasonNums.isNotEmpty()
 
         val immediateSources = media?.sourcesForEpisode(episodeId).orEmpty()
             .ifEmpty { progressEntry?.fallbackSources.orEmpty() }
@@ -127,11 +182,22 @@ class MoviePlayerViewModel(
             activeRawSources = immediateSources
         }
 
+        val initialSearchHint = immediateSources.firstOrNull()?.providerName?.let {
+            "Searching ${compactProviderName(it)}"
+        } ?: "Searching sources..."
+
         if (!cachedRanked.isNullOrEmpty()) {
             playedFromCache = true
             _uiState.value = MoviePlayerUiState(
                 title = resolvedTitle,
                 subtitle = resolvedSub,
+                backdropUrl = resolvedBackdrop,
+                logoUrl = resolvedLogo,
+                searchingSourceLabel = "",
+                isSeriesContent = isSeries,
+                seasonNumbers = seasonNums,
+                episodes = mediaEpisodes,
+                activeEpisodeId = episodeId,
                 rankedStreams = cachedRanked,
                 activeSourceIndex = 0,
             )
@@ -142,29 +208,54 @@ class MoviePlayerViewModel(
         _uiState.value = MoviePlayerUiState(
             title = resolvedTitle,
             subtitle = resolvedSub,
+            backdropUrl = resolvedBackdrop,
+            logoUrl = resolvedLogo,
+            searchingSourceLabel = initialSearchHint,
+            isSeriesContent = isSeries,
+            seasonNumbers = seasonNums,
+            episodes = mediaEpisodes,
+            activeEpisodeId = episodeId,
             isResolvingSources = true,
-            statusBanner = if (immediateSources.isEmpty()) "Finding streams..." else "Fetching sources...",
+            statusBanner = null,
         )
 
         viewModelScope.launch {
             var activeMedia = media
             var activeEpisodeId = episodeId
-            val needsEpisodeHydration = activeEpisodeId.isNullOrBlank() &&
-                activeMedia != null &&
-                (activeMedia.type == MediaType.SERIES || activeMedia.type == MediaType.ANIME) &&
-                activeMedia.episodes.isEmpty()
+            val needsMetaOrLogo = activeMedia != null &&
+                activeMedia.type != MediaType.LIVE_TV &&
+                (activeMedia.logoUrl.isBlank() ||
+                    (isSeries && activeMedia.episodes.isEmpty()))
 
-            if (needsEpisodeHydration && activeMedia != null) {
-                _uiState.update { it.copy(statusBanner = "Loading episode sources...") }
+            if (needsMetaOrLogo && activeMedia != null) {
                 val enriched = container.ottCatalogRepository.enrichMediaDetailsIfNeeded(activeMedia.id)
                 if (enriched != null) {
                     activeMedia = enriched
-                    val firstEp = enriched.episodes.minWithOrNull(compareBy({ it.season }, { it.episode }))
-                    if (firstEp != null) {
-                        activeEpisodeId = firstEp.id
-                        currentEpisodeId = firstEp.id
-                        currentStreamCacheKey = MovieDetailViewModel.buildStreamCacheKey(mediaId, firstEp.id)
-                        _uiState.update { it.copy(subtitle = "S${firstEp.season} · E${firstEp.episode} · ${firstEp.title}") }
+                    val sortedEps = enriched.episodes.sortedWith(compareBy({ it.season }, { it.episode }))
+                    val selectedEp = if (activeEpisodeId.isNullOrBlank() && sortedEps.isNotEmpty()) {
+                        sortedEps.first().also { firstEp ->
+                            activeEpisodeId = firstEp.id
+                            currentEpisodeId = firstEp.id
+                            currentStreamCacheKey = MovieDetailViewModel.buildStreamCacheKey(mediaId, firstEp.id)
+                        }
+                    } else {
+                        sortedEps.firstOrNull { it.id == activeEpisodeId }
+                    }
+                    val updatedSeasons = buildSeasonList(enriched)
+                    _uiState.update { cur ->
+                        cur.copy(
+                            backdropUrl = enriched.backdrop.ifBlank { enriched.poster }.ifBlank { cur.backdropUrl },
+                            logoUrl = enriched.logoUrl.ifBlank { cur.logoUrl },
+                            isSeriesContent = cur.isSeriesContent || updatedSeasons.isNotEmpty() || sortedEps.isNotEmpty(),
+                            seasonNumbers = if (updatedSeasons.isNotEmpty()) updatedSeasons else cur.seasonNumbers,
+                            episodes = if (sortedEps.isNotEmpty()) sortedEps else cur.episodes,
+                            activeEpisodeId = activeEpisodeId ?: cur.activeEpisodeId,
+                            subtitle = if (selectedEp != null) {
+                                "S${selectedEp.season} E${selectedEp.episode}  ${selectedEp.title}"
+                            } else {
+                                cur.subtitle
+                            },
+                        )
                     }
                 }
             }
@@ -187,6 +278,7 @@ class MoviePlayerViewModel(
                 _uiState.update {
                     it.copy(
                         isResolvingSources = false,
+                        searchingSourceLabel = "",
                         statusBanner = null,
                         fatalError = "No playable sources found.",
                         errorDetails = listOf("This title has 0 configured video URLs."),
@@ -195,12 +287,15 @@ class MoviePlayerViewModel(
                 return@launch
             }
             activeRawSources = rawSources
+            val searchingText = "Searching ${compactProviderName(rawSources.first().providerName)}"
+            _uiState.update { it.copy(searchingSourceLabel = searchingText) }
             val report = resolveProgressiveWithRetry(rawSources, resumeAtMs = storedResume)
             val ranked = report.playableStreams
             if (ranked.isEmpty()) {
                 _uiState.update {
                     it.copy(
                         isResolvingSources = false,
+                        searchingSourceLabel = "",
                         statusBanner = null,
                         fatalError = "No playable stream returned.",
                         errorDetails = report.failureReasons.ifEmpty {
@@ -213,6 +308,67 @@ class MoviePlayerViewModel(
             container.ottCatalogRepository.cacheResolvedStreams(currentStreamCacheKey, ranked)
             mergeStreamsIntoStatePreservingActive(ranked, finishResolving = true)
         }
+    }
+
+    fun switchEpisode(episode: com.snv.ottplayer.ott.model.EpisodeItem) {
+        playerManager.savePositionAndRelease(preservePosition = true)
+        initializedOnce = false
+        _uiState.update {
+            it.copy(
+                rankedStreams = emptyList(),
+                activeSourceIndex = 0,
+                fatalError = null,
+                errorDetails = emptyList(),
+                statusBanner = null,
+            )
+        }
+        startOrResumePlayback(
+            mediaId = currentMediaId,
+            episodeId = episode.id,
+            fallbackTitle = _uiState.value.title,
+            fallbackSubtitle = "S${episode.season} E${episode.episode}  ${episode.title}",
+            initialResumeMs = 0L,
+        )
+    }
+
+    fun playNextEpisode(): Boolean {
+        val eps = _uiState.value.episodes
+        val curIdx = eps.indexOfFirst { it.id == _uiState.value.activeEpisodeId }
+        val nextEp = if (curIdx >= 0 && curIdx + 1 < eps.size) eps[curIdx + 1] else null
+        if (nextEp != null) {
+            switchEpisode(nextEp)
+            return true
+        }
+        return false
+    }
+
+    fun loadSeasonInPlayer(seasonNumber: Int) {
+        if (currentMediaId.isBlank()) return
+        val existing = _uiState.value.episodes.filter { it.season == seasonNumber }
+        if (existing.isNotEmpty() && existing.any { it.stillUrl.isNotBlank() || it.airDate.isNotBlank() }) {
+            return
+        }
+        _uiState.update { it.copy(isLoadingSeasonEpisodes = true) }
+        viewModelScope.launch {
+            val updated = runCatching {
+                container.ottCatalogRepository.loadSeasonEpisodesIfNeeded(currentMediaId, seasonNumber)
+            }.getOrNull()
+            val sorted = updated?.episodes?.sortedWith(compareBy({ it.season }, { it.episode }))
+            _uiState.update { cur ->
+                cur.copy(
+                    episodes = if (!sorted.isNullOrEmpty()) sorted else cur.episodes,
+                    seasonNumbers = buildSeasonList(updated).ifEmpty { cur.seasonNumbers },
+                    isLoadingSeasonEpisodes = false,
+                )
+            }
+        }
+    }
+
+    private fun buildSeasonList(media: com.snv.ottplayer.ott.model.UnifiedMedia?): List<Int> {
+        if (media == null) return emptyList()
+        return (media.seasonsMeta.map { it.seasonNumber } + media.episodes.map { it.season })
+            .distinct()
+            .sortedWith(compareBy { if (it == 0) Int.MAX_VALUE else it })
     }
 
     private suspend fun resolveProgressiveWithRetry(
@@ -511,7 +667,17 @@ class MoviePlayerViewModel(
         if (currentMediaId.isBlank() || posMs < 5_000L) return
         val snap = _uiState.value
         val media = container.ottCatalogRepository.findMediaByIdOrTitle(currentMediaId, snap.title)
-        val existingEntry = container.ottWatchProgressStore.getProgressItem(currentMediaId, currentEpisodeId)
+        val (epSeason, epNumber) = com.snv.ottplayer.ott.data.OttWatchProgressStore.extractSeasonEpisode(currentEpisodeId)
+        val existingEntry = container.ottWatchProgressStore.getProgressItem(
+            mediaId = currentMediaId,
+            episodeId = currentEpisodeId,
+            tmdbId = media?.tmdbId,
+            imdbId = media?.imdbId,
+            title = snap.title.ifBlank { media?.title.orEmpty() },
+            season = epSeason,
+            episode = epNumber,
+        )
+        val resolvedEp = media?.episodes?.firstOrNull { it.id == currentEpisodeId }
         val persistedSources = (media?.sourcesForEpisode(currentEpisodeId).orEmpty()
             .ifEmpty { activeRawSources }
             .ifEmpty { existingEntry?.fallbackSources.orEmpty() })
@@ -521,6 +687,8 @@ class MoviePlayerViewModel(
             VodWatchProgressItem(
                 mediaId = currentMediaId,
                 episodeId = currentEpisodeId,
+                season = resolvedEp?.season ?: epSeason.takeIf { it > 0 } ?: existingEntry?.season ?: 0,
+                episode = resolvedEp?.episode ?: epNumber.takeIf { it > 0 } ?: existingEntry?.episode ?: 0,
                 title = snap.title.ifBlank { media?.title.orEmpty() },
                 subtitle = snap.subtitle,
                 backdrop = media?.backdrop?.takeIf { it.isNotBlank() } ?: existingEntry?.backdrop.orEmpty(),
