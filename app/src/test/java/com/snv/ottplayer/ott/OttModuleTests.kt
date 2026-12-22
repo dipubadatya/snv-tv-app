@@ -9,6 +9,7 @@ import com.snv.ottplayer.ott.model.MediaSource
 import com.snv.ottplayer.ott.model.MediaType
 import com.snv.ottplayer.ott.model.OttRepositorySpec
 import com.snv.ottplayer.ott.model.ResolvedMediaStream
+import com.snv.ottplayer.ott.model.SeasonMeta
 import com.snv.ottplayer.ott.model.StreamFormat
 import com.snv.ottplayer.ott.model.UnifiedMedia
 import com.snv.ottplayer.ott.resolver.NuvioStreamResolver
@@ -1096,5 +1097,270 @@ class OttModuleTests {
         val merged = DeduplicationMerger.merge(listOf(a, b))
         assertEquals(1, merged.size)
         assertEquals(setOf("popular_movies", "south_indian", "scifi_movies"), merged.first().collections.toSet())
+    }
+
+    @Test
+    fun tmdbSeasonEpisodeMergePreservesSourcesAndFormatsAirDate() {
+        val tmdb = com.snv.ottplayer.ott.data.TmdbClient(OkHttpClient()) {
+            com.snv.ottplayer.ott.data.TmdbCredentials(apiKey = "test", readToken = "")
+        }
+        assertEquals("July 14, 2025", tmdb.formatAirDate("2025-07-14"))
+
+        val existing = listOf(
+            EpisodeItem(
+                id = "stremio_1_1",
+                season = 1,
+                episode = 1,
+                title = "Episode 1",
+                sources = mutableListOf(MediaSource("Cinemeta", "https://cdn.example/s1e1.json")),
+            ),
+        )
+        val tmdbSeason = listOf(
+            EpisodeItem(
+                id = "tmdb_1_s1_e1",
+                season = 1,
+                episode = 1,
+                title = "A Beating Heart...",
+                synopsis = "Dexter Morgan awakens from a ten-week coma.",
+                stillUrl = "https://image.tmdb.org/t/p/w500/still.jpg",
+                durationMinutes = 52,
+                airDate = "July 14, 2025",
+            ),
+        )
+        val merged = tmdb.mergeSeasonEpisodesWithExisting(existing, tmdbSeason, seasonNumber = 1)
+        assertEquals(1, merged.size)
+        assertEquals("A Beating Heart...", merged.first().title)
+        assertEquals("July 14, 2025", merged.first().airDate)
+        assertEquals(52, merged.first().durationMinutes)
+        assertEquals("https://cdn.example/s1e1.json", merged.first().sources.first().playUrl)
+    }
+
+    @Test
+    fun deduplicationPreservesSeasonsMetaOrderWithSpecialsLast() {
+        val a = UnifiedMedia(
+            id = "tmdb_500",
+            title = "Dexter: Resurrection",
+            type = MediaType.SERIES,
+            tmdbId = "500",
+            seasonsMeta = listOf(
+                SeasonMeta(seasonNumber = 0, name = "Specials", episodeCount = 2),
+                SeasonMeta(seasonNumber = 2, name = "Season 2", episodeCount = 10),
+            ),
+        )
+        val b = UnifiedMedia(
+            id = "imdb_500",
+            title = "Dexter: Resurrection",
+            type = MediaType.SERIES,
+            tmdbId = "500",
+            seasonsMeta = listOf(
+                SeasonMeta(seasonNumber = 1, name = "Season 1", episodeCount = 10),
+            ),
+        )
+        val merged = DeduplicationMerger.merge(listOf(a, b))
+        assertEquals(1, merged.size)
+        assertEquals(listOf(1, 2, 0), merged.first().seasonsMeta.map { it.seasonNumber })
+    }
+
+    @Test
+    fun providerCatalogFetchDegradesSafelyWhenTmdbUnconfigured() = runBlocking {
+        val tmdb = com.snv.ottplayer.ott.data.TmdbClient(OkHttpClient()) {
+            com.snv.ottplayer.ott.data.TmdbCredentials(apiKey = "", readToken = "")
+        }
+        val res = tmdb.fetchProviderCatalogPage(
+            providerKey = com.snv.ottplayer.ott.data.OttCollections.PROV_CRUNCHYROLL,
+            mediaKind = "movie",
+            sortKey = "popular",
+            page = 1,
+        )
+        assertTrue(res.items.isEmpty())
+        assertEquals(1, res.totalPages)
+    }
+
+    @Test
+    fun continueWatchingCapsAtTenAndMarksCompletedWhenFinished() {
+        var queue = emptyList<com.snv.ottplayer.ott.model.VodWatchProgressItem>()
+        for (i in 1..12) {
+            val (nextQueue, completed) = com.snv.ottplayer.ott.data.OttWatchProgressStore.applyProgressToQueue(
+                current = queue,
+                item = com.snv.ottplayer.ott.model.VodWatchProgressItem(
+                    mediaId = "m_$i",
+                    title = "Movie $i",
+                    positionMs = 600_000L,
+                    durationMs = 3_600_000L,
+                ),
+            )
+            assertFalse(completed)
+            queue = nextQueue
+        }
+        assertEquals(10, queue.size)
+        assertEquals("m_12", queue.first().mediaId)
+        assertEquals("m_3", queue.last().mediaId)
+        assertFalse(queue.any { it.mediaId == "m_1" || it.mediaId == "m_2" })
+
+        val (afterFinish, finished) = com.snv.ottplayer.ott.data.OttWatchProgressStore.applyProgressToQueue(
+            current = queue,
+            item = com.snv.ottplayer.ott.model.VodWatchProgressItem(
+                mediaId = "m_12",
+                title = "Movie 12",
+                positionMs = 3_350_000L,
+                durationMs = 3_600_000L,
+            ),
+        )
+        assertTrue(finished)
+        assertEquals(9, afterFinish.size)
+        assertFalse(afterFinish.any { it.mediaId == "m_12" })
+    }
+
+    @Test
+    fun searchMatcherRejectsShortSubstringNoiseAndPrioritizesTmdbHits() {
+        val items = listOf(
+            UnifiedMedia(
+                id = "noise_substring",
+                title = "Chameleon",
+                poster = "https://img.example/cham.jpg",
+                type = MediaType.MOVIE,
+                rating = 8.0,
+                voteCount = 500,
+            ),
+            UnifiedMedia(
+                id = "no_poster_junk",
+                title = "Leo",
+                poster = "",
+                type = MediaType.MOVIE,
+                rating = 0.0,
+                voteCount = 0,
+            ),
+            UnifiedMedia(
+                id = "tmdb_leo",
+                title = "Leo",
+                year = 2023,
+                tmdbId = "949229",
+                poster = "https://image.tmdb.org/t/p/w500/leo.jpg",
+                type = MediaType.MOVIE,
+                rating = 7.6,
+                voteCount = 850,
+            ),
+        )
+        val ranked = com.snv.ottplayer.ott.data.OttSearchMatcher.filterAndSort(items, "leo")
+        assertFalse(ranked.any { it.id == "noise_substring" })
+        assertEquals("tmdb_leo", ranked.first().id)
+    }
+
+    @Test
+    fun playerSelectsHindiTrackOverEnglishEvenWhenLanguageCodeIsUnd() {
+        val tracks = listOf(
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.Companion.AudioTrackCandidate(
+                groupIndex = 0,
+                trackIndex = 0,
+                language = "und",
+                label = "English Track 1",
+                channelCount = 2,
+                isSelected = true,
+            ),
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.Companion.AudioTrackCandidate(
+                groupIndex = 0,
+                trackIndex = 1,
+                language = "und",
+                label = "Hindi [Org]",
+                channelCount = 2,
+                isSelected = false,
+            ),
+        )
+        val picked = com.snv.ottplayer.ott.player.OttVodPlayerManager.pickPreferredAudioCandidate(tracks)
+        assertNotNull(picked)
+        assertEquals(1, picked!!.trackIndex)
+
+        val fallbackEnglish = listOf(
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.Companion.AudioTrackCandidate(0, 0, "jpn", "Japanese", 2, true),
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.Companion.AudioTrackCandidate(0, 1, "eng", "English", 2, false),
+        )
+        assertEquals(1, com.snv.ottplayer.ott.player.OttVodPlayerManager.pickPreferredAudioCandidate(fallbackEnglish)!!.trackIndex)
+    }
+
+    @Test
+    fun resumeIdentityMatchesByTmdbAndEpisodeEvenAcrossDifferentCatalogIdsOrUrls() {
+        val saved = com.snv.ottplayer.ott.model.VodWatchProgressItem(
+            mediaId = "cinemeta_tt0903747",
+            episodeId = "tt0903747:2:5",
+            season = 2,
+            episode = 5,
+            title = "Breaking Bad",
+            tmdbId = "1396",
+            imdbId = "tt0903747",
+            positionMs = 1_240_000L,
+            durationMs = 2_800_000L,
+        )
+        assertTrue(
+            com.snv.ottplayer.ott.data.OttWatchProgressStore.matchesEntryIdentity(
+                entry = saved,
+                mediaId = "tmdb_1396",
+                tmdbId = "1396",
+                imdbId = null,
+                title = "Breaking Bad",
+                episodeId = "tmdb_1396_s2_e5",
+                season = 2,
+                episode = 5,
+            ),
+        )
+        assertFalse(
+            com.snv.ottplayer.ott.data.OttWatchProgressStore.matchesEntryIdentity(
+                entry = saved,
+                mediaId = "tmdb_1396",
+                tmdbId = "1396",
+                episodeId = "tmdb_1396_s2_e6",
+                season = 2,
+                episode = 6,
+            ),
+        )
+    }
+
+    @Test
+    fun sourceResolverBlocksTorrentsAndPrioritizesHindiVipCdnStreams() {
+        assertTrue(SourceResolver.isP2pOrBlockedUrl("magnet:?xt=urn:btih:ABCDEF12345"))
+        assertTrue(SourceResolver.isP2pOrBlockedUrl("https://files.example/movie.torrent"))
+        assertFalse(SourceResolver.isP2pOrBlockedUrl("https://pengu.cdn.example/video.m3u8"))
+
+        val resolver = SourceResolver(OkHttpClient())
+        val payload = """
+            {
+              "streams": [
+                {
+                  "name": "Magnet P2P",
+                  "url": "magnet:?xt=urn:btih:999999"
+                },
+                {
+                  "name": "Standard English · 1080p",
+                  "description": "Movie.2026.1080p.English.mp4",
+                  "url": "https://mirror.example/eng_1080p.mp4"
+                },
+                {
+                  "name": "Pengu VIP · Hindi 1080p",
+                  "description": "Movie.2026.1080p.Dual.Audio.Hindi.HLS.m3u8",
+                  "url": "https://pengu.vip.example/hindi_1080p.m3u8"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = resolver.extractCandidateStreamsFromPayload(
+            body = payload,
+            baseSource = MediaSource("Addon", "https://addon.example/stream/movie/1.json"),
+        )
+        assertEquals(2, parsed.size)
+        assertTrue(parsed.none { it.resolvedUrl.startsWith("magnet:") })
+        assertEquals("https://pengu.vip.example/hindi_1080p.m3u8", parsed.first().resolvedUrl)
+    }
+
+    @Test
+    fun compactProviderNameStripsResolutionAndTruncatesCleanly() {
+        assertEquals(
+            "CinemaOS · HdHub",
+            com.snv.ottplayer.ott.ui.MoviePlayerViewModel.compactProviderName("CinemaOS · HdHub · 1080p"),
+        )
+        assertEquals(
+            "HDHub · PixelDrain",
+            com.snv.ottplayer.ott.ui.MoviePlayerViewModel.compactProviderName("HDHub · PixelDrain · HEVC · 2160p"),
+        )
+        val longName = com.snv.ottplayer.ott.ui.MoviePlayerViewModel.compactProviderName("SuperLongProviderNetwork · UltraFastStreamNode")
+        assertTrue(longName.length <= 26)
     }
 }
