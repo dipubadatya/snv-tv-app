@@ -41,7 +41,17 @@ data class EpisodeItem(
     val synopsis: String = "",
     val stillUrl: String = "",
     val durationMinutes: Int = 0,
+    val airDate: String = "",
     val sources: MutableList<MediaSource> = mutableListOf(),
+)
+
+@Serializable
+data class SeasonMeta(
+    val seasonNumber: Int,
+    val name: String = "",
+    val posterUrl: String = "",
+    val episodeCount: Int = 0,
+    val airDate: String = "",
 )
 
 @Serializable
@@ -80,6 +90,7 @@ data class UnifiedMedia(
     val originalLanguage: String = "",
     val releaseStatus: String = "",
     val relatedIds: List<String> = emptyList(),
+    val seasonsMeta: List<SeasonMeta> = emptyList(),
     val episodes: MutableList<EpisodeItem> = mutableListOf(),
     val isTrending: Boolean = false,
     val runtimeMinutes: Int = 0,
@@ -142,6 +153,8 @@ data class ResolvedMediaStream(
 data class VodWatchProgressItem(
     val mediaId: String,
     val episodeId: String? = null,
+    val season: Int = 0,
+    val episode: Int = 0,
     val title: String,
     val subtitle: String = "",
     val backdrop: String = "",
@@ -167,6 +180,14 @@ data class VodWatchProgressItem(
             return if (hours > 0L) "${hours}h ${mins}m left" else "${mins}m left"
         }
 }
+
+@Serializable
+data class UserWatchlist(
+    val id: String,
+    val name: String,
+    val mediaIds: List<String> = emptyList(),
+    val createdAtMs: Long = 0L,
+)
 
 enum class VodTrackKind {
     AUDIO,

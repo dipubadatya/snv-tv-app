@@ -5,6 +5,7 @@ import com.snv.ottplayer.ott.dedup.DeduplicationMerger
 import com.snv.ottplayer.ott.model.CastMember
 import com.snv.ottplayer.ott.model.EpisodeItem
 import com.snv.ottplayer.ott.model.MediaType
+import com.snv.ottplayer.ott.model.SeasonMeta
 import com.snv.ottplayer.ott.model.UnifiedMedia
 import com.snv.ottplayer.ott.resolver.SourceResolver
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +48,12 @@ object OttCollections {
     const val PROV_SONYLIV = "prov_sonyliv"
     const val PROV_CRUNCHYROLL = "prov_crunchyroll"
 }
+
+data class TmdbProviderCatalogResult(
+    val items: List<UnifiedMedia>,
+    val totalPages: Int,
+    val effectiveRegion: String,
+)
 
 data class TmdbCredentials(
     val apiKey: String = BuildConfig.TMDB_API_KEY,
@@ -121,6 +128,8 @@ class TmdbClient(
     private val logoCache = ConcurrentHashMap<String, String>() // "movie:123" -> logoUrl
     private val enrichedDetailCache = ConcurrentHashMap<String, UnifiedMedia>()
     private val recommendationsCache = ConcurrentHashMap<String, List<UnifiedMedia>>()
+    private val seasonEpisodesCache = ConcurrentHashMap<String, List<EpisodeItem>>() // "tmdbId:season" -> episodes
+    private val providerPageCache = ConcurrentHashMap<String, TmdbProviderCatalogResult>()
 
     fun getCachedRecommendations(mediaId: String): List<UnifiedMedia> = recommendationsCache[mediaId].orEmpty()
 
@@ -233,8 +242,9 @@ class TmdbClient(
 
     suspend fun fetchStreamingProviderLogos(): Map<String, String> = withContext(Dispatchers.IO) {
         if (!isEnabled()) return@withContext emptyMap()
-        val movieProviders = getJson("$API_BASE/watch/providers/movie?language=en-US&watch_region=IN")
-        val tvProviders = getJson("$API_BASE/watch/providers/tv?language=en-US&watch_region=IN")
+        val movieIn = getJson("$API_BASE/watch/providers/movie?language=en-US&watch_region=IN")
+        val tvIn = getJson("$API_BASE/watch/providers/tv?language=en-US&watch_region=IN")
+        val movieUs = getJson("$API_BASE/watch/providers/movie?language=en-US&watch_region=US")
         val idToKey = mapOf(
             8 to OttCollections.PROV_NETFLIX,
             119 to OttCollections.PROV_PRIME,
@@ -246,7 +256,7 @@ class TmdbClient(
             283 to OttCollections.PROV_CRUNCHYROLL,
         )
         val out = LinkedHashMap<String, String>()
-        listOfNotNull(movieProviders, tvProviders).forEach { json ->
+        listOfNotNull(movieIn, tvIn, movieUs).forEach { json ->
             val results = json.optJSONArray("results") ?: return@forEach
             for (i in 0 until results.length()) {
                 val obj = results.optJSONObject(i) ?: continue
@@ -259,6 +269,74 @@ class TmdbClient(
             }
         }
         out
+    }
+
+    /**
+     * Fetches full paginated TMDB platform catalog for Netflix / Prime Video / JioHotstar /
+     * Apple TV+ / SonyLIV / Crunchyroll, filtered strictly by Movies or Series and sorted by
+     * Popular, Top rated, or Newest. Automatically falls back from IN <-> US when a region's catalog is empty.
+     */
+    suspend fun fetchProviderCatalogPage(
+        providerKey: String,
+        mediaKind: String,
+        sortKey: String,
+        page: Int,
+    ): TmdbProviderCatalogResult = withContext(Dispatchers.IO) {
+        if (!isEnabled()) return@withContext TmdbProviderCatalogResult(emptyList(), 1, "IN")
+        val cacheKey = "$providerKey|$mediaKind|$sortKey|$page"
+        providerPageCache[cacheKey]?.let { return@withContext it }
+
+        val (providerIds, primaryRegion, fallbackRegion) = when (providerKey) {
+            OttCollections.PROV_NETFLIX -> Triple("8", "IN", "US")
+            OttCollections.PROV_PRIME -> Triple("119", "IN", "US")
+            OttCollections.PROV_HOTSTAR -> Triple("122|337|2336", "IN", "US")
+            OttCollections.PROV_APPLE_TV -> Triple("350|2", "US", "IN")
+            OttCollections.PROV_SONYLIV -> Triple("237", "IN", "US")
+            OttCollections.PROV_CRUNCHYROLL -> Triple("283", "US", "IN")
+            else -> Triple("8", "IN", "US")
+        }
+
+        val todayStr = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(java.util.Date())
+        val sortParams = when (sortKey) {
+            "top_rated" -> "sort_by=vote_average.desc&vote_count.gte=80"
+            "newest" -> if (mediaKind == "tv") {
+                "sort_by=first_air_date.desc&first_air_date.lte=$todayStr&vote_count.gte=5"
+            } else {
+                "sort_by=primary_release_date.desc&primary_release_date.lte=$todayStr&vote_count.gte=5"
+            }
+            else -> "sort_by=popularity.desc"
+        }
+
+        suspend fun queryRegion(region: String): TmdbProviderCatalogResult {
+            val url = "$API_BASE/discover/$mediaKind?$sortParams&with_watch_providers=$providerIds&watch_region=$region&include_adult=false&language=en-US&page=$page"
+            val json = getJson(url) ?: return TmdbProviderCatalogResult(emptyList(), 1, region)
+            val totalPages = json.optInt("total_pages", 1).coerceAtLeast(1)
+            val arr = json.optJSONArray("results") ?: return TmdbProviderCatalogResult(emptyList(), totalPages, region)
+            val parsed = buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    parseTmdbListItem(
+                        obj = obj,
+                        tmdbMediaType = mediaKind,
+                        isTrending = sortKey == "popular" && page == 1,
+                        collectionTags = listOf(providerKey),
+                    )?.let(::add)
+                }
+            }
+            return TmdbProviderCatalogResult(parsed, totalPages, region)
+        }
+
+        val firstTry = queryRegion(primaryRegion)
+        val finalResult = if (firstTry.items.isEmpty() && page == 1) {
+            val alt = queryRegion(fallbackRegion)
+            if (alt.items.isNotEmpty()) alt else firstTry
+        } else {
+            firstTry
+        }
+        if (finalResult.items.isNotEmpty()) {
+            providerPageCache[cacheKey] = finalResult
+        }
+        finalResult
     }
 
     suspend fun searchMulti(query: String, limit: Int = 20): List<UnifiedMedia> = withContext(Dispatchers.IO) {
@@ -543,8 +621,45 @@ class TmdbClient(
             recommendationsCache[media.id] = recommendedItems
         }
 
-        val mergedEpisodes = if (tmdbKind == "tv" && media.episodes.isNotEmpty()) {
-            withTimeoutOrNull(3_200L) { enrichTvEpisodeStills(tmdbId, media.episodes) } ?: media.episodes
+        val parsedSeasonsMeta = if (tmdbKind == "tv") {
+            buildList {
+                detail.optJSONArray("seasons")?.let { sArr ->
+                    for (i in 0 until sArr.length()) {
+                        val sObj = sArr.optJSONObject(i) ?: continue
+                        val sNum = sObj.optInt("season_number", -1)
+                        if (sNum < 0) continue
+                        val epCount = sObj.optInt("episode_count", 0)
+                        if (epCount <= 0 && media.episodes.none { it.season == sNum }) continue
+                        val sPoster = sObj.optString("poster_path", "").trim()
+                        val sName = sObj.optString("name", "").trim().ifBlank {
+                            if (sNum == 0) "Specials" else "Season $sNum"
+                        }
+                        add(
+                            SeasonMeta(
+                                seasonNumber = sNum,
+                                name = sName,
+                                posterUrl = if (sPoster.startsWith("/")) "$IMG_POSTER_HD$sPoster" else hdPoster,
+                                episodeCount = epCount,
+                                airDate = formatAirDate(sObj.optString("air_date", "")),
+                            ),
+                        )
+                    }
+                }
+            }.sortedWith(compareBy<SeasonMeta> { if (it.seasonNumber == 0) Int.MAX_VALUE else it.seasonNumber })
+        } else {
+            media.seasonsMeta
+        }
+
+        val mergedEpisodes = if (tmdbKind == "tv") {
+            val initialSeason = parsedSeasonsMeta.firstOrNull { it.seasonNumber >= 1 }?.seasonNumber
+                ?: parsedSeasonsMeta.firstOrNull()?.seasonNumber
+                ?: media.episodes.map { it.season }.distinct().minOrNull()
+            if (initialSeason != null) {
+                val tmdbSeasonEps = withTimeoutOrNull(3_600L) { fetchSeasonEpisodes(tmdbId, initialSeason) }.orEmpty()
+                mergeSeasonEpisodesWithExisting(media.episodes, tmdbSeasonEps, initialSeason)
+            } else {
+                media.episodes
+            }
         } else {
             media.episodes
         }
@@ -569,6 +684,7 @@ class TmdbClient(
             originalLanguage = originalLanguage,
             releaseStatus = releaseStatus,
             relatedIds = recommendedItems.map { it.id }.ifEmpty { media.relatedIds },
+            seasonsMeta = parsedSeasonsMeta.ifEmpty { media.seasonsMeta },
             logoUrl = logoUrl,
             cast = castList.map { it.name }.ifEmpty { media.cast },
             castMembers = castList,
@@ -578,52 +694,87 @@ class TmdbClient(
         }
     }
 
-    private suspend fun enrichTvEpisodeStills(
-        tmdbId: String,
-        existingEpisodes: List<EpisodeItem>,
-    ): MutableList<EpisodeItem> = coroutineScope {
-        val seasonsToFetch = existingEpisodes
-            .map { it.season }
-            .distinct()
-            .sorted()
-            .take(3)
-        if (seasonsToFetch.isEmpty()) return@coroutineScope existingEpisodes.toMutableList()
-
-        val seasonMaps = seasonsToFetch.map { sNum ->
-            async {
-                val json = withTimeoutOrNull(4_000L) {
-                    getJson("$API_BASE/tv/$tmdbId/season/$sNum?language=en-US")
-                } ?: return@async sNum to emptyMap<Int, JSONObject>()
-                val epMap = HashMap<Int, JSONObject>()
-                json.optJSONArray("episodes")?.let { arr ->
-                    for (i in 0 until arr.length()) {
-                        val eo = arr.optJSONObject(i) ?: continue
-                        val epNum = eo.optInt("episode_number", 0)
-                        if (epNum > 0) epMap[epNum] = eo
-                    }
-                }
-                sNum to epMap
-            }
-        }.awaitAll().toMap()
-
-        existingEpisodes.map { ep ->
-            val tmdbEp = seasonMaps[ep.season]?.get(ep.episode)
-            if (tmdbEp == null) {
-                ep
-            } else {
-                val stillPath = tmdbEp.optString("still_path", "").trim()
-                val hdStill = if (stillPath.startsWith("/")) "$IMG_STILL$stillPath" else ep.stillUrl
-                val epTitle = tmdbEp.optString("name", "").trim().ifBlank { ep.title }
-                val epOverview = tmdbEp.optString("overview", "").trim().ifBlank { ep.synopsis }
-                val epRuntime = tmdbEp.optInt("runtime", 0).takeIf { it > 0 } ?: ep.durationMinutes
-                ep.copy(
-                    title = epTitle,
-                    synopsis = epOverview,
-                    stillUrl = hdStill,
-                    durationMinutes = epRuntime,
+    /**
+     * Fetches and caches a single TMDB TV season (`GET /tv/{id}/season/{season}`) on demand so
+     * multi-season or 1000+ episode series load fast without blocking initial UI or leaking RAM.
+     */
+    suspend fun fetchSeasonEpisodes(tmdbId: String, seasonNumber: Int): List<EpisodeItem> = withContext(Dispatchers.IO) {
+        if (!isEnabled()) return@withContext emptyList()
+        val cacheKey = "$tmdbId:$seasonNumber"
+        seasonEpisodesCache[cacheKey]?.let { cached ->
+            if (cached.isNotEmpty()) return@withContext cached
+        }
+        val json = getJson("$API_BASE/tv/$tmdbId/season/$seasonNumber?language=en-US") ?: return@withContext emptyList()
+        val arr = json.optJSONArray("episodes") ?: return@withContext emptyList()
+        val parsed = buildList {
+            for (i in 0 until arr.length()) {
+                val eo = arr.optJSONObject(i) ?: continue
+                val epNum = eo.optInt("episode_number", 0)
+                if (epNum <= 0) continue
+                val stillPath = eo.optString("still_path", "").trim()
+                val hdStill = if (stillPath.startsWith("/")) "$IMG_STILL$stillPath" else ""
+                val epTitle = eo.optString("name", "").trim().ifBlank { "Episode $epNum" }
+                val epOverview = eo.optString("overview", "").trim()
+                val epRuntime = eo.optInt("runtime", 0).coerceAtLeast(0)
+                val airDate = formatAirDate(eo.optString("air_date", ""))
+                add(
+                    EpisodeItem(
+                        id = "tmdb_${tmdbId}_s${seasonNumber}_e$epNum",
+                        season = seasonNumber,
+                        episode = epNum,
+                        title = epTitle,
+                        synopsis = epOverview,
+                        stillUrl = hdStill,
+                        durationMinutes = epRuntime,
+                        airDate = airDate,
+                    ),
                 )
             }
-        }.toMutableList()
+        }
+        if (parsed.isNotEmpty()) {
+            seasonEpisodesCache[cacheKey] = parsed
+        }
+        parsed
+    }
+
+    internal fun mergeSeasonEpisodesWithExisting(
+        existingEpisodes: List<EpisodeItem>,
+        tmdbSeasonEps: List<EpisodeItem>,
+        seasonNumber: Int,
+    ): MutableList<EpisodeItem> {
+        if (tmdbSeasonEps.isEmpty()) return existingEpisodes.toMutableList()
+        val existingForSeason = existingEpisodes
+            .filter { it.season == seasonNumber }
+            .associateBy { it.episode }
+        val otherSeasons = existingEpisodes.filter { it.season != seasonNumber }
+        val enrichedSeason = tmdbSeasonEps.map { tmdbEp ->
+            val old = existingForSeason[tmdbEp.episode]
+            if (old == null) {
+                tmdbEp
+            } else {
+                old.copy(
+                    title = tmdbEp.title.ifBlank { old.title },
+                    synopsis = tmdbEp.synopsis.ifBlank { old.synopsis },
+                    stillUrl = tmdbEp.stillUrl.ifBlank { old.stillUrl },
+                    durationMinutes = if (tmdbEp.durationMinutes > 0) tmdbEp.durationMinutes else old.durationMinutes,
+                    airDate = tmdbEp.airDate.ifBlank { old.airDate },
+                )
+            }
+        }
+        val extraLocalOnly = existingForSeason.values.filter { old -> tmdbSeasonEps.none { it.episode == old.episode } }
+        return (otherSeasons + enrichedSeason + extraLocalOnly)
+            .sortedWith(compareBy<EpisodeItem>({ it.season }, { it.episode }))
+            .toMutableList()
+    }
+
+    internal fun formatAirDate(raw: String): String {
+        val clean = raw.trim()
+        if (clean.length < 10) return clean
+        return runCatching {
+            val parser = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            val date = parser.parse(clean.take(10)) ?: return clean
+            java.text.SimpleDateFormat("MMMM d, yyyy", Locale.US).format(date)
+        }.getOrDefault(clean)
     }
 
     internal fun parseTmdbListItem(

@@ -3,6 +3,7 @@ package com.snv.ottplayer.ott.dedup
 import com.snv.ottplayer.ott.model.EpisodeItem
 import com.snv.ottplayer.ott.model.MediaSource
 import com.snv.ottplayer.ott.model.MediaType
+import com.snv.ottplayer.ott.model.SeasonMeta
 import com.snv.ottplayer.ott.model.UnifiedMedia
 import java.util.Locale
 
@@ -265,6 +266,7 @@ object DeduplicationMerger {
             originalLanguage = primary.originalLanguage.ifBlank { secondary.originalLanguage },
             releaseStatus = primary.releaseStatus.ifBlank { secondary.releaseStatus },
             relatedIds = (primary.relatedIds + secondary.relatedIds).distinct(),
+            seasonsMeta = mergeSeasonsMeta(primary.seasonsMeta, secondary.seasonsMeta),
             isTrending = primary.isTrending || secondary.isTrending,
             runtimeMinutes = if (primary.runtimeMinutes > 0) primary.runtimeMinutes else secondary.runtimeMinutes,
             voteCount = listOfNotNull(primary.voteCount, secondary.voteCount).maxOrNull(),
@@ -311,6 +313,7 @@ object DeduplicationMerger {
                     synopsis = if (existing.synopsis.length >= ep.synopsis.length) existing.synopsis else ep.synopsis,
                     stillUrl = existing.stillUrl.ifBlank { ep.stillUrl },
                     durationMinutes = if (existing.durationMinutes > 0) existing.durationMinutes else ep.durationMinutes,
+                    airDate = existing.airDate.ifBlank { ep.airDate },
                     sources = deduplicateAndSortSources(existing.sources + ep.sources).toMutableList(),
                 )
             }
@@ -318,6 +321,28 @@ object DeduplicationMerger {
         return byKey.values
             .sortedWith(compareBy<EpisodeItem>({ it.season }, { it.episode }))
             .toMutableList()
+    }
+
+    private fun mergeSeasonsMeta(
+        primary: List<SeasonMeta>,
+        secondary: List<SeasonMeta>,
+    ): List<SeasonMeta> {
+        if (primary.isEmpty() && secondary.isEmpty()) return emptyList()
+        val byNum = LinkedHashMap<Int, SeasonMeta>()
+        (primary + secondary).forEach { s ->
+            val prev = byNum[s.seasonNumber]
+            byNum[s.seasonNumber] = if (prev == null) {
+                s
+            } else {
+                prev.copy(
+                    name = prev.name.ifBlank { s.name },
+                    posterUrl = prev.posterUrl.ifBlank { s.posterUrl },
+                    episodeCount = maxOf(prev.episodeCount, s.episodeCount),
+                    airDate = prev.airDate.ifBlank { s.airDate },
+                )
+            }
+        }
+        return byNum.values.sortedWith(compareBy<SeasonMeta> { if (it.seasonNumber == 0) Int.MAX_VALUE else it.seasonNumber })
     }
 
     private fun buildStableId(
