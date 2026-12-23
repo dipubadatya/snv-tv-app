@@ -7,6 +7,9 @@ import com.snv.ottplayer.ott.model.EpisodeItem
 import com.snv.ottplayer.ott.model.MediaType
 import com.snv.ottplayer.ott.model.SeasonMeta
 import com.snv.ottplayer.ott.model.UnifiedMedia
+import com.snv.ottplayer.ott.resolver.ContentIdSource
+import com.snv.ottplayer.ott.resolver.IdResolver
+import com.snv.ottplayer.ott.resolver.ResolvedContentKind
 import com.snv.ottplayer.ott.resolver.SourceResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -32,6 +35,8 @@ object OttCollections {
     const val NEW_SERIES_2026 = "new_series_2026"
     const val BOLLYWOOD_HINDI = "bollywood_hindi"
     const val SOUTH_INDIAN = "south_indian"
+    const val INDIAN_TV_SHOWS = "indian_tv_shows"
+    const val INDIAN_KIDS_CARTOONS = "indian_kids_cartoons"
     const val TOP_DRAMAS = "top_dramas"
     const val ACTION_MOVIES = "action_movies"
     const val ACTION_SERIES = "action_series"
@@ -115,6 +120,36 @@ class TmdbClient(
             10768 to "War & Politics",
             37 to "Western",
         )
+
+        private val SEARCH_ALIASES = mapOf(
+            "tmkoc" to listOf("Taarak Mehta Ka Ooltah Chashmah"),
+            "cid" to listOf("C.I.D."),
+            "c i d" to listOf("C.I.D."),
+            "bgph" to listOf("Bhabi Ji Ghar Par Hain"),
+            "bhabiji" to listOf("Bhabi Ji Ghar Par Hain"),
+            "svs" to listOf("Sarabhai vs Sarabhai"),
+            "kbc" to listOf("Kaun Banega Crorepati"),
+            "kapil" to listOf("The Kapil Sharma Show"),
+            "kapil sharma" to listOf("The Kapil Sharma Show"),
+            "ksbkbt" to listOf("Kyunki Saas Bhi Kabhi Bahu Thi"),
+            "aot" to listOf("Attack on Titan"),
+            "jjk" to listOf("Jujutsu Kaisen"),
+            "mha" to listOf("My Hero Academia"),
+            "kny" to listOf("Demon Slayer"),
+            "csm" to listOf("Chainsaw Man"),
+            "got" to listOf("Game of Thrones"),
+            "bb" to listOf("Breaking Bad"),
+            "dbz" to listOf("Dragon Ball Z"),
+        )
+
+        fun expandSearchQueries(rawQuery: String): List<String> {
+            val clean = rawQuery.trim()
+            if (clean.isEmpty()) return emptyList()
+            val collapsed = clean.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), " ").trim()
+            val strictCollapsed = collapsed.replace(" ", "")
+            val expanded = SEARCH_ALIASES[collapsed] ?: SEARCH_ALIASES[strictCollapsed] ?: emptyList()
+            return (listOf(clean) + expanded).distinctBy { it.lowercase(Locale.US) }
+        }
     }
 
     private val client: OkHttpClient = baseHttpClient.newBuilder()
@@ -134,6 +169,37 @@ class TmdbClient(
     fun getCachedRecommendations(mediaId: String): List<UnifiedMedia> = recommendationsCache[mediaId].orEmpty()
 
     fun isEnabled(): Boolean = credentialsProvider().isConfigured
+
+    /**
+     * Preserves legacy hardcoded TMDB trending & core rows verbatim so fallback / offline mode
+     * works identically whenever `features.use_dynamic_catalog` is false or manifest fetch fails.
+     */
+    suspend fun legacyHardcodedRows(): List<DynamicCatalogRow> = withContext(Dispatchers.IO) {
+        if (!isEnabled()) return@withContext emptyList()
+        coroutineScope {
+            val trendDef = async { withTimeoutOrNull(5_000L) { fetchTrendingCatalog(limit = 20) }.orEmpty() }
+            val coreDef = async { withTimeoutOrNull(5_000L) { fetchCoreHomeCollections() }.orEmpty() }
+            val trending = trendDef.await()
+            val core = coreDef.await()
+            buildList {
+                if (trending.isNotEmpty()) {
+                    add(DynamicCatalogRow("legacy_trending", "Trending Now", "all", trending))
+                }
+                val byTag = listOf(
+                    Triple(OttCollections.FEATURED_MOVIES, "Featured Movies", "movie"),
+                    Triple(OttCollections.FEATURED_SERIES, "Featured Series", "series"),
+                    Triple(OttCollections.POPULAR_MOVIES, "Popular Movies", "movie"),
+                    Triple(OttCollections.POPULAR_SERIES, "Popular Series", "series"),
+                )
+                byTag.forEach { (tag, title, cType) ->
+                    val list = core.filter { tag in it.collections }
+                    if (list.isNotEmpty()) {
+                        add(DynamicCatalogRow("legacy_$tag", title, cType, list))
+                    }
+                }
+            }
+        }
+    }
 
     suspend fun fetchTrendingCatalog(limit: Int = 24): List<UnifiedMedia> = withContext(Dispatchers.IO) {
         if (!isEnabled()) return@withContext emptyList()
@@ -177,6 +243,7 @@ class TmdbClient(
             Triple("$API_BASE/discover/tv?sort_by=popularity.desc&first_air_date_year=2026&include_adult=false&page=1", "tv", OttCollections.NEW_SERIES_2026),
             Triple("$API_BASE/discover/movie?sort_by=popularity.desc&with_original_language=hi&include_adult=false&page=1", "movie", OttCollections.BOLLYWOOD_HINDI),
             Triple("$API_BASE/discover/movie?sort_by=popularity.desc&with_original_language=ta|te|ml|kn&include_adult=false&page=1", "movie", OttCollections.SOUTH_INDIAN),
+            Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_origin_country=IN&include_adult=false&page=1", "tv", OttCollections.INDIAN_TV_SHOWS),
         )
         fetchDiscoverBatch(specs, perCallTimeoutMs = 3_500L, perFeedLimit = 18)
     }
@@ -195,6 +262,10 @@ class TmdbClient(
             Triple("$API_BASE/discover/movie?sort_by=popularity.desc&with_genres=878&include_adult=false&page=1", "movie", OttCollections.SCIFI_MOVIES),
             Triple("$API_BASE/discover/movie?sort_by=popularity.desc&with_genres=16&include_adult=false&page=1", "movie", OttCollections.ANIMATION_MOVIES),
             Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_genres=16&include_adult=false&page=1", "tv", OttCollections.ANIMATION_SERIES),
+            Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_origin_country=IN&page=2&include_adult=false", "tv", OttCollections.INDIAN_TV_SHOWS),
+            Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_origin_country=IN&with_genres=35&include_adult=false&page=1", "tv", OttCollections.INDIAN_TV_SHOWS),
+            Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_origin_country=IN&with_genres=80|9648&include_adult=false&page=1", "tv", OttCollections.INDIAN_TV_SHOWS),
+            Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_genres=16&with_origin_country=IN&include_adult=false&page=1", "tv", OttCollections.INDIAN_KIDS_CARTOONS),
             // Streaming Providers (watch_region=IN)
             Triple("$API_BASE/discover/movie?sort_by=popularity.desc&with_watch_providers=8&watch_region=IN&include_adult=false&page=1", "movie", OttCollections.PROV_NETFLIX),
             Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_watch_providers=8&watch_region=IN&include_adult=false&page=1", "tv", OttCollections.PROV_NETFLIX),
@@ -339,21 +410,164 @@ class TmdbClient(
         finalResult
     }
 
-    suspend fun searchMulti(query: String, limit: Int = 20): List<UnifiedMedia> = withContext(Dispatchers.IO) {
+    suspend fun discoverCatalogPage(
+        category: String,
+        countryCode: String,
+        genreName: String,
+        sortKey: String,
+        page: Int,
+    ): TmdbProviderCatalogResult = withContext(Dispatchers.IO) {
+        if (!isEnabled()) return@withContext TmdbProviderCatalogResult(emptyList(), 1, countryCode)
+        val normCat = category.trim().lowercase(Locale.US)
+        val normCountry = countryCode.trim().uppercase(Locale.US).let { if (it == "ALL") "" else it }
+        val normGenre = genreName.trim()
+        val normSort = sortKey.trim().lowercase(Locale.US)
+        val cacheKey = "disc|$normCat|$normCountry|$normGenre|$normSort|$page"
+        providerPageCache[cacheKey]?.let { return@withContext it }
+
+        val todayStr = java.text.SimpleDateFormat("yyyy-MM-dd", Locale.US).format(java.util.Date())
+        val minVotesForTop = if (normCountry == "IN") 5 else 60
+        fun buildSort(kind: String): String = when (normSort) {
+            "top_rated" -> "sort_by=vote_average.desc&vote_count.gte=$minVotesForTop"
+            "newest" -> if (kind == "tv") {
+                "sort_by=first_air_date.desc&first_air_date.lte=$todayStr"
+            } else {
+                "sort_by=primary_release_date.desc&primary_release_date.lte=$todayStr"
+            }
+            else -> "sort_by=popularity.desc"
+        }
+
+        fun mapGenreId(kind: String): String {
+            val gLower = normGenre.lowercase(Locale.US)
+            return when {
+                gLower == "all" || gLower.isBlank() || gLower == "indian tv" -> ""
+                gLower.contains("action") -> if (kind == "tv") "10759" else "28"
+                gLower.contains("comedy") -> "35"
+                gLower.contains("crime") -> "80"
+                gLower.contains("drama") -> "18"
+                gLower.contains("animation") -> "16"
+                gLower.contains("horror") || gLower.contains("mystery") -> if (kind == "tv") "9648" else "27"
+                gLower.contains("sci") -> if (kind == "tv") "10765" else "878"
+                gLower.contains("family") || gLower.contains("kids") -> if (kind == "tv") "10751,10762" else "10751"
+                gLower.contains("thriller") -> "53"
+                else -> ""
+            }
+        }
+
+        suspend fun queryKind(kind: String, forcedGenres: String? = null, forcedOrigLang: String? = null): Pair<List<UnifiedMedia>, Int> {
+            val sortParams = buildSort(kind)
+            val genrePart = forcedGenres ?: mapGenreId(kind)
+            val countryParam = if (normCountry.isNotEmpty()) "&with_origin_country=$normCountry" else ""
+            val genreParam = if (genrePart.isNotEmpty()) "&with_genres=$genrePart" else ""
+            val langParam = if (!forcedOrigLang.isNullOrEmpty()) "&with_original_language=$forcedOrigLang" else ""
+            val url = "$API_BASE/discover/$kind?$sortParams$countryParam$genreParam$langParam&include_adult=false&language=en-US&page=$page"
+            val json = getJson(url) ?: return emptyList<UnifiedMedia>() to 1
+            val totalPages = json.optInt("total_pages", 1).coerceAtLeast(1)
+            val arr = json.optJSONArray("results") ?: return emptyList<UnifiedMedia>() to totalPages
+            val extraTag = when {
+                normCountry == "IN" && kind == "tv" -> listOf(OttCollections.INDIAN_TV_SHOWS)
+                normGenre.equals("Animation", true) && kind == "tv" -> listOf(OttCollections.ANIMATION_SERIES)
+                normGenre.equals("Animation", true) && kind == "movie" -> listOf(OttCollections.ANIMATION_MOVIES)
+                else -> emptyList()
+            }
+            val parsed = buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    parseTmdbListItem(
+                        obj = obj,
+                        tmdbMediaType = kind,
+                        isTrending = page == 1 && normSort == "popular",
+                        collectionTags = extraTag,
+                    )?.let { item ->
+                        val tagged = if (normCountry.isNotEmpty() && item.originCountry.isBlank()) {
+                            item.copy(originCountry = normCountry)
+                        } else {
+                            item
+                        }
+                        add(tagged)
+                    }
+                }
+            }
+            return parsed to totalPages
+        }
+
+        val (items, totalPages) = when (normCat) {
+            "movie", "movies" -> queryKind("movie")
+            "series" -> queryKind("tv")
+            "anime" -> {
+                val baseGenre = mapGenreId("tv").let { g -> if (g.isNotEmpty()) "16,$g" else "16" }
+                val lang = if (normCountry == "IN") "hi" else if (normCountry.isEmpty() || normCountry == "JP") "ja" else ""
+                queryKind("tv", forcedGenres = baseGenre, forcedOrigLang = lang)
+            }
+            "kids" -> {
+                val tvTask = queryKind("tv", forcedGenres = "16|10762")
+                val movTask = queryKind("movie", forcedGenres = "16,10751")
+                val combined = (tvTask.first + movTask.first).distinctBy { it.id }
+                combined to maxOf(tvTask.second, movTask.second)
+            }
+            else -> coroutineScope {
+                val m = async { queryKind("movie") }
+                val t = async { queryKind("tv") }
+                val (mItems, mPages) = m.await()
+                val (tItems, tPages) = t.await()
+                val interleaved = buildList {
+                    val maxSz = maxOf(mItems.size, tItems.size)
+                    for (idx in 0 until maxSz) {
+                        if (idx < tItems.size) add(tItems[idx])
+                        if (idx < mItems.size) add(mItems[idx])
+                    }
+                }.distinctBy { it.id }
+                interleaved to maxOf(mPages, tPages)
+            }
+        }
+
+        val result = TmdbProviderCatalogResult(
+            items = items,
+            totalPages = totalPages,
+            effectiveRegion = normCountry.ifEmpty { "ALL" },
+        )
+        if (items.isNotEmpty()) {
+            providerPageCache[cacheKey] = result
+        }
+        result
+    }
+
+    suspend fun searchMulti(query: String, limit: Int = 24): List<UnifiedMedia> = withContext(Dispatchers.IO) {
         val clean = query.trim()
         if (!isEnabled() || clean.length < 2) return@withContext emptyList()
-        val encoded = URLEncoder.encode(clean, "UTF-8").replace("+", "%20")
-        val raw = getJson("$API_BASE/search/multi?query=$encoded&include_adult=false&language=en-US&page=1")
-            ?: return@withContext emptyList()
-        val results = raw.optJSONArray("results") ?: return@withContext emptyList()
-        buildList {
-            for (i in 0 until results.length()) {
-                val obj = results.optJSONObject(i) ?: continue
-                val mediaType = obj.optString("media_type", "").lowercase(Locale.US)
-                if (mediaType != "movie" && mediaType != "tv") continue
-                parseTmdbListItem(obj, tmdbMediaType = mediaType, isTrending = false)?.let(::add)
-            }
-        }.take(limit)
+        val queries = expandSearchQueries(clean).take(2)
+        val rawLists = coroutineScope {
+            queries.flatMap { q ->
+                val encoded = URLEncoder.encode(q, "UTF-8").replace("+", "%20")
+                listOf(
+                    async {
+                        val raw = getJson("$API_BASE/search/multi?query=$encoded&include_adult=false&language=en-US&page=1")
+                            ?: return@async emptyList()
+                        val results = raw.optJSONArray("results") ?: return@async emptyList()
+                        buildList {
+                            for (i in 0 until results.length()) {
+                                val obj = results.optJSONObject(i) ?: continue
+                                val mediaType = obj.optString("media_type", "").lowercase(Locale.US)
+                                if (mediaType != "movie" && mediaType != "tv") continue
+                                parseTmdbListItem(obj, tmdbMediaType = mediaType, isTrending = false)?.let(::add)
+                            }
+                        }
+                    },
+                    async {
+                        val rawTv = getJson("$API_BASE/search/tv?query=$encoded&include_adult=false&language=en-US&page=1")
+                            ?: return@async emptyList()
+                        val results = rawTv.optJSONArray("results") ?: return@async emptyList()
+                        buildList {
+                            for (i in 0 until results.length()) {
+                                val obj = results.optJSONObject(i) ?: continue
+                                parseTmdbListItem(obj, tmdbMediaType = "tv", isTrending = false)?.let(::add)
+                            }
+                        }
+                    },
+                )
+            }.awaitAll().flatten()
+        }
+        rawLists.distinctBy { it.id }.take(limit)
     }
 
     suspend fun findTmdbIdAndType(
@@ -368,7 +582,7 @@ class TmdbClient(
             imdbFindCache[imdbClean]?.let { return@withContext it }
             val findJson = getJson("$API_BASE/find/$imdbClean?external_source=imdb_id")
             if (findJson != null) {
-                val preferTv = mediaType == MediaType.SERIES || mediaType == MediaType.ANIME
+                val preferTv = mediaType == MediaType.SERIES || mediaType == MediaType.ANIME || mediaType == MediaType.KIDS
                 val movieArr = findJson.optJSONArray("movie_results")
                 val tvArr = findJson.optJSONArray("tv_results")
                 val picked = if (preferTv) {
@@ -388,7 +602,7 @@ class TmdbClient(
 
         val cleanTitle = title.trim()
         if (cleanTitle.length < 2) return@withContext null
-        val preferTv = mediaType == MediaType.SERIES || mediaType == MediaType.ANIME
+        val preferTv = mediaType == MediaType.SERIES || mediaType == MediaType.ANIME || mediaType == MediaType.KIDS
         val endpoint = if (preferTv) "tv" else "movie"
 
         fun pickFirstResult(json: JSONObject?, forcedKind: String? = null): Pair<String, String>? {
@@ -399,7 +613,7 @@ class TmdbClient(
                 val foundId = obj.optInt("id", 0)
                 return if (foundId > 0) foundId.toString() to forcedKind else null
             }
-            // For /search/multi: prefer matching media_type first, otherwise highest-ranked movie/tv result
+            // For /search/multi: strictly skip person results and prefer matching media_type first
             var bestFallback: Pair<String, String>? = null
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -415,7 +629,7 @@ class TmdbClient(
             return bestFallback
         }
 
-        // Attempt 1: exact typed search with year when known
+        // Attempt 1: strict typed search with year when known
         val encoded = URLEncoder.encode(cleanTitle, "UTF-8").replace("+", "%20")
         if (year != null) {
             val yearParam = if (endpoint == "tv") "&first_air_date_year=$year" else "&primary_release_year=$year"
@@ -424,15 +638,23 @@ class TmdbClient(
             }
         }
 
-        // Attempt 2: /search/multi without strict year (catches anime movies tagged as series & season year drift)
+        // Attempt 2: strict typed search without year (prevents TV/Kids series from colliding with unrelated movies/persons)
+        pickFirstResult(getJson("$API_BASE/search/$endpoint?query=$encoded&include_adult=false"), endpoint)?.let {
+            return@withContext it
+        }
+
+        // Attempt 3: /search/multi without strict year (skips person entries cleanly)
         pickFirstResult(getJson("$API_BASE/search/multi?query=$encoded&include_adult=false"))?.let {
             return@withContext it
         }
 
-        // Attempt 3: clean anime/sequel suffixes ("2nd Season", "Final Season", "Part 2", subtitle after ':')
+        // Attempt 4: clean anime/sequel suffixes ("2nd Season", "Final Season", "Part 2", subtitle after ':')
         val simplifiedTitle = cleanSearchTitleForTmdb(cleanTitle)
         if (simplifiedTitle.length >= 2 && !simplifiedTitle.equals(cleanTitle, ignoreCase = true)) {
             val encodedSimple = URLEncoder.encode(simplifiedTitle, "UTF-8").replace("+", "%20")
+            pickFirstResult(getJson("$API_BASE/search/$endpoint?query=$encodedSimple&include_adult=false"), endpoint)?.let {
+                return@withContext it
+            }
             pickFirstResult(getJson("$API_BASE/search/multi?query=$encodedSimple&include_adult=false"))?.let {
                 return@withContext it
             }
@@ -478,22 +700,47 @@ class TmdbClient(
             )
         }
 
-        val resolvedPair = DeduplicationMerger.normalizeTmdbId(media.tmdbId)?.let { id ->
-            val kind = if (media.type == MediaType.SERIES || media.type == MediaType.ANIME) "tv" else "movie"
-            id to kind
-        } ?: findTmdbIdAndType(media.imdbId, media.title, media.type, media.year)
-            ?: return@withContext media
+        val parsedContent = IdResolver.parseContentId(
+            rawId = media.externalId ?: media.id,
+            mediaType = media.type,
+            hasEpisodes = media.episodes.isNotEmpty() || media.seasonsMeta.isNotEmpty(),
+            tmdbIdHint = media.tmdbId,
+            imdbIdHint = media.imdbId,
+        )
 
-        val tmdbId = resolvedPair.first
-        val tmdbKind = resolvedPair.second
-        val append = if (tmdbKind == "movie") {
-            "credits,images,external_ids,release_dates,recommendations"
-        } else {
-            "credits,images,external_ids,content_ratings,recommendations"
+        var fetchedDetail: JSONObject? = null
+        var tmdbId = ""
+        var tmdbKind = if (parsedContent.type == ResolvedContentKind.SERIES) "tv" else "movie"
+
+        // Phase 3 wrapper: prefer strict typed ID fetch (/tv/{id} or /movie/{id}) first; never hit /person/{id}
+        try {
+            val directUrl = IdResolver.getTmdbDetailsUrl(parsedContent)
+            if (directUrl != null) {
+                val directJson = getJson(directUrl)
+                if (directJson != null && (directJson.optString("overview").isNotBlank() || directJson.optString("poster_path").isNotBlank())) {
+                    fetchedDetail = directJson
+                    tmdbId = parsedContent.id
+                    tmdbKind = if (parsedContent.type == ResolvedContentKind.SERIES) "tv" else "movie"
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall through safely to legacy IMDb/title resolution below
         }
-        val detail = getJson("$API_BASE/$tmdbKind/$tmdbId?append_to_response=$append&include_image_language=en,hi,null")
-            ?: getJson("$API_BASE/${if (tmdbKind == "tv") "movie" else "tv"}/$tmdbId?append_to_response=credits,images,external_ids,release_dates,content_ratings,recommendations&include_image_language=en,hi,null")
-            ?: return@withContext media
+
+        if (fetchedDetail == null) {
+            val fallbackPair = findTmdbIdAndType(media.imdbId, media.title, media.type, media.year)
+                ?: return@withContext media
+            tmdbId = fallbackPair.first
+            tmdbKind = fallbackPair.second
+            val append = if (tmdbKind == "movie") {
+                "credits,images,external_ids,release_dates,recommendations"
+            } else {
+                "credits,images,external_ids,content_ratings,recommendations"
+            }
+            fetchedDetail = getJson("$API_BASE/$tmdbKind/$tmdbId?append_to_response=$append&include_image_language=en,hi,null")
+                ?: return@withContext media
+        }
+        val detail = fetchedDetail ?: return@withContext media
 
         val posterPath = detail.optString("poster_path", "").trim()
         val backdropPath = detail.optString("backdrop_path", "").trim()
@@ -809,6 +1056,13 @@ class TmdbClient(
         val voteAvg = obj.optDouble("vote_average", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
         val voteCount = obj.optInt("vote_count", -1).takeIf { it >= 0 }
         val origLang = obj.optString("original_language", "").lowercase(Locale.US)
+        val originCountries = buildList {
+            obj.optJSONArray("origin_country")?.let { arr ->
+                for (c in 0 until arr.length()) {
+                    arr.optString(c, "").trim().uppercase(Locale.US).takeIf { it.isNotEmpty() }?.let(::add)
+                }
+            }
+        }.joinToString(",")
 
         val genreLookup = if (tmdbMediaType == "tv") TV_GENRES else MOVIE_GENRES
         val genreIds = mutableListOf<Int>()
@@ -825,14 +1079,14 @@ class TmdbClient(
         }
 
         val classifiedType = when {
-            16 in genreIds && (origLang == "ja" || tmdbMediaType == "tv" && origLang == "ja") -> MediaType.ANIME
-            10751 in genreIds || 10762 in genreIds || (16 in genreIds && tmdbMediaType == "movie" && origLang != "ja") -> MediaType.KIDS
+            16 in genreIds && origLang == "ja" -> MediaType.ANIME
+            10762 in genreIds || (10751 in genreIds && tmdbMediaType == "movie") -> MediaType.KIDS
             tmdbMediaType == "tv" -> MediaType.SERIES
             else -> MediaType.MOVIE
         }
 
         return UnifiedMedia(
-            id = "tmdb_$id",
+            id = "tmdb_${tmdbMediaType}_$id",
             title = title,
             year = year,
             poster = "$IMG_POSTER_HD$posterPath",
@@ -841,8 +1095,10 @@ class TmdbClient(
             synopsis = overview,
             type = classifiedType,
             tmdbId = id.toString(),
+            externalId = "tmdb:$id",
             genres = genres,
             collections = collectionTags,
+            originCountry = originCountries,
             originalLanguage = origLang.uppercase(Locale.US),
             isTrending = isTrending,
             voteCount = voteCount,

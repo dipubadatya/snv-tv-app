@@ -108,22 +108,54 @@ class OttVodPlayerManager(
         private val ENGLISH_TRACK_REGEX = Regex("""\b(en|eng|english)\b""", RegexOption.IGNORE_CASE)
         private val COMMENTARY_REGEX = Regex("""\b(commentary|description|descriptive)\b""", RegexOption.IGNORE_CASE)
 
+        internal fun preferredAudioCodesForLanguage(preferredLanguage: String): Array<String> {
+            return when (preferredLanguage.trim().lowercase(Locale.US)) {
+                "english", "en", "eng" -> arrayOf("en", "eng", "hi", "hin")
+                "tamil", "ta", "tam" -> arrayOf("ta", "tam", "hi", "hin", "en", "eng")
+                "telugu", "te", "tel" -> arrayOf("te", "tel", "hi", "hin", "en", "eng")
+                "malayalam", "ml", "mal" -> arrayOf("ml", "mal", "hi", "hin", "en", "eng")
+                "kannada", "kn", "kan" -> arrayOf("kn", "kan", "hi", "hin", "en", "eng")
+                "bengali", "bn", "ben" -> arrayOf("bn", "ben", "hi", "hin", "en", "eng")
+                "marathi", "mr", "mar" -> arrayOf("mr", "mar", "hi", "hin", "en", "eng")
+                "punjabi", "pa", "pan" -> arrayOf("pa", "pan", "hi", "hin", "en", "eng")
+                "japanese", "ja", "jpn" -> arrayOf("ja", "jpn", "hi", "hin", "en", "eng")
+                "korean", "ko", "kor" -> arrayOf("ko", "kor", "hi", "hin", "en", "eng")
+                else -> arrayOf("hi", "hin", "en", "eng")
+            }
+        }
+
         /**
-         * Picks the best default audio track on stream load:
-         * 1) Hindi ("hi", "hin", "Hindi", "हिंदी") checking both ISO code & track label
-         * 2) English ("en", "eng", "English") fallback when Hindi is unavailable
-         * Returns null when the currently selected track already satisfies the top match or no language match exists.
+         * Picks the best default audio track on stream load according to [preferredLanguage]:
+         * Defaults to Hindi ("hi", "hin", "Hindi", "हिंदी") with English fallback when unavailable,
+         * or matches any explicit language restored from Continue Watching (e.g. English/Tamil/Japanese).
          */
-        fun pickPreferredAudioCandidate(candidates: List<AudioTrackCandidate>): AudioTrackCandidate? {
+        fun pickPreferredAudioCandidate(
+            candidates: List<AudioTrackCandidate>,
+            preferredLanguage: String = "Hindi",
+        ): AudioTrackCandidate? {
             if (candidates.size <= 1) return candidates.firstOrNull()
+            val cleanPref = preferredLanguage.trim().ifBlank { "Hindi" }
+            val prefCodes = preferredAudioCodesForLanguage(cleanPref).take(2)
+            val prefRegex = Regex(
+                """\b(${(listOf(Regex.escape(cleanPref)) + prefCodes.map { Regex.escape(it) }).distinct().joinToString("|")})\b""",
+                RegexOption.IGNORE_CASE,
+            )
+            val preferHindiDefault = cleanPref.equals("Hindi", ignoreCase = true) ||
+                cleanPref.equals("hi", ignoreCase = true) ||
+                cleanPref.equals("hin", ignoreCase = true)
+
             fun scoreCandidate(c: AudioTrackCandidate): Int {
                 val combined = "${c.language} ${c.label}".trim()
+                val matchesExplicitPref = prefRegex.containsMatchIn(combined)
                 val isHindi = HINDI_TRACK_REGEX.containsMatchIn(combined)
                 val isEnglish = !isHindi && ENGLISH_TRACK_REGEX.containsMatchIn(combined)
                 val isCommentary = COMMENTARY_REGEX.containsMatchIn(combined)
                 val langBase = when {
-                    isHindi -> 1_000
-                    isEnglish -> 500
+                    preferHindiDefault && isHindi -> 1_000
+                    preferHindiDefault && isEnglish -> 500
+                    !preferHindiDefault && matchesExplicitPref -> 1_200
+                    !preferHindiDefault && isHindi -> 600
+                    !preferHindiDefault && isEnglish -> 450
                     else -> 100
                 }
                 val commentaryPenalty = if (isCommentary) -300 else 0
@@ -153,6 +185,7 @@ class OttVodPlayerManager(
     private var useSoftwareDecoderFallback: Boolean = false
     private var useSoftwareAudioFallback: Boolean = false
     private var hasUserManuallySelectedAudio: Boolean = false
+    private var preferredAudioLanguage: String = "Hindi"
     private var stallTickCount: Int = 0
     private var lastStallCheckedPos: Long = -1L
     private var lastStallCheckedBuf: Long = -1L
@@ -405,9 +438,9 @@ class OttVodPlayerManager(
                 )
             }
 
-            // Auto-select Hindi track (or English fallback) even when track metadata only stores "und" + label "Hindi"
+            // Auto-select saved Continue Watching / default Hindi track even when track metadata only stores "und" + label
             if (!hasUserManuallySelectedAudio && audioCandidates.size > 1) {
-                val best = pickPreferredAudioCandidate(audioCandidates)
+                val best = pickPreferredAudioCandidate(audioCandidates, preferredAudioLanguage)
                 if (best != null && !best.isSelected) {
                     val selector = trackSelector
                     val bestGroup = tracks.groups.getOrNull(best.groupIndex)
@@ -555,7 +588,7 @@ class OttVodPlayerManager(
 
         val selector = DefaultTrackSelector(appContext).apply {
             parameters = buildUponParameters()
-                .setPreferredAudioLanguages("hi", "hin", "en", "eng")
+                .setPreferredAudioLanguages(*preferredAudioCodesForLanguage(preferredAudioLanguage))
                 .setPreferredAudioRoleFlags(C.ROLE_FLAG_MAIN)
                 .setPreferredTextLanguage("en")
                 .setAudioOffloadPreferences(offloadDisabled)
@@ -600,13 +633,21 @@ class OttVodPlayerManager(
     fun playStream(
         stream: ResolvedMediaStream,
         resumePositionMs: Long = lastSavedPositionMs,
+        preferredAudioLanguage: String = this.preferredAudioLanguage,
     ) {
         activeStream = stream
+        this.preferredAudioLanguage = preferredAudioLanguage.ifBlank { "Hindi" }
         hasUserManuallySelectedAudio = false
         val safeResume = resumePositionMs.coerceAtLeast(0L)
         lastSavedPositionMs = safeResume
         pendingInitialResumeMs = safeResume
         val player = ensureInitialized()
+        trackSelector?.let { selector ->
+            selector.parameters = selector.buildUponParameters()
+                .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                .setPreferredAudioLanguages(*preferredAudioCodesForLanguage(this.preferredAudioLanguage))
+                .build()
+        }
         val parsed = StreamHeaderParser.parse(stream.resolvedUrl, stream.headers)
         val cleanUrl = parsed.cleanUrl.ifBlank { stream.resolvedUrl }
 
@@ -710,6 +751,10 @@ class OttVodPlayerManager(
 
     fun selectAudioTrack(option: VodTrackOption) {
         hasUserManuallySelectedAudio = true
+        val normalizedLabel = option.label.substringBefore(" (").trim()
+        if (normalizedLabel.isNotBlank() && !normalizedLabel.startsWith("Audio ", ignoreCase = true)) {
+            preferredAudioLanguage = normalizedLabel
+        }
         val selector = trackSelector ?: return
         val group = currentTracks.groups.getOrNull(option.groupIndex) ?: return
         selector.parameters = selector.buildUponParameters()
@@ -754,9 +799,13 @@ class OttVodPlayerManager(
             VodResizeMode.FILL -> VodResizeMode.ZOOM
             VodResizeMode.ZOOM -> VodResizeMode.FIT
         }
-        _telemetry.update { it.copy(resizeMode = next) }
-        applyResizeModeToView(next)
+        setResizeMode(next)
         return next
+    }
+
+    fun setResizeMode(mode: VodResizeMode) {
+        _telemetry.update { it.copy(resizeMode = mode) }
+        applyResizeModeToView(mode)
     }
 
     fun cyclePlaybackSpeed(): Float {
@@ -767,9 +816,14 @@ class OttVodPlayerManager(
             2.0f -> 0.75f
             else -> 1.0f
         }
-        _telemetry.update { it.copy(playbackSpeed = next) }
-        exoPlayer?.setPlaybackSpeed(next)
+        setPlaybackSpeed(next)
         return next
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.0f)
+        _telemetry.update { it.copy(playbackSpeed = clamped) }
+        exoPlayer?.setPlaybackSpeed(clamped)
     }
 
     private fun applyResizeModeToView(mode: VodResizeMode) {

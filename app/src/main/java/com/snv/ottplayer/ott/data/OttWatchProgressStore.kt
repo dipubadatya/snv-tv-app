@@ -24,6 +24,7 @@ class OttWatchProgressStore(context: Context) {
         private const val KEY_WATCHLISTS_JSON = "custom_watchlists_json"
         private const val KEY_COMPLETED_IDS = "completed_media_ids"
         private const val KEY_SAVED_MEDIA_SNAPSHOTS = "watchlist_media_snapshots_json"
+        private const val KEY_PREFERRED_AUDIO_LANG = "preferred_audio_language"
         const val DEFAULT_WATCHLIST_ID = "default"
         const val DEFAULT_WATCHLIST_NAME = "My Watchlist"
         const val MAX_CONTINUE_ITEMS = 10
@@ -102,19 +103,28 @@ class OttWatchProgressStore(context: Context) {
                 tmdbId = DeduplicationMerger.normalizeTmdbId(item.tmdbId) ?: item.tmdbId,
                 imdbId = DeduplicationMerger.normalizeImdbId(item.imdbId) ?: item.imdbId,
             )
-            val completed = normalizedItem.durationMs > 0L &&
-                (normalizedItem.positionMs.toFloat() / normalizedItem.durationMs.toFloat()) >= COMPLETED_THRESHOLD_FRACTION
+            val prevMatching = current.firstOrNull { existing ->
+                val existingTmdb = DeduplicationMerger.normalizeTmdbId(existing.tmdbId)
+                val newTmdb = DeduplicationMerger.normalizeTmdbId(normalizedItem.tmdbId)
+                val existingImdb = DeduplicationMerger.normalizeImdbId(existing.imdbId)
+                val newImdb = DeduplicationMerger.normalizeImdbId(normalizedItem.imdbId)
+                existing.mediaId == normalizedItem.mediaId ||
+                    (existingTmdb != null && newTmdb != null && existingTmdb == newTmdb) ||
+                    (existingImdb != null && newImdb != null && existingImdb == newImdb)
+            }
+            val mergedPrefsItem = normalizedItem.copy(
+                preferredAudioLanguage = normalizedItem.preferredAudioLanguage.ifBlank {
+                    prevMatching?.preferredAudioLanguage.orEmpty()
+                },
+                preferredProviderHint = normalizedItem.preferredProviderHint.ifBlank {
+                    prevMatching?.preferredProviderHint.orEmpty()
+                },
+            )
+            val completed = mergedPrefsItem.durationMs > 0L &&
+                (mergedPrefsItem.positionMs.toFloat() / mergedPrefsItem.durationMs.toFloat()) >= COMPLETED_THRESHOLD_FRACTION
             val updated = current
-                .filterNot { existing ->
-                    val existingTmdb = DeduplicationMerger.normalizeTmdbId(existing.tmdbId)
-                    val newTmdb = DeduplicationMerger.normalizeTmdbId(normalizedItem.tmdbId)
-                    val existingImdb = DeduplicationMerger.normalizeImdbId(existing.imdbId)
-                    val newImdb = DeduplicationMerger.normalizeImdbId(normalizedItem.imdbId)
-                    existing.mediaId == normalizedItem.mediaId ||
-                        (existingTmdb != null && newTmdb != null && existingTmdb == newTmdb) ||
-                        (existingImdb != null && newImdb != null && existingImdb == newImdb)
-                }
-                .let { list -> if (completed) list else listOf(normalizedItem) + list }
+                .filterNot { existing -> existing === prevMatching }
+                .let { list -> if (completed) list else listOf(mergedPrefsItem) + list }
                 .take(MAX_CONTINUE_ITEMS)
             return updated to completed
         }
@@ -160,6 +170,19 @@ class OttWatchProgressStore(context: Context) {
         runCatching {
             prefs.edit().putString(KEY_CONTINUE, json.encodeToString(updated)).apply()
         }
+    }
+
+    fun getPreferredAudioLanguage(): String {
+        return prefs.getString(KEY_PREFERRED_AUDIO_LANG, "Hindi")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: "Hindi"
+    }
+
+    fun setPreferredAudioLanguage(language: String) {
+        val clean = language.trim()
+        if (clean.isEmpty()) return
+        prefs.edit().putString(KEY_PREFERRED_AUDIO_LANG, clean).apply()
     }
 
     fun getResumePositionMs(

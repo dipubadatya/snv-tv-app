@@ -101,12 +101,23 @@ data class UnifiedMedia(
 ) {
     fun sourcesForEpisode(episodeId: String?): List<MediaSource> {
         if (episodeId.isNullOrBlank()) return sources.toList()
-        val ep = episodes.firstOrNull { it.id == episodeId }
-        return if (ep != null && ep.sources.isNotEmpty()) {
-            ep.sources.toList()
-        } else {
-            sources.toList()
+        val exact = episodes.firstOrNull { it.id == episodeId }
+        if (exact != null && exact.sources.isNotEmpty()) {
+            return exact.sources.toList()
         }
+        val seasonEpMatch = Regex("""(?:_s(\d+)_e(\d+)|:(\d+):(\d+))$""", RegexOption.IGNORE_CASE).find(episodeId.trim())
+        val reqS = seasonEpMatch?.let { m -> (m.groupValues[1].ifBlank { m.groupValues[3] }).toIntOrNull() ?: 0 } ?: 0
+        val reqE = seasonEpMatch?.let { m -> (m.groupValues[2].ifBlank { m.groupValues[4] }).toIntOrNull() ?: 0 } ?: 0
+        if (reqS > 0 && reqE > 0) {
+            val byNum = episodes.firstOrNull { it.season == reqS && it.episode == reqE }
+            if (byNum != null && byNum.sources.isNotEmpty()) {
+                return byNum.sources.toList()
+            }
+            // Never silently return S1E1 root sources for an explicit Season/Episode request;
+            // returning empty triggers exact per-episode source synthesis for (reqS, reqE).
+            return emptyList()
+        }
+        return sources.toList()
     }
 }
 
@@ -167,6 +178,8 @@ data class VodWatchProgressItem(
     val tmdbId: String? = null,
     val year: Int? = null,
     val fallbackSources: List<MediaSource> = emptyList(),
+    val preferredAudioLanguage: String = "",
+    val preferredProviderHint: String = "",
 ) {
     val progressFraction: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0.02f, 1f) else 0f

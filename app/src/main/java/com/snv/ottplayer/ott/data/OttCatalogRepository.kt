@@ -76,11 +76,16 @@ object OttSearchMatcher {
     fun filterAndSort(items: List<UnifiedMedia>, rawQuery: String): List<UnifiedMedia> {
         val clean = rawQuery.trim()
         if (clean.isEmpty()) return items
-        val qLower = clean.lowercase(Locale.US)
-        val qNorm = DeduplicationMerger.normalizeTitle(clean)
-        val tokens = qLower.split(Regex("\\s+")).filter { it.isNotBlank() }
-        val wordBoundary = Regex("""\b${Regex.escape(qLower)}\b""")
-        val tokenBoundaries = tokens.map { Regex("""\b${Regex.escape(it)}""") }
+        val expandedQueries = TmdbClient.expandSearchQueries(clean)
+        val queryCandidates = expandedQueries.map { q ->
+            val qLower = q.lowercase(Locale.US)
+            val qNorm = DeduplicationMerger.normalizeTitle(q)
+            val qCompact = qNorm.replace(" ", "")
+            val tokens = qLower.split(Regex("\\s+")).filter { it.isNotBlank() }
+            val wordBoundary = Regex("""\b${Regex.escape(qLower)}\b""")
+            val tokenBoundaries = tokens.map { Regex("""\b${Regex.escape(it)}""") }
+            QueryVariant(qLower, qNorm, qCompact, tokens, wordBoundary, tokenBoundaries)
+        }
 
         return items
             .asSequence()
@@ -88,15 +93,24 @@ object OttSearchMatcher {
             .mapNotNull { item ->
                 val titleLower = item.title.lowercase(Locale.US)
                 val normTitle = DeduplicationMerger.normalizeTitle(item.title)
-                val baseScore = when {
-                    titleLower == qLower || (qNorm.isNotEmpty() && normTitle == qNorm) -> 1_200
-                    titleLower.startsWith(qLower) || (qNorm.isNotEmpty() && normTitle.startsWith(qNorm)) -> 920
-                    wordBoundary.containsMatchIn(titleLower) -> 720
-                    tokens.size > 1 && tokenBoundaries.all { rx -> rx.containsMatchIn(titleLower) } -> 540
-                    qLower.length >= 4 && titleLower.contains(qLower) -> 280
-                    qLower.length >= 4 && item.cast.any { it.lowercase(Locale.US).contains(qLower) } -> 120
-                    else -> return@mapNotNull null
-                }
+                val titleCompact = normTitle.replace(" ", "")
+                val baseScore = queryCandidates.maxOfOrNull { qv ->
+                    when {
+                        titleLower == qv.qLower ||
+                            (qv.qNorm.isNotEmpty() && normTitle == qv.qNorm) ||
+                            (qv.qCompact.isNotEmpty() && titleCompact == qv.qCompact) -> 1_200
+                        titleLower.startsWith(qv.qLower) ||
+                            (qv.qNorm.isNotEmpty() && normTitle.startsWith(qv.qNorm)) ||
+                            (qv.qCompact.length >= 3 && titleCompact.startsWith(qv.qCompact)) -> 920
+                        qv.wordBoundary.containsMatchIn(titleLower) -> 720
+                        qv.tokens.size > 1 && qv.tokenBoundaries.all { rx -> rx.containsMatchIn(titleLower) } -> 540
+                        qv.qLower.length >= 4 && titleLower.contains(qv.qLower) -> 280
+                        qv.qLower.length >= 4 && item.cast.any { it.lowercase(Locale.US).contains(qv.qLower) } -> 120
+                        else -> Int.MIN_VALUE
+                    }
+                } ?: Int.MIN_VALUE
+                if (baseScore == Int.MIN_VALUE) return@mapNotNull null
+
                 val posterBonus = if (item.poster.isNotBlank()) 280 else -600
                 val tmdbBonus = if (!item.tmdbId.isNullOrBlank()) 160 else 0
                 val votes = item.voteCount ?: 0
@@ -119,6 +133,15 @@ object OttSearchMatcher {
             .map { it.first }
             .toList()
     }
+
+    private data class QueryVariant(
+        val qLower: String,
+        val qNorm: String,
+        val qCompact: String,
+        val tokens: List<String>,
+        val wordBoundary: Regex,
+        val tokenBoundaries: List<Regex>,
+    )
 }
 
 /**
@@ -144,6 +167,7 @@ class OttCatalogRepository(
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
+    private val dynamicCatalogService = DynamicCatalogService(appContext, fetchClient)
 
     private val diskJson = Json {
         ignoreUnknownKeys = true
@@ -251,30 +275,44 @@ class OttCatalogRepository(
             resolvedMedia?.type == MediaType.SERIES ||
             resolvedMedia?.type == MediaType.ANIME ||
             !episodeId.isNullOrBlank()
+        val parsedSeasonEp = episodeId?.let { OttWatchProgressStore.extractSeasonEpisode(it) }
+            ?.takeIf { it.first > 0 && it.second > 0 }
+            ?: (if (isEpisodic) 1 to 1 else 0 to 0)
 
         if (resolvedMedia != null) {
-            if (isEpisodic && resolvedMedia.episodes.isEmpty()) {
+            if (resolvedMedia.imdbId.isNullOrBlank() || (isEpisodic && resolvedMedia.episodes.isEmpty())) {
                 resolvedMedia = enrichMediaDetailsIfNeeded(resolvedMedia.id) ?: resolvedMedia
+            }
+            if (isEpisodic && parsedSeasonEp.first > 0 &&
+                resolvedMedia.episodes.none { it.season == parsedSeasonEp.first && it.episode == parsedSeasonEp.second }
+            ) {
+                resolvedMedia = loadSeasonEpisodesIfNeeded(resolvedMedia.id, parsedSeasonEp.first) ?: resolvedMedia
             }
             val fromCatalog = resolvedMedia.sourcesForEpisode(episodeId)
             if (fromCatalog.isNotEmpty()) return@withContext fromCatalog
         }
 
-        if (storedSources.isNotEmpty()) return@withContext storedSources
+        val usableStored = storedSources.filterNot {
+            it.playUrl.contains("series/tmdb%3A1%3A", ignoreCase = true) ||
+                it.playUrl.contains("series/tmdb:1:", ignoreCase = true)
+        }
+        if (usableStored.isNotEmpty()) return@withContext usableStored
 
-        val imdbClean = DeduplicationMerger.normalizeImdbId(imdbId ?: resolvedMedia?.imdbId)
+        var imdbClean = DeduplicationMerger.normalizeImdbId(imdbId ?: resolvedMedia?.imdbId)
         val tmdbClean = DeduplicationMerger.normalizeTmdbId(tmdbId ?: resolvedMedia?.tmdbId)
+        if (imdbClean == null && tmdbClean != null && tmdbClient.isEnabled()) {
+            val seed = resolvedMedia ?: UnifiedMedia(
+                id = mediaId.ifBlank { "tmdb_$tmdbClean" },
+                title = title,
+                tmdbId = tmdbClean,
+                type = if (isEpisodic) MediaType.SERIES else mediaType,
+            )
+            imdbClean = withTimeoutOrNull(4_500L) {
+                DeduplicationMerger.normalizeImdbId(tmdbClient.enrichMediaDetails(seed).imdbId)
+            }
+        }
         if (imdbClean != null || tmdbClean != null) {
             val stremioType = if (isEpisodic) "series" else "movie"
-            val parsedSeasonEp = episodeId?.split(':')?.let { parts ->
-                if (parts.size >= 3) {
-                    val s = parts[parts.size - 2].toIntOrNull() ?: 1
-                    val e = parts[parts.size - 1].toIntOrNull() ?: 1
-                    s to e
-                } else {
-                    1 to 1
-                }
-            } ?: (if (isEpisodic) 1 to 1 else 0 to 0)
 
             val synthesized = buildList {
                 if (nuvioScrapersSnapshot.isNotEmpty()) {
@@ -296,8 +334,13 @@ class OttCatalogRepository(
                 }
                 val streamId = imdbClean ?: tmdbClean?.let { "tmdb:$it" }
                 if (streamId != null) {
-                    val epSuffix = if (isEpisodic) ":${parsedSeasonEp.first}:${parsedSeasonEp.second}" else ""
-                    val encodedStreamId = OttFeedParser.encodeStremioPathSegment("$streamId$epSuffix")
+                    val baseSeriesId = OttFeedParser.stripEpisodeSuffixFromSeriesId(streamId)
+                    val epSuffix = when {
+                        !isEpisodic -> ""
+                        baseSeriesId.startsWith("kitsu:", ignoreCase = true) -> ":${parsedSeasonEp.second}"
+                        else -> ":${parsedSeasonEp.first}:${parsedSeasonEp.second}"
+                    }
+                    val encodedStreamId = OttFeedParser.encodeStremioPathSegment("$baseSeriesId$epSuffix")
                     stremioStreamBases.forEach { ep ->
                         add(
                             MediaSource(
@@ -352,6 +395,29 @@ class OttCatalogRepository(
 
     fun invalidateResolvedStreams(key: String) {
         resolvedStreamsCache.remove(key)
+    }
+
+    suspend fun loadDynamicHomeRows(forceRefresh: Boolean = false): List<DynamicCatalogRow> = withContext(Dispatchers.IO) {
+        val useDynamic = configLoader.isDynamicCatalogEnabled()
+        val repos = activeReposSnapshot.ifEmpty {
+            configLoader.readCachedConfig()?.ottRepositories.orEmpty()
+        }
+        val primaryRepo = dynamicCatalogService.selectPrimaryManifestRepo(repos)
+        val rows = dynamicCatalogService.loadHomeRows(
+            primaryRepo = primaryRepo,
+            useDynamicCatalog = useDynamic,
+            forceRefresh = forceRefresh,
+            enrichItems = { items -> enrichWithStremioStreams(items) },
+            legacyHardcodedRows = {
+                val legacy = tmdbClient.legacyHardcodedRows()
+                legacy.map { row -> row.copy(items = enrichWithStremioStreams(row.items)) }
+            },
+        )
+        val allDynamicItems = rows.flatMap { it.items }
+        allDynamicItems.forEach { item ->
+            catalogById.putIfAbsent(item.id, item)
+        }
+        rows
     }
 
     suspend fun loadMergedCatalog(forceRefresh: Boolean = false): OttCatalogLoadOutcome =
@@ -681,67 +747,102 @@ class OttCatalogRepository(
     suspend fun enrichMediaDetailsIfNeeded(mediaId: String): UnifiedMedia? = withContext(Dispatchers.IO) {
         val initial = catalogById[mediaId] ?: return@withContext null
         val imdbLookup = DeduplicationMerger.normalizeImdbId(initial.imdbId)
-        val needsEpisodes = initial.type == MediaType.SERIES || initial.type == MediaType.ANIME
+        val isKitsuItem = initial.externalId?.startsWith("kitsu:", ignoreCase = true) == true
+        val needsEpisodes = initial.type == MediaType.SERIES || initial.type == MediaType.ANIME || initial.type == MediaType.KIDS
         val shouldFetchStremioMeta = (imdbLookup != null || !initial.externalId.isNullOrBlank()) &&
-            ((needsEpisodes && initial.episodes.isEmpty()) || initial.synopsis.isBlank())
+            ((needsEpisodes && initial.episodes.isEmpty()) || initial.synopsis.isBlank() || (isKitsuItem && imdbLookup == null))
         val needsTmdbPolish = initial.type != MediaType.LIVE_TV &&
             (initial.castMembers.isEmpty() ||
                 initial.director.isBlank() ||
                 initial.releaseStatus.isBlank() ||
                 initial.logoUrl.isBlank() ||
+                initial.imdbId.isNullOrBlank() ||
                 initial.tmdbId.isNullOrBlank())
 
-        val (stremioUpdated, tmdbUpdated) = coroutineScope {
-            val stremioJob = async {
-                if (!shouldFetchStremioMeta) return@async null
-                withTimeoutOrNull(7_500L) {
-                    val stremioType = if (needsEpisodes) "series" else "movie"
-                    val encodedExt = initial.externalId?.takeIf { it.isNotBlank() }?.let { OttFeedParser.encodeStremioPathSegment(it) }
-                    val encodedImdb = imdbLookup?.let { OttFeedParser.encodeStremioPathSegment(it) }
+        var stremioUpdated: UnifiedMedia? = null
+        var tmdbUpdated: UnifiedMedia? = null
 
-                    val candidateEndpoints = stremioMetaBases.toMutableList()
-                    if (imdbLookup != null && candidateEndpoints.none { it.baseUrl.contains("v3-cinemeta.strem.io", ignoreCase = true) }) {
-                        candidateEndpoints.add(
-                            OttStremioEndpointSpec(
-                                name = "Cinemeta",
-                                baseUrl = "https://v3-cinemeta.strem.io",
-                                priority = 99,
-                                headers = emptyMap(),
-                            ),
-                        )
-                    }
-
-                    val streamPairs = stremioStreamBases.map { Triple(it.name, it.baseUrl, it.priority to it.headers) }
-                    var best: UnifiedMedia? = null
-                    for (metaEndpoint in candidateEndpoints) {
-                        val isCinemeta = metaEndpoint.baseUrl.contains("v3-cinemeta.strem.io", ignoreCase = true)
-                        val idToFetch = if (isCinemeta) encodedImdb else (encodedExt ?: encodedImdb)
-                        if (idToFetch.isNullOrBlank()) continue
-                        val metaBody = executeHttpGetText("${metaEndpoint.baseUrl}/meta/$stremioType/$idToFetch.json", metaEndpoint.headers)
-                            ?: continue
-                        val parsed = OttFeedParser.parseStremioMetaOverlay(
-                            rawJson = metaBody,
-                            baseMedia = initial,
-                            streamBases = streamPairs,
-                            includeNuvioSources = nuvioScrapersSnapshot.isNotEmpty(),
-                        )
-                        if (parsed != null && (!needsEpisodes || parsed.episodes.isNotEmpty() || parsed.synopsis.isNotBlank())) {
-                            best = parsed
-                            if (!needsEpisodes || parsed.episodes.isNotEmpty()) break
-                        }
-                    }
-                    best
+        suspend fun fetchStremioMeta(): UnifiedMedia? {
+            if (!shouldFetchStremioMeta) return null
+            return withTimeoutOrNull(7_500L) {
+                val stremioType = when {
+                    isKitsuItem -> "anime"
+                    needsEpisodes -> "series"
+                    else -> "movie"
                 }
-            }
+                val encodedExt = initial.externalId?.takeIf { it.isNotBlank() }?.let { OttFeedParser.encodeStremioPathSegment(it) }
+                val encodedImdb = imdbLookup?.let { OttFeedParser.encodeStremioPathSegment(it) }
 
-            val tmdbJob = async {
-                if (!needsTmdbPolish || !tmdbClient.isEnabled()) return@async null
-                runCatching {
-                    withTimeoutOrNull(10_500L) { tmdbClient.enrichMediaDetails(initial) }
+                val candidateEndpoints = stremioMetaBases.toMutableList()
+                if (isKitsuItem && candidateEndpoints.none { it.baseUrl.contains("anime-kitsu", ignoreCase = true) }) {
+                    candidateEndpoints.add(
+                        0,
+                        OttStremioEndpointSpec(
+                            name = "Anime Kitsu",
+                            baseUrl = "https://anime-kitsu.strem.fun",
+                            priority = 1,
+                            headers = emptyMap(),
+                        ),
+                    )
+                }
+                if (imdbLookup != null && candidateEndpoints.none { it.baseUrl.contains("v3-cinemeta.strem.io", ignoreCase = true) }) {
+                    candidateEndpoints.add(
+                        OttStremioEndpointSpec(
+                            name = "Cinemeta",
+                            baseUrl = "https://v3-cinemeta.strem.io",
+                            priority = 99,
+                            headers = emptyMap(),
+                        ),
+                    )
+                }
+
+                val streamPairs = stremioStreamBases.map { Triple(it.name, it.baseUrl, it.priority to it.headers) }
+                var best: UnifiedMedia? = null
+                for (metaEndpoint in candidateEndpoints) {
+                    val isCinemeta = metaEndpoint.baseUrl.contains("v3-cinemeta.strem.io", ignoreCase = true)
+                    val idToFetch = if (isCinemeta) encodedImdb else (encodedExt ?: encodedImdb)
+                    if (idToFetch.isNullOrBlank()) continue
+                    val targetType = if (isCinemeta && stremioType == "anime") "series" else stremioType
+                    val metaBody = executeHttpGetText("${metaEndpoint.baseUrl}/meta/$targetType/$idToFetch.json", metaEndpoint.headers)
+                        ?: continue
+                    val parsed = OttFeedParser.parseStremioMetaOverlay(
+                        rawJson = metaBody,
+                        baseMedia = initial,
+                        streamBases = streamPairs,
+                        includeNuvioSources = nuvioScrapersSnapshot.isNotEmpty(),
+                    )
+                    if (parsed != null && (!needsEpisodes || parsed.episodes.isNotEmpty() || parsed.synopsis.isNotBlank() || !parsed.imdbId.isNullOrBlank())) {
+                        best = parsed
+                        if (!needsEpisodes || parsed.episodes.isNotEmpty()) break
+                    }
+                }
+                best
+            }
+        }
+
+        if (isKitsuItem && imdbLookup == null) {
+            // For Kitsu anime without IMDb ID, resolve Kitsu metadata first so tt0388629 (e.g. 1999 One Piece)
+            // maps accurately in TMDB instead of colliding with 2023 Live Action
+            stremioUpdated = fetchStremioMeta()
+            val tmdbInput = stremioUpdated?.imdbId?.let { initial.copy(imdbId = it) } ?: initial
+            if (needsTmdbPolish && tmdbClient.isEnabled()) {
+                tmdbUpdated = runCatching {
+                    withTimeoutOrNull(10_500L) { tmdbClient.enrichMediaDetails(tmdbInput) }
                 }.getOrNull()
             }
-
-            stremioJob.await() to tmdbJob.await()
+        } else {
+            val pair = coroutineScope {
+                val stremioJob = async { fetchStremioMeta() }
+                val tmdbJob = async {
+                    if (!needsTmdbPolish || !tmdbClient.isEnabled()) return@async null
+                    runCatching {
+                        withTimeoutOrNull(10_500L) { tmdbClient.enrichMediaDetails(initial) }
+                    }.getOrNull()
+                }
+                stremioJob.await() to tmdbJob.await()
+            }
+            stremioUpdated = pair.first
+            tmdbUpdated = pair.second
         }
 
         // Merge Stremio (episodes/IMDb sources) with TMDB (HD art/logo/cast photos/crew/details/recommendations)
@@ -795,22 +896,35 @@ class OttCatalogRepository(
             existingForSeason.any { it.stillUrl.isNotBlank() || it.airDate.isNotBlank() } &&
             (expectedCount <= 0 || existingForSeason.size >= expectedCount)
         if (alreadyHydrated) {
-            if (existingForSeason.any { it.sources.isEmpty() }) {
-                val updated = attachEpisodeSourcesForMedia(current)
+            val baseHydrated = if (current.imdbId.isNullOrBlank() && current.tmdbId != null && tmdbClient.isEnabled()) {
+                withTimeoutOrNull(4_500L) { tmdbClient.enrichMediaDetails(current) } ?: current
+            } else {
+                current
+            }
+            val missingImdbOnEps = DeduplicationMerger.normalizeImdbId(baseHydrated.imdbId)?.let { imdb ->
+                existingForSeason.any { ep -> ep.sources.none { it.playUrl.contains(imdb, ignoreCase = true) } }
+            } ?: false
+            if (existingForSeason.any { it.sources.isEmpty() } || missingImdbOnEps) {
+                val updated = attachEpisodeSourcesForMedia(baseHydrated)
                 catalogById[mediaId] = updated
                 cachedCatalog = cachedCatalog.map { if (it.id == mediaId) updated else it }
                 return@withContext updated
             }
-            return@withContext current
+            return@withContext baseHydrated
         }
         val tmdbId = DeduplicationMerger.normalizeTmdbId(current.tmdbId) ?: return@withContext current
+        val baseWithImdb = if (current.imdbId.isNullOrBlank() && tmdbClient.isEnabled()) {
+            withTimeoutOrNull(4_500L) { tmdbClient.enrichMediaDetails(current) } ?: current
+        } else {
+            current
+        }
         val tmdbEps = withTimeoutOrNull(5_000L) {
             tmdbClient.fetchSeasonEpisodes(tmdbId, seasonNumber)
         }.orEmpty()
-        if (tmdbEps.isEmpty()) return@withContext current
+        if (tmdbEps.isEmpty()) return@withContext baseWithImdb
 
-        val mergedEpisodes = tmdbClient.mergeSeasonEpisodesWithExisting(current.episodes, tmdbEps, seasonNumber)
-        val updated = attachEpisodeSourcesForMedia(current.copy(episodes = mergedEpisodes))
+        val mergedEpisodes = tmdbClient.mergeSeasonEpisodesWithExisting(baseWithImdb.episodes, tmdbEps, seasonNumber)
+        val updated = attachEpisodeSourcesForMedia(baseWithImdb.copy(episodes = mergedEpisodes))
         catalogById[mediaId] = updated
         cachedCatalog = cachedCatalog.map { if (it.id == mediaId) updated else it }
         updated
@@ -820,13 +934,24 @@ class OttCatalogRepository(
         if (media.episodes.isEmpty()) return media
         val imdbLookup = DeduplicationMerger.normalizeImdbId(media.imdbId)
         val tmdbClean = DeduplicationMerger.normalizeTmdbId(media.tmdbId)
+        val rawExternalSeries = media.externalId
+            ?.takeIf { it.isNotBlank() }
+            ?.let { OttFeedParser.stripEpisodeSuffixFromSeriesId(it) }
         val streamLookupId = imdbLookup
             ?: tmdbClean?.let { "tmdb:$it" }
-            ?: media.externalId?.takeIf { it.isNotBlank() }
+            ?: rawExternalSeries
+        val baseSeriesId = streamLookupId?.let { OttFeedParser.stripEpisodeSuffixFromSeriesId(it) }
         val isAnime = media.type == MediaType.ANIME
 
         val updatedEps = media.episodes.map { ep ->
-            if (ep.sources.isNotEmpty()) {
+            val hasBrokenTmdbOne = ep.sources.any {
+                it.playUrl.contains("series/tmdb%3A1%3A", ignoreCase = true) ||
+                    it.playUrl.contains("series/tmdb:1:", ignoreCase = true)
+            }
+            val missingResolvedImdb = imdbLookup != null &&
+                ep.sources.none { it.playUrl.contains(imdbLookup, ignoreCase = true) }
+            val needsRebuild = ep.sources.isEmpty() || hasBrokenTmdbOne || missingResolvedImdb
+            if (!needsRebuild) {
                 ep
             } else {
                 val built = buildList {
@@ -847,9 +972,13 @@ class OttCatalogRepository(
                             ),
                         )
                     }
-                    if (streamLookupId != null && stremioStreamBases.isNotEmpty()) {
-                        val baseId = streamLookupId.substringBefore(':')
-                        val epKey = OttFeedParser.encodeStremioPathSegment("$baseId:${ep.season}:${ep.episode}")
+                    if (baseSeriesId != null && stremioStreamBases.isNotEmpty()) {
+                        val primaryEpStr = if (baseSeriesId.startsWith("kitsu:", ignoreCase = true)) {
+                            "$baseSeriesId:${ep.episode}"
+                        } else {
+                            "$baseSeriesId:${ep.season}:${ep.episode}"
+                        }
+                        val epKey = OttFeedParser.encodeStremioPathSegment(primaryEpStr)
                         stremioStreamBases.forEach { endpoint ->
                             add(
                                 MediaSource(
@@ -861,7 +990,15 @@ class OttCatalogRepository(
                             )
                         }
                     }
-                }.toMutableList()
+                    // Preserve any original addon-specific direct episode ID source when not broken
+                    ep.sources
+                        .filterNot {
+                            it.playUrl.startsWith("nuvio://", ignoreCase = true) ||
+                                it.playUrl.contains("series/tmdb%3A1%3A", ignoreCase = true) ||
+                                it.playUrl.contains("series/tmdb:1:", ignoreCase = true)
+                        }
+                        .forEach(::add)
+                }.distinctBy { it.playUrl.trim() }.toMutableList()
                 ep.copy(sources = built)
             }
         }.toMutableList()
@@ -878,8 +1015,48 @@ class OttCatalogRepository(
             .toList()
     }
 
+    suspend fun discoverCatalogPage(
+        category: String,
+        countryCode: String,
+        genreName: String,
+        sortKey: String,
+        page: Int,
+    ): TmdbProviderCatalogResult = withContext(Dispatchers.IO) {
+        val tmdbRes = withTimeoutOrNull(6_000L) {
+            tmdbClient.discoverCatalogPage(
+                category = category,
+                countryCode = countryCode,
+                genreName = genreName,
+                sortKey = sortKey,
+                page = page,
+            )
+        }
+        val enriched = if (tmdbRes != null && tmdbRes.items.isNotEmpty()) {
+            enrichWithStremioStreams(tmdbRes.items)
+        } else {
+            emptyList()
+        }
+        enriched.forEach { item ->
+            val existing = catalogById[item.id]
+            if (existing == null) {
+                catalogById[item.id] = item
+            } else {
+                catalogById[item.id] = existing.copy(
+                    originCountry = existing.originCountry.ifBlank { item.originCountry },
+                    collections = (existing.collections + item.collections).distinct(),
+                    sources = if (existing.sources.isNotEmpty()) existing.sources else item.sources,
+                )
+            }
+        }
+        TmdbProviderCatalogResult(
+            items = enriched,
+            totalPages = tmdbRes?.totalPages ?: 1,
+            effectiveRegion = tmdbRes?.effectiveRegion ?: countryCode,
+        )
+    }
+
     /**
-     * Loads a paginated platform catalog (Movies or Series, Popular / Top rated / Newest)
+     * Fetches a full paginated platform catalog (Movies or Series, Popular / Top rated / Newest)
      * from TMDB and enriches every item with playable Nuvio + Stremio streams so clicking
      * any poster opens Detail & plays smoothly. Falls back to matching local items if offline.
      */
@@ -1042,28 +1219,24 @@ class OttCatalogRepository(
             }
 
             val stremioSources = if (streamLookupId != null && stremioStreamBases.isNotEmpty() && item.type != MediaType.LIVE_TV) {
-                val encodedLookupId = OttFeedParser.encodeStremioPathSegment(streamLookupId)
-                stremioStreamBases.flatMap { endpoint ->
-                    buildList {
-                        if (isEpisodicType && !streamLookupId.contains(':')) {
-                            add(
-                                MediaSource(
-                                    providerName = endpoint.name,
-                                    playUrl = "${endpoint.baseUrl}/stream/series/$encodedLookupId:1:1.json",
-                                    priority = endpoint.priority + 1,
-                                    headers = endpoint.headers,
-                                ),
-                            )
-                        }
-                        add(
-                            MediaSource(
-                                providerName = endpoint.name,
-                                playUrl = "${endpoint.baseUrl}/stream/$stremioType/$encodedLookupId.json",
-                                priority = if (isEpisodicType) endpoint.priority + 2 else endpoint.priority + 1,
-                                headers = endpoint.headers,
-                            ),
-                        )
+                val baseSeriesId = OttFeedParser.stripEpisodeSuffixFromSeriesId(streamLookupId)
+                val targetLookup = if (isEpisodicType) {
+                    if (baseSeriesId.startsWith("kitsu:", ignoreCase = true)) {
+                        "$baseSeriesId:1"
+                    } else {
+                        "$baseSeriesId:1:1"
                     }
+                } else {
+                    streamLookupId
+                }
+                val encodedLookupId = OttFeedParser.encodeStremioPathSegment(targetLookup)
+                stremioStreamBases.map { endpoint ->
+                    MediaSource(
+                        providerName = endpoint.name,
+                        playUrl = "${endpoint.baseUrl}/stream/$stremioType/$encodedLookupId.json",
+                        priority = endpoint.priority + 1,
+                        headers = endpoint.headers,
+                    )
                 }
             } else {
                 emptyList()
@@ -1121,7 +1294,7 @@ class OttCatalogRepository(
                 return@withContext cached
             }
         }
-        val encoded = java.net.URLEncoder.encode(clean, "UTF-8").replace("+", "%20")
+        val encoded = java.net.URLEncoder.encode(TmdbClient.expandSearchQueries(clean).lastOrNull() ?: clean, "UTF-8").replace("+", "%20")
 
         val stremioWave = mutableListOf<UnifiedMedia>()
         val tmdbWave = mutableListOf<UnifiedMedia>()
@@ -1157,8 +1330,8 @@ class OttCatalogRepository(
                 .take(3)
 
             val tmdbTask = async {
-                withTimeoutOrNull(2_400L) {
-                    tmdbClient.searchMulti(clean, limit = 18)
+                withTimeoutOrNull(2_800L) {
+                    tmdbClient.searchMulti(clean, limit = 24)
                 }.orEmpty()
             }
 
@@ -1584,6 +1757,23 @@ object OttFeedParser {
     private val SEASON_EP_REGEX = Regex("\\bS(\\d{1,2})[\\s._-]*E(\\d{1,3})\\b", RegexOption.IGNORE_CASE)
     private val ATTR_REGEX = Regex("""([a-zA-Z0-9_-]+)="([^"]*)"""")
 
+    /**
+     * Strips trailing `:season:episode` or `:episode` suffixes from Stremio/Kitsu/TMDB series IDs
+     * without corrupting prefix colons such as `tmdb:93405` or `kitsu:43806`.
+     */
+    fun stripEpisodeSuffixFromSeriesId(rawId: String): String {
+        val trimmed = rawId.trim()
+        if (trimmed.isEmpty()) return ""
+        val parts = trimmed.split(':').filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return trimmed
+        val first = parts.first().lowercase(Locale.US)
+        return when {
+            (first == "tmdb" || first == "kitsu") && parts.size >= 2 -> "${parts[0]}:${parts[1]}"
+            parts.size >= 2 && first != "tmdb" && first != "kitsu" -> parts[0]
+            else -> trimmed
+        }
+    }
+
     fun parseJsonCatalog(
         rawJson: String,
         repo: OttRepositorySpec,
@@ -1728,13 +1918,16 @@ object OttFeedParser {
         val metaTmdbId = firstNonBlank(meta, "moviedb_id", "tmdbId", "tmdb_id")
             ?.takeIf { it.all(Char::isDigit) }
             ?: DeduplicationMerger.normalizeTmdbId(baseMedia.tmdbId)
+        val metaImdbId = firstNonBlank(meta, "imdb_id", "imdbId", "imdb")
+            ?.let { DeduplicationMerger.normalizeImdbId(it) }
+            ?: DeduplicationMerger.normalizeImdbId(baseMedia.imdbId)
         val cast = parseStringList(meta.optJSONArray("cast"), meta.optString("cast", ""))
             .ifEmpty { baseMedia.cast }
         val genres = parseStringList(meta.optJSONArray("genres"), meta.optString("genre", ""))
             .ifEmpty { baseMedia.genres }
 
         val episodes = mutableListOf<EpisodeItem>()
-        val imdbLookup = DeduplicationMerger.normalizeImdbId(baseMedia.imdbId)
+        val imdbLookup = metaImdbId
         val isAnime = baseMedia.type == MediaType.ANIME
         meta.optJSONArray("videos")?.let { vidArr ->
             for (i in 0 until vidArr.length()) {
@@ -1807,6 +2000,7 @@ object OttFeedParser {
 
         baseMedia.copy(
             tmdbId = metaTmdbId ?: baseMedia.tmdbId,
+            imdbId = metaImdbId ?: baseMedia.imdbId,
             synopsis = synopsis,
             backdrop = backdrop,
             cast = cast,
@@ -1834,9 +2028,16 @@ object OttFeedParser {
         } else {
             null
         }
+        val rawItemIdForIds = firstNonBlank(obj, "id")
+        val parsedItemId = com.snv.ottplayer.ott.resolver.IdResolver.parseContentId(
+            rawId = rawItemIdForIds,
+            rawType = firstNonBlank(obj, "type", "mediaType", "media_type", "category"),
+        )
         val tmdbId = firstNonBlank(obj, "tmdbId", "tmdb_id", "moviedb_id")
+            ?: (if (parsedItemId.source == com.snv.ottplayer.ott.resolver.ContentIdSource.TMDB) parsedItemId.id else null)
             ?: obj.optInt("id", 0).takeIf { it > 0 && (isTmdbTrendingFeed || obj.has("poster_path") || obj.has("backdrop_path")) }?.toString()
         val imdbId = firstNonBlank(obj, "imdbId", "imdb_id", "imdb")
+            ?: (if (parsedItemId.source == com.snv.ottplayer.ott.resolver.ContentIdSource.IMDB) parsedItemId.id else null)
             ?: firstNonBlank(obj, "id")?.takeIf { it.startsWith("tt", ignoreCase = true) }
         val rawYear = obj.optInt("year", 0).takeIf { it in 1900..2100 }
             ?: firstNonBlank(obj, "releaseDate", "release_date", "first_air_date", "releaseInfo", "year")
@@ -2038,23 +2239,22 @@ object OttFeedParser {
                 rawTypeStr.isNotBlank() && !rawTypeStr.equals("HdHub", ignoreCase = true) -> rawTypeStr
                 else -> "movie"
             }
-            val encodedId = encodeStremioPathSegment(rawItemId)
             val isEpisodic = type == MediaType.SERIES || type == MediaType.ANIME
-            if (isEpisodic && !rawItemId.contains(':')) {
-                sources.add(
-                    MediaSource(
-                        providerName = repo.name,
-                        playUrl = "$stremioStreamBaseUrl/stream/series/$encodedId:1:1.json",
-                        priority = repo.priority,
-                        headers = itemHeaders,
-                    ),
-                )
+            val streamLookupRaw = if (isEpisodic && rawItemId.startsWith("kitsu:", true) && rawItemId.count { it == ':' } == 1) {
+                "$rawItemId:1"
+            } else if (isEpisodic && !rawItemId.contains(':')) {
+                "$rawItemId:1:1"
+            } else if (isEpisodic && rawItemId.startsWith("tmdb:", true) && rawItemId.count { it == ':' } == 1) {
+                "$rawItemId:1:1"
+            } else {
+                rawItemId
             }
+            val encodedId = encodeStremioPathSegment(streamLookupRaw)
             sources.add(
                 MediaSource(
                     providerName = repo.name,
                     playUrl = "$stremioStreamBaseUrl/stream/$stremioType/$encodedId.json",
-                    priority = if (isEpisodic) repo.priority + 1 else repo.priority,
+                    priority = repo.priority,
                     headers = itemHeaders,
                 ),
             )

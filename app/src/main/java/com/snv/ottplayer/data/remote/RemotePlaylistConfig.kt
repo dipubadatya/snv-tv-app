@@ -57,8 +57,14 @@ data class RemoteOttSectionPayload(
 )
 
 @Serializable
+data class RemoteFeaturesPayload(
+    val use_dynamic_catalog: Boolean = true,
+)
+
+@Serializable
 data class RemotePlaylistConfigPayload(
     val premium_code: String = "",
+    val features: RemoteFeaturesPayload? = null,
     val app_update: RemoteAppUpdateEntry? = null,
     val playlists: List<RemotePlaylistEntry> = emptyList(),
     val ott: RemoteOttSectionPayload? = null,
@@ -92,6 +98,7 @@ data class ParsedRemoteConfig(
     val ottRepositories: List<OttRepositorySpec> = emptyList(),
     val tmdbApiKey: String = "",
     val tmdbReadToken: String = "",
+    val useDynamicCatalog: Boolean = true,
 )
 
 data class RemoteConfigLoadResult(
@@ -192,6 +199,7 @@ object RemotePlaylistConfigParser {
             ottRepositories = ottRepos,
             tmdbApiKey = payload.ott?.tmdb_api_key?.trim().orEmpty(),
             tmdbReadToken = payload.ott?.tmdb_read_token?.trim().orEmpty(),
+            useDynamicCatalog = payload.features?.use_dynamic_catalog ?: true,
         )
     }
 
@@ -315,6 +323,8 @@ class RemotePlaylistConfigLoader(
     }
 
     fun hasCachedConfig(): Boolean = !prefs.getString(KEY_CACHED_JSON, null).isNullOrBlank()
+
+    fun isDynamicCatalogEnabled(): Boolean = readCachedConfig()?.useDynamicCatalog ?: true
 
     suspend fun loadActivePlaylists(
         configUrl: String = RemotePlaylistConfig.REMOTE_CONFIG_URL,
