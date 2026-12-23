@@ -9,12 +9,17 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +31,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -70,11 +77,15 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.LiveTv
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Star
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -171,6 +182,11 @@ class MovieHomeActivity : ComponentActivity() {
                         onSelectTab = viewModel::selectTab,
                         onSelectCategory = viewModel::selectCategory,
                         onSelectGenre = viewModel::selectGenre,
+                        onSelectDiscoverCountry = viewModel::selectDiscoverCountry,
+                        onSelectDiscoverSort = viewModel::selectDiscoverSort,
+                        onClearDiscoverFilters = viewModel::clearAllDiscoverFilters,
+                        onLoadMoreDiscover = viewModel::loadMoreDiscover,
+                        onSelectTabSubFilter = viewModel::selectTabSubFilter,
                         onSelectLiveGroup = viewModel::selectLiveGroup,
                         onSelectProvider = viewModel::selectProvider,
                         onSelectWatchlist = viewModel::selectWatchlist,
@@ -243,6 +259,11 @@ private fun MovieHomeScreenContent(
     onSelectTab: (OttHomeTab) -> Unit,
     onSelectCategory: (OttHomeCategoryFilter) -> Unit,
     onSelectGenre: (String) -> Unit,
+    onSelectDiscoverCountry: (DiscoverCountryOption) -> Unit,
+    onSelectDiscoverSort: (DiscoverSortOption) -> Unit,
+    onClearDiscoverFilters: () -> Unit,
+    onLoadMoreDiscover: () -> Unit,
+    onSelectTabSubFilter: (String) -> Unit,
     onSelectLiveGroup: (String) -> Unit,
     onSelectProvider: (String?) -> Unit,
     onSelectWatchlist: (String) -> Unit,
@@ -275,7 +296,7 @@ private fun MovieHomeScreenContent(
         val isWide = isTv || maxWidth >= 680.dp
         val cardWidth = if (isWide) 146.dp else 114.dp
         val cwWidth = if (isWide) 256.dp else 208.dp
-        val bottomPadForBar = if (isWide) 32.dp else 102.dp
+        val bottomPadForBar = if (isWide) 32.dp else 138.dp
 
         when {
             state.isLoading && state.totalUniqueCount == 0 -> {
@@ -347,6 +368,10 @@ private fun MovieHomeScreenContent(
                     onSelectTab = onSelectTab,
                     onSelectCategory = onSelectCategory,
                     onSelectGenre = onSelectGenre,
+                    onSelectCountry = onSelectDiscoverCountry,
+                    onSelectSort = onSelectDiscoverSort,
+                    onClearFilters = onClearDiscoverFilters,
+                    onLoadMoreDiscover = onLoadMoreDiscover,
                     onSearchChange = onSearchChange,
                     onOpenDetail = onOpenDetail,
                 )
@@ -406,6 +431,9 @@ private fun MovieHomeScreenContent(
                     bottomPad = bottomPadForBar,
                     activeTab = state.activeTab,
                     isRefreshing = state.isRefreshing,
+                    subFilters = state.availableTabSubFilters,
+                    activeSubFilter = state.activeTabSubFilter,
+                    onSelectSubFilter = onSelectTabSubFilter,
                     onBack = onBack,
                     onRefresh = onRefresh,
                     onSelectTab = onSelectTab,
@@ -549,10 +577,30 @@ private fun MovieHomeScreenContent(
                         }
                     }
 
+                    // Dynamic AIOMetadata / Manifest Catalog Rows on top (with non-blocking skeleton shimmer while loading)
+                    if (state.isLoadingDynamicCatalog && state.dynamicCatalogRows.isEmpty()) {
+                        item(key = "row_dynamic_skeleton") {
+                            MovieCategoryRowSkeleton(cardWidth = cardWidth)
+                        }
+                    }
+                    state.dynamicCatalogRows.forEach { dynRow ->
+                        if (dynRow.items.isNotEmpty()) {
+                            item(key = dynRow.rowId) {
+                                MovieCategoryRow(
+                                    title = dynRow.title,
+                                    items = dynRow.items,
+                                    cardWidth = cardWidth,
+                                    onOpenDetail = onOpenDetail,
+                                )
+                            }
+                        }
+                    }
+
                     val organizedHomeRows = listOf(
                         Triple("row_trending", "Trending Now", state.trendingRow),
                         Triple("row_featured_movies", "Featured Movies", state.featuredMoviesRow),
                         Triple("row_featured_series", "Featured Series", state.featuredSeriesRow),
+                        Triple("row_indian_tv", "Indian TV Shows (CID, TMKOC & More)", state.indianTvRow),
                         Triple("row_new_movies_2026", "New Movies 2026", state.newMovies2026Row),
                         Triple("row_new_series_2026", "New Series 2026", state.newSeries2026Row),
                         Triple("row_bollywood_hindi", "Bollywood & Hindi Hits", state.bollywoodRow),
@@ -567,6 +615,7 @@ private fun MovieHomeScreenContent(
                         Triple("row_scifi_movies", "Sci-Fi Movies", state.scifiMoviesRow),
                         Triple("row_animation_movies", "Animation Movies", state.animationMoviesRow),
                         Triple("row_animation_series", "Animation Series", state.animationSeriesRow),
+                        Triple("row_indian_kids_cartoons", "Hindi Cartoons & Kids", state.indianKidsCartoonsRow),
                         Triple("row_anime", "Anime", state.animeRow),
                         Triple("row_kids", "Kids & Family", state.kidsRow),
                     )
@@ -587,13 +636,13 @@ private fun MovieHomeScreenContent(
         }
 
         if (!isWide) {
-            FloatingBottomNavPill(
+            SnvTwoTierBottomNavigation(
                 activeTab = state.activeTab,
+                showCategoryCapsule = state.searchQuery.isBlank(),
                 onSelectTab = onSelectTab,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                    .fillMaxWidth(),
             )
         }
     }
@@ -1072,6 +1121,9 @@ private fun StrictGridScreenContent(
     bottomPad: Dp,
     activeTab: OttHomeTab,
     isRefreshing: Boolean,
+    subFilters: List<String> = emptyList(),
+    activeSubFilter: String = "All",
+    onSelectSubFilter: (String) -> Unit = {},
     onBack: () -> Unit,
     onRefresh: () -> Unit,
     onSelectTab: (OttHomeTab) -> Unit,
@@ -1098,6 +1150,43 @@ private fun StrictGridScreenContent(
             trailingCount = "${items.size} titles",
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
         )
+        if (subFilters.size > 1) {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                items(subFilters, key = { "${activeTab.name}_sub_$it" }) { sub ->
+                    val selected = activeSubFilter.equals(sub, ignoreCase = true)
+                    val interaction = remember { MutableInteractionSource() }
+                    val focused by interaction.collectIsFocusedAsState()
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (selected) OttStudioPalette.StarkWhite else OttStudioPalette.CardSurface)
+                            .border(
+                                width = if (focused && !selected) 2.dp else 1.dp,
+                                color = if (focused && !selected) Color.White else OttStudioPalette.BorderHairline,
+                                shape = CircleShape,
+                            )
+                            .focusable(interactionSource = interaction)
+                            .clickable(
+                                interactionSource = interaction,
+                                indication = null,
+                            ) { onSelectSubFilter(sub) }
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    ) {
+                        Text(
+                            text = sub,
+                            color = if (selected) OttStudioPalette.DarkInk else OttStudioPalette.TextSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
         if (items.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -1192,9 +1281,16 @@ private fun DiscoverScreenContent(
     onSelectTab: (OttHomeTab) -> Unit,
     onSelectCategory: (OttHomeCategoryFilter) -> Unit,
     onSelectGenre: (String) -> Unit,
+    onSelectCountry: (DiscoverCountryOption) -> Unit,
+    onSelectSort: (DiscoverSortOption) -> Unit,
+    onClearFilters: () -> Unit,
+    onLoadMoreDiscover: () -> Unit,
     onSearchChange: (String) -> Unit,
     onOpenDetail: (UnifiedMedia) -> Unit,
 ) {
+    var showCountryMenu by remember { mutableStateOf(false) }
+    var showSortMenu by remember { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1213,10 +1309,25 @@ private fun DiscoverScreenContent(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.padding(horizontal = 20.dp),
         ) {
-            OttSectionHeader(
-                title = "Discover",
-                trailingCount = "${state.discoverGrid.size} titles",
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = "Search",
+                    color = OttStudioPalette.TextPrimary,
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.5).sp,
+                )
+                Text(
+                    text = "${state.discoverGrid.size} titles",
+                    color = OttStudioPalette.TextMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
 
             var localQuery by remember { mutableStateOf(state.searchQuery) }
             var lastTypedAtMs by remember { mutableLongStateOf(0L) }
@@ -1277,7 +1388,7 @@ private fun DiscoverScreenContent(
                         Box(contentAlignment = Alignment.CenterStart) {
                             if (localQuery.isEmpty()) {
                                 Text(
-                                    text = "Search movies, series, anime, kids...",
+                                    text = "Search movies, CID, TMKOC, shows, anime...",
                                     color = OttStudioPalette.TextMuted,
                                     fontSize = 14.sp,
                                     maxLines = 1,
@@ -1315,9 +1426,45 @@ private fun DiscoverScreenContent(
                 }
             }
 
+            if (localQuery.isBlank()) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(18.dp)
+                                .clip(CircleShape)
+                                .background(OttStudioPalette.StarkWhite),
+                        )
+                        Text(
+                            text = "Discover",
+                            color = OttStudioPalette.TextPrimary,
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                    Text(
+                        text = "Explore movies, Indian TV series, anime & kids animation",
+                        color = OttStudioPalette.TextMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            // Segmented Media Switcher (All / Movies / Series / Anime / Kids) - never clips labels
             LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xFF12141B))
+                    .border(1.dp, OttStudioPalette.BorderHairline, RoundedCornerShape(16.dp))
+                    .padding(4.dp),
             ) {
                 items(OttHomeCategoryFilter.entries, key = { it.name }) { cat ->
                     val active = state.activeCategory == cat
@@ -1325,27 +1472,248 @@ private fun DiscoverScreenContent(
                     val focused by interaction.collectIsFocusedAsState()
                     Box(
                         modifier = Modifier
-                            .clip(CircleShape)
-                            .background(if (active) OttStudioPalette.StarkWhite else OttStudioPalette.CardSurface)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (active) OttStudioPalette.StarkWhite else Color.Transparent)
                             .border(
-                                width = if (focused && !active) 2.dp else 1.dp,
-                                color = if (focused && !active) Color.White else OttStudioPalette.BorderHairline,
-                                shape = CircleShape,
+                                width = if (focused && !active) 1.5.dp else 0.dp,
+                                color = if (focused && !active) Color.White else Color.Transparent,
+                                shape = RoundedCornerShape(12.dp),
                             )
                             .focusable(interactionSource = interaction)
                             .clickable(
                                 interactionSource = interaction,
                                 indication = null,
                             ) { onSelectCategory(cat) }
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
                     ) {
                         Text(
                             text = cat.label,
                             color = if (active) OttStudioPalette.DarkInk else OttStudioPalette.TextSecondary,
-                            fontSize = 12.sp,
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                         )
+                    }
+                }
+            }
+
+            if (localQuery.isBlank()) {
+                // Country, Sort & Quick Genre Filter Row
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    item(key = "disc_country_btn") {
+                        Box {
+                            val countryActive = state.discoverCountry != DiscoverCountryOption.ALL
+                            val interaction = remember { MutableInteractionSource() }
+                            val focused by interaction.collectIsFocusedAsState()
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (countryActive) OttStudioPalette.StarkWhite.copy(alpha = 0.14f) else OttStudioPalette.CardSurface)
+                                    .border(
+                                        width = if (focused) 2.dp else 1.dp,
+                                        color = if (focused || countryActive) Color.White.copy(alpha = if (focused) 1f else 0.35f) else OttStudioPalette.BorderHairline,
+                                        shape = CircleShape,
+                                    )
+                                    .focusable(interactionSource = interaction)
+                                    .clickable(interactionSource = interaction, indication = null) {
+                                        showCountryMenu = true
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Tune,
+                                    contentDescription = null,
+                                    tint = OttStudioPalette.TextPrimary,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                                Text(
+                                    text = "Country: ${state.discoverCountry.label}",
+                                    color = OttStudioPalette.TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                                Icon(
+                                    imageVector = Icons.Outlined.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = OttStudioPalette.TextSecondary,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                            androidx.compose.material3.DropdownMenu(
+                                expanded = showCountryMenu,
+                                onDismissRequest = { showCountryMenu = false },
+                                containerColor = Color(0xFF171A24),
+                            ) {
+                                DiscoverCountryOption.entries.forEach { option ->
+                                    androidx.compose.material3.DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = option.label,
+                                                color = if (state.discoverCountry == option) Color.White else OttStudioPalette.TextSecondary,
+                                                fontWeight = if (state.discoverCountry == option) FontWeight.Bold else FontWeight.Normal,
+                                            )
+                                        },
+                                        onClick = {
+                                            showCountryMenu = false
+                                            onSelectCountry(option)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "disc_sort_btn") {
+                        Box {
+                            val interaction = remember { MutableInteractionSource() }
+                            val focused by interaction.collectIsFocusedAsState()
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(OttStudioPalette.CardSurface)
+                                    .border(
+                                        width = if (focused) 2.dp else 1.dp,
+                                        color = if (focused) Color.White else OttStudioPalette.BorderHairline,
+                                        shape = CircleShape,
+                                    )
+                                    .focusable(interactionSource = interaction)
+                                    .clickable(interactionSource = interaction, indication = null) {
+                                        showSortMenu = true
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                            ) {
+                                Text(
+                                    text = state.discoverSort.label,
+                                    color = OttStudioPalette.TextPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Icon(
+                                    imageVector = Icons.Outlined.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = OttStudioPalette.TextSecondary,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                            androidx.compose.material3.DropdownMenu(
+                                expanded = showSortMenu,
+                                onDismissRequest = { showSortMenu = false },
+                                containerColor = Color(0xFF171A24),
+                            ) {
+                                DiscoverSortOption.entries.forEach { sortOpt ->
+                                    androidx.compose.material3.DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = sortOpt.label,
+                                                color = if (state.discoverSort == sortOpt) Color.White else OttStudioPalette.TextSecondary,
+                                                fontWeight = if (state.discoverSort == sortOpt) FontWeight.Bold else FontWeight.Normal,
+                                            )
+                                        },
+                                        onClick = {
+                                            showSortMenu = false
+                                            onSelectSort(sortOpt)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    items(state.availableGenres, key = { "disc_g_$it" }) { genre ->
+                        val active = state.activeGenre.equals(genre, ignoreCase = true)
+                        val interaction = remember { MutableInteractionSource() }
+                        val focused by interaction.collectIsFocusedAsState()
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (active) OttStudioPalette.StarkWhite else OttStudioPalette.CardSurface)
+                                .border(
+                                    width = if (focused) 2.dp else 1.dp,
+                                    color = if (focused) Color.White else OttStudioPalette.BorderHairline,
+                                    shape = CircleShape,
+                                )
+                                .focusable(interactionSource = interaction)
+                                .clickable(
+                                    interactionSource = interaction,
+                                    indication = null,
+                                ) { onSelectGenre(genre) }
+                                .padding(horizontal = 13.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = genre,
+                                color = if (active) OttStudioPalette.DarkInk else OttStudioPalette.TextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
+                // Active Filter Pills + Clear all (clean removable tags when any filter active)
+                val hasActiveFilters = state.discoverCountry != DiscoverCountryOption.ALL ||
+                    state.activeGenre != "All" ||
+                    state.activeCategory != OttHomeCategoryFilter.ALL ||
+                    state.discoverSort != DiscoverSortOption.POPULAR
+                if (hasActiveFilters) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        if (state.discoverCountry != DiscoverCountryOption.ALL) {
+                            item(key = "tag_country") {
+                                ActiveFilterChip(
+                                    label = state.discoverCountry.label,
+                                    onRemove = { onSelectCountry(DiscoverCountryOption.ALL) },
+                                )
+                            }
+                        }
+                        if (state.activeCategory != OttHomeCategoryFilter.ALL) {
+                            item(key = "tag_category") {
+                                ActiveFilterChip(
+                                    label = state.activeCategory.label,
+                                    onRemove = { onSelectCategory(OttHomeCategoryFilter.ALL) },
+                                )
+                            }
+                        }
+                        if (state.activeGenre != "All") {
+                            item(key = "tag_genre") {
+                                ActiveFilterChip(
+                                    label = state.activeGenre,
+                                    onRemove = { onSelectGenre("All") },
+                                )
+                            }
+                        }
+                        if (state.discoverSort != DiscoverSortOption.POPULAR) {
+                            item(key = "tag_sort") {
+                                ActiveFilterChip(
+                                    label = state.discoverSort.label,
+                                    onRemove = { onSelectSort(DiscoverSortOption.POPULAR) },
+                                )
+                            }
+                        }
+                        item(key = "tag_clear_all") {
+                            Text(
+                                text = "Clear all",
+                                color = OttStudioPalette.TextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable(onClick = onClearFilters)
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -1353,52 +1721,51 @@ private fun DiscoverScreenContent(
 
         Spacer(Modifier.height(10.dp))
 
-        if (state.searchQuery.isBlank() && state.availableGenres.size > 1) {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                items(state.availableGenres, key = { it }) { genre ->
-                    val active = state.activeGenre.equals(genre, ignoreCase = true)
-                    val interaction = remember { MutableInteractionSource() }
-                    val focused by interaction.collectIsFocusedAsState()
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(if (active) OttStudioPalette.StarkWhite else OttStudioPalette.CardSurface)
-                            .border(
-                                width = if (focused) 2.dp else 1.dp,
-                                color = if (focused) Color.White else OttStudioPalette.BorderHairline,
-                                shape = CircleShape,
-                            )
-                            .focusable(interactionSource = interaction)
-                            .clickable(
-                                interactionSource = interaction,
-                                indication = null,
-                            ) { onSelectGenre(genre) }
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
-                    ) {
-                        Text(
-                            text = genre,
-                            color = if (active) OttStudioPalette.DarkInk else OttStudioPalette.TextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-        }
-
         val discoverGridState = rememberLazyGridState()
         val topResultId = state.discoverGrid.firstOrNull()?.id
-        LaunchedEffect(state.searchQuery, state.activeCategory, state.activeGenre, topResultId) {
+        LaunchedEffect(state.searchQuery, state.activeCategory, state.activeGenre, state.discoverCountry, state.discoverSort, topResultId) {
             if (state.discoverGrid.isNotEmpty()) {
                 discoverGridState.scrollToItem(0)
             }
         }
 
-        if (state.discoverGrid.isEmpty()) {
+        if (state.searchQuery.isBlank() && state.canLoadMoreDiscover) {
+            LaunchedEffect(discoverGridState, state.discoverGrid.size, state.isLoadingMoreDiscover, state.canLoadMoreDiscover) {
+                snapshotFlow {
+                    val info = discoverGridState.layoutInfo
+                    val total = info.totalItemsCount
+                    val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+                    total > 0 && lastVisible >= total - 8
+                }
+                    .distinctUntilChanged()
+                    .collect { nearBottom ->
+                        if (nearBottom && !state.isLoadingMoreDiscover && state.canLoadMoreDiscover) {
+                            onLoadMoreDiscover()
+                        }
+                    }
+            }
+        }
+
+        if (state.isLoadingDiscover && state.discoverGrid.isEmpty()) {
+            val gridCols = if (isWide) GridCells.Adaptive(minSize = cardWidth) else GridCells.Fixed(3)
+            LazyVerticalGrid(
+                columns = gridCols,
+                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 6.dp, bottom = bottomPad),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                items(9) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(0.667f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF14161D)),
+                    )
+                }
+            }
+        } else if (state.discoverGrid.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1431,73 +1798,463 @@ private fun DiscoverScreenContent(
                         onClick = { onOpenDetail(media) },
                     )
                 }
+                if (state.isLoadingMoreDiscover) {
+                    item(
+                        key = "disc_load_more",
+                        span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) },
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 12.dp),
+                        ) {
+                            androidx.compose.material3.CircularProgressIndicator(
+                                color = OttStudioPalette.StarkWhite,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Loading more...",
+                                color = OttStudioPalette.TextMuted,
+                                fontSize = 12.sp,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun FloatingBottomNavPill(
+private fun ActiveFilterChip(
+    label: String,
+    onRemove: () -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(Color(0xFF1A1D26))
+            .border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+            .clickable(onClick = onRemove)
+            .padding(horizontal = 11.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text = label,
+            color = Color.White,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Icon(
+            imageVector = Icons.Outlined.Close,
+            contentDescription = "Remove",
+            tint = Color.White.copy(alpha = 0.72f),
+            modifier = Modifier.size(13.dp),
+        )
+    }
+}
+
+@kotlin.OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SnvTwoTierBottomNavigation(
     activeTab: OttHomeTab,
+    showCategoryCapsule: Boolean,
     onSelectTab: (OttHomeTab) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
-        color = OttStudioPalette.NavBarGlass,
-        shape = CircleShape,
-        border = BorderStroke(1.dp, OttStudioPalette.BorderStrong),
-        shadowElevation = 0.dp,
-        modifier = modifier,
+    var categoryTrayExpanded by remember { mutableStateOf(false) }
+
+    // Distinct SNV TV Midnight Sapphire & Cyan Glass palette
+    val dockSurface = Color(0xF00A0C12)
+    val capsuleSurface = Color(0xE8161B28)
+    val capsuleBorder = Color(0xFF2B3552)
+    val snvIndigo = Color(0xFF6366F1)
+    val snvSky = Color(0xFF38BDF8)
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier.background(
+            Brush.verticalGradient(
+                0f to Color.Transparent,
+                0.30f to Color(0xB8090B10),
+                0.68f to dockSurface,
+                1f to Color(0xFF090B10),
+            ),
+        ),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+        // Expandable full Category Shelf triggered by the chevron (^) inside the floating capsule
+        AnimatedVisibility(
+            visible = showCategoryCapsule && categoryTrayExpanded,
+            enter = fadeIn(tween(180)) + expandVertically(expandFrom = Alignment.Bottom),
+            exit = fadeOut(tween(140)) + shrinkVertically(shrinkTowards = Alignment.Bottom),
         ) {
-            val items = listOf(
-                Triple(OttHomeTab.HOME, Icons.Outlined.Home, "Home"),
-                Triple(OttHomeTab.MOVIES, Icons.Outlined.Movie, "Movies"),
-                Triple(OttHomeTab.SERIES, Icons.Outlined.Tv, "Series"),
-                Triple(OttHomeTab.ANIME, Icons.Outlined.AutoAwesome, "Anime"),
-                Triple(OttHomeTab.LIVE_TV, Icons.Outlined.LiveTv, "Live"),
-                Triple(OttHomeTab.MY_LIST, Icons.Outlined.BookmarkBorder, "List"),
-                Triple(OttHomeTab.DISCOVER, Icons.Outlined.Search, "Search"),
-            )
-            items.forEach { (tab, icon, shortLabel) ->
-                val selected = activeTab == tab
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+            Surface(
+                color = Color(0xF2121622),
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, capsuleBorder),
+                shadowElevation = 0.dp,
+                modifier = Modifier
+                    .padding(horizontal = 24.dp, vertical = 8.dp)
+                    .widthIn(max = 360.dp),
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(12.dp),
+                ) {
+                    val trayTabs = listOf(
+                        OttHomeTab.HOME to "All",
+                        OttHomeTab.SERIES to "TV Series",
+                        OttHomeTab.MOVIES to "Movies",
+                        OttHomeTab.ANIME to "Anime",
+                        OttHomeTab.KIDS to "Kids & Cartoons",
+                        OttHomeTab.LIVE_TV to "Live TV",
+                    )
+                    trayTabs.forEach { (tab, label) ->
+                        val selected = activeTab == tab
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(
+                                    if (selected) {
+                                        Brush.horizontalGradient(listOf(snvIndigo, snvSky))
+                                    } else {
+                                        Brush.horizontalGradient(listOf(Color(0xFF1D2233), Color(0xFF1D2233)))
+                                    },
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = if (selected) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.08f),
+                                    shape = CircleShape,
+                                )
+                                .clickable {
+                                    categoryTrayExpanded = false
+                                    onSelectTab(tab)
+                                }
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Top Floating Row: Frosted Quick-Category Capsule + Circular Live TV Companion Orb
+        if (showCategoryCapsule) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(top = 4.dp, bottom = 10.dp),
+            ) {
+                Surface(
+                    color = capsuleSurface,
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, capsuleBorder),
+                    shadowElevation = 0.dp,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+                    ) {
+                        val quickCaps = listOf(
+                            OttHomeTab.SERIES to "TV",
+                            OttHomeTab.MOVIES to "Movies",
+                            OttHomeTab.ANIME to "Anime",
+                        )
+                        quickCaps.forEach { (tab, label) ->
+                            val selected = activeTab == tab
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (selected) snvIndigo.copy(alpha = 0.28f) else Color.Transparent,
+                                    )
+                                    .border(
+                                        width = if (selected) 1.dp else 0.dp,
+                                        color = if (selected) snvSky.copy(alpha = 0.55f) else Color.Transparent,
+                                        shape = CircleShape,
+                                    )
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) {
+                                        categoryTrayExpanded = false
+                                        onSelectTab(tab)
+                                    }
+                                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (selected) Color.White else Color.White.copy(alpha = 0.86f),
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 2.dp)
+                                .width(1.dp)
+                                .height(16.dp)
+                                .background(Color.White.copy(alpha = 0.16f)),
+                        )
+
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                ) { categoryTrayExpanded = !categoryTrayExpanded },
+                        ) {
+                            Icon(
+                                imageVector = if (categoryTrayExpanded) Icons.Outlined.KeyboardArrowDown else Icons.Outlined.KeyboardArrowUp,
+                                contentDescription = "More categories",
+                                tint = Color.White.copy(alpha = 0.88f),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+
+                // Circular Live TV Quick-Jump Companion Button (matching floating right-side orb)
+                val liveActive = activeTab == OttHomeTab.LIVE_TV
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
+                        .size(44.dp)
                         .clip(CircleShape)
-                        .background(if (selected) OttStudioPalette.StarkWhite else Color.Transparent)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) { onSelectTab(tab) }
-                        .padding(
-                            horizontal = if (selected) 12.dp else 10.dp,
-                            vertical = 9.dp,
-                        ),
+                        .background(
+                            Brush.linearGradient(
+                                listOf(
+                                    if (liveActive) snvIndigo else Color(0xFF192033),
+                                    if (liveActive) snvSky else Color(0xFF121624),
+                                ),
+                            ),
+                        )
+                        .border(
+                            width = if (liveActive) 1.5.dp else 1.dp,
+                            color = if (liveActive) Color.White.copy(alpha = 0.65f) else capsuleBorder,
+                            shape = CircleShape,
+                        )
+                        .clickable {
+                            categoryTrayExpanded = false
+                            onSelectTab(if (liveActive) OttHomeTab.HOME else OttHomeTab.LIVE_TV)
+                        },
                 ) {
                     Icon(
-                        imageVector = icon,
-                        contentDescription = tab.label,
-                        tint = if (selected) OttStudioPalette.DarkInk else OttStudioPalette.TextSecondary,
-                        modifier = Modifier.size(18.dp),
+                        imageVector = Icons.Outlined.LiveTv,
+                        contentDescription = "Live TV",
+                        tint = Color.White,
+                        modifier = Modifier.size(19.dp),
                     )
-                    if (selected) {
-                        Text(
-                            text = shortLabel,
-                            color = OttStudioPalette.DarkInk,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
+                    if (!liveActive) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(9.dp)
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(snvSky),
                         )
                     }
                 }
             }
         }
+
+        // Bottom Docked Bar (Home / Search / Kids / My List with top horizon active glow bar)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xF50A0C12))
+                .navigationBarsPadding(),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.7.dp)
+                    .background(Color.White.copy(alpha = 0.10f)),
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(62.dp)
+                    .padding(horizontal = 8.dp),
+            ) {
+                val homeSelected = activeTab == OttHomeTab.HOME ||
+                    activeTab == OttHomeTab.SERIES ||
+                    activeTab == OttHomeTab.MOVIES ||
+                    activeTab == OttHomeTab.ANIME
+                val searchSelected = activeTab == OttHomeTab.DISCOVER
+                val kidsSelected = activeTab == OttHomeTab.KIDS
+                val listSelected = activeTab == OttHomeTab.MY_LIST
+
+                SnvDockNavItem(
+                    label = "Home",
+                    icon = Icons.Outlined.Home,
+                    selected = homeSelected,
+                    accentStart = snvIndigo,
+                    accentEnd = snvSky,
+                    onClick = {
+                        categoryTrayExpanded = false
+                        onSelectTab(OttHomeTab.HOME)
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                SnvDockNavItem(
+                    label = "Search",
+                    icon = Icons.Outlined.Search,
+                    selected = searchSelected,
+                    accentStart = snvIndigo,
+                    accentEnd = snvSky,
+                    onClick = {
+                        categoryTrayExpanded = false
+                        onSelectTab(OttHomeTab.DISCOVER)
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                SnvDockNavItem(
+                    label = "Kids",
+                    icon = Icons.Outlined.ChildCare,
+                    selected = kidsSelected,
+                    accentStart = snvIndigo,
+                    accentEnd = snvSky,
+                    onClick = {
+                        categoryTrayExpanded = false
+                        onSelectTab(OttHomeTab.KIDS)
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                // Unique SNV Gradient Orb My List item on right edge
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) {
+                            categoryTrayExpanded = false
+                            onSelectTab(OttHomeTab.MY_LIST)
+                        },
+                ) {
+                    if (listSelected) {
+                        Box(
+                            modifier = Modifier
+                                .width(34.dp)
+                                .height(2.5.dp)
+                                .clip(CircleShape)
+                                .background(Brush.horizontalGradient(listOf(snvIndigo, snvSky))),
+                        )
+                        Spacer(Modifier.height(5.dp))
+                    } else {
+                        Spacer(Modifier.height(7.5.dp))
+                    }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(
+                                Brush.linearGradient(
+                                    listOf(snvIndigo, snvSky),
+                                ),
+                            )
+                            .border(
+                                width = if (listSelected) 1.5.dp else 0.dp,
+                                color = if (listSelected) Color.White else Color.Transparent,
+                                shape = CircleShape,
+                            ),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.BookmarkBorder,
+                            contentDescription = "My List",
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = "My List",
+                        color = if (listSelected) Color.White else Color.White.copy(alpha = 0.56f),
+                        fontSize = 11.sp,
+                        fontWeight = if (listSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SnvDockNavItem(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    accentStart: Color,
+    accentEnd: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = modifier
+            .fillMaxSize()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            ),
+    ) {
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .width(34.dp)
+                    .height(2.5.dp)
+                    .clip(CircleShape)
+                    .background(Brush.horizontalGradient(listOf(accentStart, accentEnd))),
+            )
+            Spacer(Modifier.height(5.dp))
+        } else {
+            Spacer(Modifier.height(7.5.dp))
+        }
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = if (selected) Color.White else Color.White.copy(alpha = 0.54f),
+            modifier = Modifier.size(22.dp),
+        )
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = label,
+            color = if (selected) Color.White else Color.White.copy(alpha = 0.54f),
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+        )
     }
 }
 
@@ -2494,13 +3251,35 @@ private fun ProviderGridPosterCard(
             overflow = TextOverflow.Ellipsis,
             lineHeight = 16.sp,
         )
-        media.year?.let {
-            Text(
-                text = it.toString(),
-                color = Color.White.copy(alpha = 0.54f),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-            )
+        if (media.rating > 0.0 || media.year != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (media.rating > 0.0) {
+                    Icon(
+                        imageVector = Icons.Outlined.Star,
+                        contentDescription = null,
+                        tint = Color(0xFFFACC15),
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Text(
+                        text = String.format(java.util.Locale.US, "%.1f", media.rating),
+                        color = Color.White.copy(alpha = 0.72f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                media.year?.let { y ->
+                    val prefix = if (media.rating > 0.0) "· " else ""
+                    Text(
+                        text = "$prefix$y",
+                        color = Color.White.copy(alpha = 0.54f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
         }
     }
 }
@@ -2742,6 +3521,39 @@ private fun CircleGlassIconBtn(
             tint = OttStudioPalette.StarkWhite,
             modifier = Modifier.size(19.dp),
         )
+    }
+}
+
+@Composable
+private fun MovieCategoryRowSkeleton(cardWidth: Dp) {
+    val shimmer = rememberOttShimmerBrush()
+    Column(
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(150.dp)
+                .height(18.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(shimmer),
+        )
+        LazyRow(
+            userScrollEnabled = false,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            items(6) {
+                Box(
+                    modifier = Modifier
+                        .width(cardWidth)
+                        .height(cardWidth * 1.5f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(shimmer),
+                )
+            }
+        }
     }
 }
 
