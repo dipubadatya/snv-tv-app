@@ -61,9 +61,9 @@ class NuvioScraperEngine(
     companion object {
         private const val NUVIO_CACHE_DIR = "nuvio_js_cache"
         private const val SCRIPT_CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
-        private const val PER_PROVIDER_TIMEOUT_MS = 5_500L
-        private const val BATCH_RACE_TIMEOUT_MS = 7_500L
-        private const val MAX_CONCURRENT_SCRAPERS = 8
+        private const val PER_PROVIDER_TIMEOUT_MS = 7_500L
+        private const val BATCH_RACE_TIMEOUT_MS = 12_000L
+        private const val MAX_CONCURRENT_SCRAPERS = 12
 
         // Providers requiring raw BitTorrent or Node core net/http2 modules are skipped cleanly
         private val SKIPPED_PROVIDER_IDS = setOf("torrentio", "vixsrc")
@@ -72,10 +72,10 @@ class NuvioScraperEngine(
         private val PRIORITY_ORDER_VOD = listOf(
             "hdhub4u",
             "moviesdrive",
-            "moviebox",
             "netmirror",
             "desiflix",
             "4khdhub",
+            "moviebox",
             "1shows",
             "moviesmod",
             "uhdmovies",
@@ -135,7 +135,7 @@ class NuvioScraperEngine(
             val topAnime = selectScrapersForQuery(scraperSupplier(), "tv", isAnime = true)
             (topVod + topAnime)
                 .distinctBy { it.id }
-                .take(10)
+                .take(14)
                 .map { spec -> async { runCatching { loadScraperScript(spec) } } }
                 .awaitAll()
         }
@@ -177,7 +177,7 @@ class NuvioScraperEngine(
         val loadedScripts = coroutineScope {
             selected.map { scraper ->
                 async(Dispatchers.IO) {
-                    val code = withTimeoutOrNull(3_800L) { loadScraperScript(scraper) }
+                    val code = withTimeoutOrNull(4_500L) { loadScraperScript(scraper) }
                     scraper to code
                 }
             }.awaitAll()

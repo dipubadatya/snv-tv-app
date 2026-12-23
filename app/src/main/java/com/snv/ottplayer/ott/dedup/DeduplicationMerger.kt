@@ -97,8 +97,11 @@ object DeduplicationMerger {
             val normTitle = normalizeTitle(incoming.title)
             val simpleTitle = simpleLowerTitle(incoming.title)
 
-            // 1) Exact TMDB / IMDB ID match (strongest)
-            val idMatchIdx = cleanTmdb?.let { tmdbIndex[it] } ?: cleanImdb?.let { imdbIndex[it] }
+            // 1) Exact TMDB / IMDB ID match scoped by media bucket (prevents TMDB Movie vs TV numeric ID collision)
+            val isEpisodic = incoming.type != MediaType.MOVIE
+            val scopedTmdbKey = cleanTmdb?.let { "${if (isEpisodic) "tv" else "movie"}:$it" }
+            val scopedImdbKey = cleanImdb?.let { "${if (isEpisodic) "tv" else "movie"}:$it" }
+            val idMatchIdx = scopedTmdbKey?.let { tmdbIndex[it] } ?: scopedImdbKey?.let { imdbIndex[it] }
 
             // 2) Normalized title match (respecting non-conflicting years & compatible media bucket)
             val titleMatchIdx = if (idMatchIdx != null) {
@@ -191,8 +194,9 @@ object DeduplicationMerger {
         normalizedTitleIndex: MutableMap<String, MutableList<Int>>,
         titleYearIndex: MutableMap<String, Int>,
     ) {
-        normalizeTmdbId(media.tmdbId)?.let { tmdbIndex.putIfAbsent(it, idx) }
-        normalizeImdbId(media.imdbId)?.let { imdbIndex.putIfAbsent(it, idx) }
+        val prefix = if (media.type != MediaType.MOVIE) "tv" else "movie"
+        normalizeTmdbId(media.tmdbId)?.let { tmdbIndex.putIfAbsent("$prefix:$it", idx) }
+        normalizeImdbId(media.imdbId)?.let { imdbIndex.putIfAbsent("$prefix:$it", idx) }
         val normTitle = normalizeTitle(media.title)
         if (normTitle.isNotEmpty()) {
             val bucket = normalizedTitleIndex.getOrPut(normTitle) { mutableListOf() }

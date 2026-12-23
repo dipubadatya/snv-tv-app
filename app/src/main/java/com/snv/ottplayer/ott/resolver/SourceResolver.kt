@@ -45,8 +45,29 @@ class SourceResolver(
 ) {
     companion object {
         const val VOD_USER_AGENT = "plaYtv/7.1.3 (Linux; Android 11) ExoPlayerLib/2.18.7"
-        const val DEFAULT_RESOLVE_TIMEOUT_MS = 10_000L
-        const val PER_SOURCE_PROBE_TIMEOUT_MS = 8_500L
+        const val DEFAULT_RESOLVE_TIMEOUT_MS = 15_000L
+        const val PER_SOURCE_PROBE_TIMEOUT_MS = 11_500L
+        const val NUVIO_PROBE_TIMEOUT_MS = 14_000L
+
+        fun streamMatchesPreferredLanguage(stream: ResolvedMediaStream, preferredLanguage: String?): Boolean {
+            val cleanPref = preferredLanguage?.trim().orEmpty()
+            if (cleanPref.isEmpty()) return false
+            val prefLower = cleanPref.lowercase(Locale.US)
+            if (stream.languages.any { it.equals(cleanPref, ignoreCase = true) }) return true
+            if (prefLower == "hindi" && stream.languages.any { it.equals("Dual Audio", ignoreCase = true) }) return true
+            val hint = "${stream.source.providerName} ${stream.description} ${stream.qualityLabel} ${stream.resolvedUrl}".lowercase(Locale.US)
+            return when {
+                prefLower == "hindi" -> hint.contains("hindi") || hint.contains("हिंदी") || hint.contains("dual audio") || hint.contains("dual-audio")
+                prefLower == "english" -> hint.contains("english") || hint.contains("dual audio") || hint.contains("dual-audio")
+                else -> hint.contains(prefLower)
+            }
+        }
+
+        fun preferredLanguageBonus(stream: ResolvedMediaStream, preferredLanguage: String?): Int {
+            val cleanPref = preferredLanguage?.trim().orEmpty()
+            if (cleanPref.isEmpty()) return 0
+            return if (streamMatchesPreferredLanguage(stream, cleanPref)) 450 else 0
+        }
 
         fun languagePriorityBonus(languages: List<String>, rawHint: String = ""): Int {
             val lower = rawHint.lowercase(Locale.US)
@@ -295,8 +316,9 @@ class SourceResolver(
      */
     suspend fun resolveProgressive(
         sources: List<MediaSource>,
-        earlyStartGraceMs: Long = 750L,
+        earlyStartGraceMs: Long = 1_150L,
         timeoutMs: Long = DEFAULT_RESOLVE_TIMEOUT_MS,
+        preferredLanguage: String? = null,
         onInitialPlayable: suspend (List<ResolvedMediaStream>) -> Unit,
         onStreamsUpdated: suspend (List<ResolvedMediaStream>) -> Unit = {},
     ): SourceResolutionReport = withContext(Dispatchers.IO) {
@@ -307,16 +329,21 @@ class SourceResolver(
         val initialTriggered = java.util.concurrent.atomic.AtomicBoolean(false)
         val initialSignal = kotlinx.coroutines.CompletableDeferred<Unit>()
         val emitMutex = kotlinx.coroutines.sync.Mutex()
+        val sortLanguage = preferredLanguage?.takeIf { it.isNotBlank() }
+
+        fun rankSnapshot(items: Collection<ResolvedMediaStream>): List<ResolvedMediaStream> = items
+            .asSequence()
+            .filter { it.isReachable }
+            .distinctBy { it.resolvedUrl.trim() }
+            .sortedWith(
+                compareByDescending<ResolvedMediaStream> { it.score + preferredLanguageBonus(it, sortLanguage) }
+                    .thenBy { it.source.priority }
+                    .thenBy { it.latencyMs },
+            )
+            .toList()
 
         suspend fun publishSnapshot(isFinal: Boolean) {
-            val snapshot = bag
-                .filter { it.isReachable }
-                .distinctBy { it.resolvedUrl.trim() }
-                .sortedWith(
-                    compareByDescending<ResolvedMediaStream> { it.score }
-                        .thenBy { it.source.priority }
-                        .thenBy { it.latencyMs },
-                )
+            val snapshot = rankSnapshot(bag)
             if (snapshot.isEmpty()) return
             if (!initialSignal.isCompleted) {
                 initialSignal.complete(Unit)
@@ -335,16 +362,17 @@ class SourceResolver(
             val watcherJob = async {
                 withTimeoutOrNull(timeoutMs) {
                     initialSignal.await()
-                    kotlinx.coroutines.delay(earlyStartGraceMs)
+                    val graceDeadline = System.currentTimeMillis() + earlyStartGraceMs.coerceAtLeast(0L)
+                    val targetLang = sortLanguage ?: "Hindi"
+                    while (System.currentTimeMillis() < graceDeadline) {
+                        if (bag.any { it.isReachable && streamMatchesPreferredLanguage(it, targetLang) }) {
+                            break
+                        }
+                        val remaining = (graceDeadline - System.currentTimeMillis()).coerceAtMost(120L)
+                        if (remaining > 0L) kotlinx.coroutines.delay(remaining)
+                    }
                     if (initialTriggered.compareAndSet(false, true)) {
-                        val firstBatch = bag
-                            .filter { it.isReachable }
-                            .distinctBy { it.resolvedUrl.trim() }
-                            .sortedWith(
-                                compareByDescending<ResolvedMediaStream> { it.score }
-                                    .thenBy { it.source.priority }
-                                    .thenBy { it.latencyMs },
-                            )
+                        val firstBatch = rankSnapshot(bag)
                         if (firstBatch.isNotEmpty()) {
                             onInitialPlayable(firstBatch)
                         }
@@ -369,14 +397,7 @@ class SourceResolver(
         }
 
         val resolved = bag.toList()
-        val reachable = resolved
-            .filter { it.isReachable }
-            .distinctBy { it.resolvedUrl.trim() }
-            .sortedWith(
-                compareByDescending<ResolvedMediaStream> { it.score }
-                    .thenBy { it.source.priority }
-                    .thenBy { it.latencyMs },
-            )
+        val reachable = rankSnapshot(resolved)
         if (reachable.isNotEmpty()) {
             if (initialTriggered.compareAndSet(false, true)) {
                 onInitialPlayable(reachable)
@@ -464,7 +485,7 @@ class SourceResolver(
             )
         }
         if (parsed.cleanUrl.startsWith("nuvio://", ignoreCase = true)) {
-            val nuvioStreams = withTimeoutOrNull(timeoutMs.coerceAtMost(PER_SOURCE_PROBE_TIMEOUT_MS)) {
+            val nuvioStreams = withTimeoutOrNull(timeoutMs.coerceAtMost(NUVIO_PROBE_TIMEOUT_MS)) {
                 if (onPartialStreams != null) {
                     nuvioResolver?.resolveNuvioUriProgressive(parsed.cleanUrl) { partial ->
                         onPartialStreams(partial)
@@ -682,12 +703,16 @@ class SourceResolver(
                     // returned 0 playable video streams (e.g. empty or zip-only packs), auto-probe S01E01
                     val bareSeriesMatch = STREMIO_BARE_SERIES_REGEX.matchEntire(finalUrl)
                     if (bareSeriesMatch != null) {
-                        val rawSeg = bareSeriesMatch.groupValues[2]
+                        val rawSeg = runCatching {
+                            java.net.URLDecoder.decode(bareSeriesMatch.groupValues[2], "UTF-8")
+                        }.getOrDefault(bareSeriesMatch.groupValues[2])
                         val colonCount = rawSeg.count { it == ':' }
                         val needsEpisodeSuffix = (!rawSeg.startsWith("tmdb:", true) && !rawSeg.startsWith("kitsu:", true) && colonCount == 0) ||
-                            ((rawSeg.startsWith("tmdb:", true) || rawSeg.startsWith("kitsu:", true)) && colonCount == 1)
+                            (rawSeg.startsWith("tmdb:", true) && colonCount == 1) ||
+                            (rawSeg.startsWith("kitsu:", true) && colonCount == 1)
                         if (needsEpisodeSuffix) {
-                            val ep1Url = "${bareSeriesMatch.groupValues[1]}:1:1.json"
+                            val epSuffix = if (rawSeg.startsWith("kitsu:", true)) ":1" else ":1:1"
+                            val ep1Url = "${bareSeriesMatch.groupValues[1]}$epSuffix.json"
                             val ep1Body = fetchTextUrl(ep1Url, headers)
                             if (!ep1Body.isNullOrBlank()) {
                                 val ep1Expanded = expandHubCloudIfNeeded(
