@@ -12,7 +12,10 @@ import com.snv.ottplayer.ott.model.ResolvedMediaStream
 import com.snv.ottplayer.ott.model.SeasonMeta
 import com.snv.ottplayer.ott.model.StreamFormat
 import com.snv.ottplayer.ott.model.UnifiedMedia
+import com.snv.ottplayer.ott.resolver.ContentIdSource
+import com.snv.ottplayer.ott.resolver.IdResolver
 import com.snv.ottplayer.ott.resolver.NuvioStreamResolver
+import com.snv.ottplayer.ott.resolver.ResolvedContentKind
 import com.snv.ottplayer.ott.resolver.SourceProbeResult
 import com.snv.ottplayer.ott.resolver.SourceProber
 import com.snv.ottplayer.ott.resolver.SourceResolver
@@ -1362,5 +1365,205 @@ class OttModuleTests {
         )
         val longName = com.snv.ottplayer.ott.ui.MoviePlayerViewModel.compactProviderName("SuperLongProviderNetwork · UltraFastStreamNode")
         assertTrue(longName.length <= 26)
+    }
+
+    @Test
+    fun stripEpisodeSuffixPreservesTmdbAndKitsuPrefixesAndMatchesEpisodesStrictly() {
+        assertEquals("tmdb:93405", OttFeedParser.stripEpisodeSuffixFromSeriesId("tmdb:93405"))
+        assertEquals("tmdb:93405", OttFeedParser.stripEpisodeSuffixFromSeriesId("tmdb:93405:2:5"))
+        assertEquals("kitsu:43806", OttFeedParser.stripEpisodeSuffixFromSeriesId("kitsu:43806:12"))
+        assertEquals("tt1396", OttFeedParser.stripEpisodeSuffixFromSeriesId("tt1396:1:4"))
+
+        val s1e1 = EpisodeItem(
+            id = "tmdb_93405_s1_e1",
+            season = 1,
+            episode = 1,
+            title = "Bread and Circuses",
+            sources = mutableListOf(MediaSource("HdHub", "https://cdn.example/s1e1.m3u8")),
+        )
+        val s2e3 = EpisodeItem(
+            id = "tmdb_93405_s2_e3",
+            season = 2,
+            episode = 3,
+            title = "Episode 3",
+            sources = mutableListOf(MediaSource("HdHub", "https://cdn.example/s2e3.m3u8")),
+        )
+        val series = UnifiedMedia(
+            id = "tmdb_93405",
+            title = "Squid Game",
+            type = MediaType.SERIES,
+            tmdbId = "93405",
+            sources = mutableListOf(MediaSource("RootFallback", "https://cdn.example/s1e1.m3u8")),
+            episodes = mutableListOf(s1e1, s2e3),
+        )
+
+        // Matches by season/episode even if Continue Watching stored Stremio-style id instead of tmdb_ id
+        val crossIdMatch = series.sourcesForEpisode("tt10919420:2:3")
+        assertEquals(listOf("https://cdn.example/s2e3.m3u8"), crossIdMatch.map { it.playUrl })
+
+        // Never returns S1E1 root sources for an unhydrated S3E4 episode
+        assertTrue(series.sourcesForEpisode("tmdb_93405_s3_e4").isEmpty())
+    }
+
+    @Test
+    fun resolveProgressiveWaitsBrieflyForHindiAndContinueWatchingPreservesAudioLanguage() = runBlocking {
+        val prober = SourceProber { url, _ ->
+            if (url.contains("hindi")) {
+                kotlinx.coroutines.delay(220L)
+                SourceProbeResult(url, "application/vnd.apple.mpegurl", reachable = true, isDirectMedia = true, latencyMs = 220L)
+            } else {
+                kotlinx.coroutines.delay(40L)
+                SourceProbeResult(url, "application/vnd.apple.mpegurl", reachable = true, isDirectMedia = true, latencyMs = 40L)
+            }
+        }
+        val resolver = SourceResolver(OkHttpClient(), customProber = prober)
+        var initialPickUrl = ""
+        resolver.resolveProgressive(
+            sources = listOf(
+                MediaSource("English Mirror", "https://eng.example/master.m3u8", priority = 1),
+                MediaSource("HDHub · Hindi Dual Audio", "https://hindi.example/master.m3u8", priority = 2, qualityHint = "1080p Hindi Dual Audio"),
+            ),
+            earlyStartGraceMs = 700L,
+            preferredLanguage = "Hindi",
+            onInitialPlayable = { initial ->
+                initialPickUrl = initial.first().resolvedUrl
+            },
+        )
+        assertEquals("https://hindi.example/master.m3u8", initialPickUrl)
+
+        val tracks = listOf(
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.Companion.AudioTrackCandidate(0, 0, "en", "English", 2, isSelected = false),
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.Companion.AudioTrackCandidate(1, 0, "hi", "Hindi", 2, isSelected = false),
+        )
+        assertEquals(
+            "hi",
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.pickPreferredAudioCandidate(tracks, preferredLanguage = "Hindi")?.language,
+        )
+        assertEquals(
+            "en",
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.pickPreferredAudioCandidate(tracks, preferredLanguage = "English")?.language,
+        )
+
+        val initialProgress = com.snv.ottplayer.ott.model.VodWatchProgressItem(
+            mediaId = "tmdb_555",
+            title = "Series One",
+            positionMs = 120_000L,
+            durationMs = 1_800_000L,
+            preferredAudioLanguage = "Hindi",
+            preferredProviderHint = "HDHub · Hindi",
+        )
+        val (queue1, _) = com.snv.ottplayer.ott.data.OttWatchProgressStore.applyProgressToQueue(emptyList(), initialProgress)
+        val nextCheckpointWithoutLang = initialProgress.copy(
+            positionMs = 240_000L,
+            preferredAudioLanguage = "",
+            preferredProviderHint = "",
+        )
+        val (queue2, _) = com.snv.ottplayer.ott.data.OttWatchProgressStore.applyProgressToQueue(queue1, nextCheckpointWithoutLang)
+        assertEquals("Hindi", queue2.first().preferredAudioLanguage)
+        assertEquals("HDHub · Hindi", queue2.first().preferredProviderHint)
+    }
+
+    @Test
+    fun searchMatcherResolvesIndianAbbreviationsAndDottedTitlesAccurately() {
+        val cid = UnifiedMedia(
+            id = "tmdb_61957",
+            title = "C.I.D.",
+            year = 1998,
+            poster = "https://image.tmdb.org/t/p/w500/cid.jpg",
+            type = MediaType.SERIES,
+            tmdbId = "61957",
+            originCountry = "IN",
+        )
+        val tmkoc = UnifiedMedia(
+            id = "tmdb_56275",
+            title = "Taarak Mehta Ka Ooltah Chashmah",
+            year = 2008,
+            poster = "https://image.tmdb.org/t/p/w500/tmkoc.jpg",
+            type = MediaType.SERIES,
+            tmdbId = "56275",
+            originCountry = "IN",
+        )
+        val unrelated = UnifiedMedia(
+            id = "tmdb_99999",
+            title = "Acid Rain Documentary",
+            year = 2021,
+            poster = "https://image.tmdb.org/t/p/w500/other.jpg",
+            type = MediaType.MOVIE,
+            tmdbId = "99999",
+        )
+
+        val expandedTmkoc = com.snv.ottplayer.ott.data.TmdbClient.expandSearchQueries("tmkoc")
+        assertTrue(expandedTmkoc.any { it.contains("Taarak Mehta", ignoreCase = true) })
+
+        val cidResults = com.snv.ottplayer.ott.data.OttSearchMatcher.filterAndSort(listOf(unrelated, tmkoc, cid), "cid")
+        assertEquals("tmdb_61957", cidResults.first().id)
+
+        val tmkocResults = com.snv.ottplayer.ott.data.OttSearchMatcher.filterAndSort(listOf(unrelated, cid, tmkoc), "tmkoc")
+        assertEquals(listOf("tmdb_56275"), tmkocResults.map { it.id })
+    }
+
+    @Test
+    fun idResolverBuildsStrictTvAndMovieUrlsAndAvoidsTmdbCollisions() {
+        val motuPatlu = IdResolver.parseContentId("tmdb:62715", rawType = "series", mediaType = MediaType.KIDS)
+        assertEquals(ContentIdSource.TMDB, motuPatlu.source)
+        assertEquals("62715", motuPatlu.id)
+        assertEquals(ResolvedContentKind.SERIES, motuPatlu.type)
+        val motuUrl = IdResolver.getTmdbDetailsUrl(motuPatlu, apiKey = "demo_key")!!
+        assertTrue(motuUrl.startsWith("https://api.themoviedb.org/3/tv/62715?"))
+        assertFalse(motuUrl.contains("/person/"))
+        assertFalse(motuUrl.contains("/movie/"))
+
+        val tmdbEpisode = IdResolver.parseContentId("tmdb:12345:1:2")
+        assertEquals(ContentIdSource.TMDB, tmdbEpisode.source)
+        assertEquals("12345", tmdbEpisode.id)
+        assertEquals(ResolvedContentKind.SERIES, tmdbEpisode.type)
+        assertEquals(1, tmdbEpisode.season)
+        assertEquals(2, tmdbEpisode.episode)
+
+        val onePieceImdb = IdResolver.parseContentId("tt0388629", rawType = "anime")
+        assertEquals(ContentIdSource.IMDB, onePieceImdb.source)
+        assertEquals("tt0388629", onePieceImdb.id)
+        assertEquals(ResolvedContentKind.SERIES, onePieceImdb.type)
+        assertTrue(onePieceImdb.isAnime)
+
+        val kitsuItem = IdResolver.parseContentId("kitsu:21")
+        assertEquals(ContentIdSource.KITSU, kitsuItem.source)
+        assertEquals("21", kitsuItem.id)
+        assertEquals(ResolvedContentKind.SERIES, kitsuItem.type)
+        assertTrue(kitsuItem.isAnime)
+
+        // Same numeric TMDB ID across Movie vs Series must never collapse into one card
+        val movieWithSameTmdbId = UnifiedMedia(
+            id = "tmdb_movie_62715",
+            title = "Some Film",
+            type = MediaType.MOVIE,
+            tmdbId = "62715",
+        )
+        val seriesWithSameTmdbId = UnifiedMedia(
+            id = "tmdb_tv_62715",
+            title = "Motu Patlu",
+            type = MediaType.SERIES,
+            tmdbId = "62715",
+        )
+        val merged = DeduplicationMerger.merge(listOf(movieWithSameTmdbId, seriesWithSameTmdbId))
+        assertEquals(2, merged.size)
+    }
+
+    @Test
+    fun remoteConfigParsesUseDynamicCatalogFeatureFlagSafely() {
+        val disabledJson = """
+            {
+              "features": { "use_dynamic_catalog": false },
+              "playlists": []
+            }
+        """.trimIndent()
+        assertFalse(RemotePlaylistConfigParser.parseConfig(disabledJson).useDynamicCatalog)
+
+        val legacyWithoutFeaturesJson = """
+            {
+              "playlists": []
+            }
+        """.trimIndent()
+        assertTrue(RemotePlaylistConfigParser.parseConfig(legacyWithoutFeaturesJson).useDynamicCatalog)
     }
 }
