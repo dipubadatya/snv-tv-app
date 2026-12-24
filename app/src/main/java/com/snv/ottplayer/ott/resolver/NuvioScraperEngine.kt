@@ -61,8 +61,8 @@ class NuvioScraperEngine(
     companion object {
         private const val NUVIO_CACHE_DIR = "nuvio_js_cache"
         private const val SCRIPT_CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
-        private const val PER_PROVIDER_TIMEOUT_MS = 7_500L
-        private const val BATCH_RACE_TIMEOUT_MS = 12_000L
+        private const val PER_PROVIDER_TIMEOUT_MS = 6_500L
+        private const val BATCH_RACE_TIMEOUT_MS = 9_500L
         private const val MAX_CONCURRENT_SCRAPERS = 12
 
         // Providers requiring raw BitTorrent or Node core net/http2 modules are skipped cleanly
@@ -114,9 +114,9 @@ class NuvioScraperEngine(
     private var runtimeLoaded: Boolean = false
 
     private val bridgeHttpClient: OkHttpClient = baseHttpClient.newBuilder()
-        .connectTimeout(7_000L, TimeUnit.MILLISECONDS)
-        .readTimeout(9_000L, TimeUnit.MILLISECONDS)
-        .writeTimeout(7_000L, TimeUnit.MILLISECONDS)
+        .connectTimeout(4_500L, TimeUnit.MILLISECONDS)
+        .readTimeout(6_500L, TimeUnit.MILLISECONDS)
+        .writeTimeout(4_500L, TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -130,7 +130,7 @@ class NuvioScraperEngine(
     fun warmUpInBackground() {
         if (!warmUpStarted.compareAndSet(false, true)) return
         engineScope.launch {
-            runCatching { ensureRuntimeReady() }
+            val runtimeJob = async { runCatching { ensureRuntimeReady() } }
             val topVod = selectScrapersForQuery(scraperSupplier(), "movie", isAnime = false)
             val topAnime = selectScrapersForQuery(scraperSupplier(), "tv", isAnime = true)
             (topVod + topAnime)
@@ -138,6 +138,7 @@ class NuvioScraperEngine(
                 .take(14)
                 .map { spec -> async { runCatching { loadScraperScript(spec) } } }
                 .awaitAll()
+            runtimeJob.await()
         }
     }
 
@@ -156,10 +157,6 @@ class NuvioScraperEngine(
         val season = parsed.getQueryParameter("s")?.toIntOrNull() ?: 0
         val episode = parsed.getQueryParameter("e")?.toIntOrNull() ?: 0
 
-        val resolvedTmdb = rawTmdb.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
-            ?: resolveTmdbFromImdb(rawImdb, rawType)
-            ?: return emptyList()
-
         val allScrapers = scraperSupplier()
         if (allScrapers.isEmpty()) return emptyList()
 
@@ -171,31 +168,32 @@ class NuvioScraperEngine(
         )
         if (selected.isEmpty()) return emptyList()
 
-        if (!ensureRuntimeReady()) return emptyList()
-
-        // Preload provider JS scripts before starting the scrape race timer so cold GitHub fetch never steals execution budget
-        val loadedScripts = coroutineScope {
-            selected.map { scraper ->
-                async(Dispatchers.IO) {
-                    val code = withTimeoutOrNull(4_500L) { loadScraperScript(scraper) }
-                    scraper to code
-                }
-            }.awaitAll()
-        }.filter { it.second != null }
-
-        if (loadedScripts.isEmpty()) return emptyList()
-
         val bag = ConcurrentLinkedQueue<ResolvedMediaStream>()
         val emitMutex = kotlinx.coroutines.sync.Mutex()
-        withTimeoutOrNull(BATCH_RACE_TIMEOUT_MS) {
-            coroutineScope {
-                loadedScripts.map { (scraper, scriptText) ->
+
+        coroutineScope {
+            // Prepare WebView runtime & TMDB ID resolution concurrently so cold starts never stack sequentially
+            val runtimeReadyDeferred = async { ensureRuntimeReady() }
+            val resolvedTmdb = if (rawTmdb.isNotBlank() && rawTmdb.all(Char::isDigit)) {
+                rawTmdb
+            } else {
+                resolveTmdbFromImdb(rawImdb, rawType)
+            }
+            if (resolvedTmdb.isNullOrBlank()) {
+                runtimeReadyDeferred.cancel()
+                return@coroutineScope
+            }
+
+            withTimeoutOrNull(BATCH_RACE_TIMEOUT_MS) {
+                selected.map { scraper ->
                     async(Dispatchers.IO) {
+                        val scriptText = withTimeoutOrNull(3_000L) { loadScraperScript(scraper) } ?: return@async
+                        if (!runtimeReadyDeferred.await()) return@async
                         val started = System.nanoTime()
                         val rawJson = withTimeoutOrNull(PER_PROVIDER_TIMEOUT_MS) {
                             runScraperJs(
                                 scraper = scraper,
-                                preloadedScript = scriptText!!,
+                                preloadedScript = scriptText,
                                 tmdbId = resolvedTmdb,
                                 mediaType = nuvioMediaType,
                                 season = season,
@@ -401,7 +399,7 @@ class NuvioScraperEngine(
 
         val metaType = if (rawType == "series" || rawType == "tv" || rawType == "anime") "series" else "movie"
         return withContext(Dispatchers.IO) {
-            withTimeoutOrNull(5_000L) {
+            withTimeoutOrNull(3_000L) {
                 val url = "https://v3-cinemeta.strem.io/meta/$metaType/$normalizedImdb.json"
                 val req = Request.Builder()
                     .url(url)

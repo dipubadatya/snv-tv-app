@@ -45,9 +45,9 @@ class SourceResolver(
 ) {
     companion object {
         const val VOD_USER_AGENT = "plaYtv/7.1.3 (Linux; Android 11) ExoPlayerLib/2.18.7"
-        const val DEFAULT_RESOLVE_TIMEOUT_MS = 15_000L
-        const val PER_SOURCE_PROBE_TIMEOUT_MS = 11_500L
-        const val NUVIO_PROBE_TIMEOUT_MS = 14_000L
+        const val DEFAULT_RESOLVE_TIMEOUT_MS = 10_000L
+        const val PER_SOURCE_PROBE_TIMEOUT_MS = 6_500L
+        const val NUVIO_PROBE_TIMEOUT_MS = 9_500L
 
         fun streamMatchesPreferredLanguage(stream: ResolvedMediaStream, preferredLanguage: String?): Boolean {
             val cleanPref = preferredLanguage?.trim().orEmpty()
@@ -296,9 +296,9 @@ class SourceResolver(
     }
 
     private val probeClient: OkHttpClient = httpClient.newBuilder()
-        .connectTimeout(8_000L, TimeUnit.MILLISECONDS)
-        .readTimeout(20_000L, TimeUnit.MILLISECONDS)
-        .writeTimeout(8_000L, TimeUnit.MILLISECONDS)
+        .connectTimeout(4_500L, TimeUnit.MILLISECONDS)
+        .readTimeout(7_500L, TimeUnit.MILLISECONDS)
+        .writeTimeout(4_500L, TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -316,7 +316,7 @@ class SourceResolver(
      */
     suspend fun resolveProgressive(
         sources: List<MediaSource>,
-        earlyStartGraceMs: Long = 1_150L,
+        earlyStartGraceMs: Long = 450L,
         timeoutMs: Long = DEFAULT_RESOLVE_TIMEOUT_MS,
         preferredLanguage: String? = null,
         onInitialPlayable: suspend (List<ResolvedMediaStream>) -> Unit,
@@ -601,11 +601,11 @@ class SourceResolver(
         }
         val firstAttempt = executeSingleProbeAttempt(normalizedInput, headers, source)
         val shouldRetryTransient = !firstAttempt.reachable &&
-            (firstAttempt.httpCode == -1 || firstAttempt.httpCode == 429 || firstAttempt.httpCode in 500..599)
+            (firstAttempt.httpCode == 429 || firstAttempt.httpCode in 500..599)
         if (!shouldRetryTransient) {
             return firstAttempt
         }
-        runCatching { Thread.sleep(280L) }
+        runCatching { Thread.sleep(120L) }
         return executeSingleProbeAttempt(normalizedInput, headers, source)
     }
 

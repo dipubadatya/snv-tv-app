@@ -185,6 +185,7 @@ class OttVodPlayerManager(
     private var useSoftwareDecoderFallback: Boolean = false
     private var useSoftwareAudioFallback: Boolean = false
     private var hasUserManuallySelectedAudio: Boolean = false
+    private var hasUserEnabledSubtitles: Boolean = false
     private var preferredAudioLanguage: String = "Hindi"
     private var stallTickCount: Int = 0
     private var lastStallCheckedPos: Long = -1L
@@ -400,7 +401,7 @@ class OttVodPlayerManager(
                                     label = langName,
                                     language = fmt.language.orEmpty(),
                                     detail = fmt.sampleMimeType?.substringAfter('/').orEmpty(),
-                                    isSelected = group.isTrackSelected(tIdx),
+                                    isSelected = hasUserEnabledSubtitles && group.isTrackSelected(tIdx),
                                 ),
                             )
                         }
@@ -436,6 +437,22 @@ class OttVodPlayerManager(
                         q.label.removeSuffix("p").toIntOrNull() ?: 0
                     },
                 )
+            }
+
+            // Guarantee subtitles remain OFF unless user explicitly enabled a subtitle track
+            if (!hasUserEnabledSubtitles) {
+                val hasActiveTextGroup = tracks.groups.any { g ->
+                    g.type == C.TRACK_TYPE_TEXT && (0 until g.length).any { idx -> g.isTrackSelected(idx) }
+                }
+                if (hasActiveTextGroup) {
+                    trackSelector?.let { selector ->
+                        selector.parameters = selector.buildUponParameters()
+                            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                            .setSelectUndeterminedTextLanguage(false)
+                            .build()
+                    }
+                }
             }
 
             // Auto-select saved Continue Watching / default Hindi track even when track metadata only stores "und" + label
@@ -590,7 +607,13 @@ class OttVodPlayerManager(
             parameters = buildUponParameters()
                 .setPreferredAudioLanguages(*preferredAudioCodesForLanguage(preferredAudioLanguage))
                 .setPreferredAudioRoleFlags(C.ROLE_FLAG_MAIN)
-                .setPreferredTextLanguage("en")
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !hasUserEnabledSubtitles)
+                .setSelectUndeterminedTextLanguage(false)
+                .apply {
+                    if (!hasUserEnabledSubtitles) {
+                        clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    }
+                }
                 .setAudioOffloadPreferences(offloadDisabled)
                 .setExceedAudioConstraintsIfNecessary(true)
                 .setAllowAudioMixedDecoderSupportAdaptiveness(true)
@@ -646,6 +669,13 @@ class OttVodPlayerManager(
             selector.parameters = selector.buildUponParameters()
                 .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
                 .setPreferredAudioLanguages(*preferredAudioCodesForLanguage(this.preferredAudioLanguage))
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !hasUserEnabledSubtitles)
+                .setSelectUndeterminedTextLanguage(false)
+                .apply {
+                    if (!hasUserEnabledSubtitles) {
+                        clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    }
+                }
                 .build()
         }
         val parsed = StreamHeaderParser.parse(stream.resolvedUrl, stream.headers)
@@ -713,7 +743,7 @@ class OttVodPlayerManager(
                 .setMimeType(subMime)
                 .setLanguage(sub.language.ifBlank { "en" })
                 .setLabel(sub.name.ifBlank { sub.language.uppercase(Locale.US) })
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                .setSelectionFlags(0)
                 .build()
         }
 
@@ -767,12 +797,14 @@ class OttVodPlayerManager(
         val selector = trackSelector ?: return
         val builder = selector.buildUponParameters()
         if (option == null) {
+            hasUserEnabledSubtitles = false
             selector.parameters = builder
                 .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                 .build()
         } else {
             val group = currentTracks.groups.getOrNull(option.groupIndex) ?: return
+            hasUserEnabledSubtitles = true
             selector.parameters = builder
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                 .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
