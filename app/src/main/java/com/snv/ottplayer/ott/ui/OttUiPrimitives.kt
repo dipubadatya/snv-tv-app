@@ -1,21 +1,26 @@
 package com.snv.ottplayer.ott.ui
 
+import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.Build
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -24,6 +29,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,39 +38,59 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.LiveTv
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Replay
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import coil.ImageLoader
 import coil.compose.AsyncImage
@@ -99,6 +125,41 @@ internal object OttStudioPalette {
     val TextPrimary = Color(0xFFFAFAFA)
     val TextSecondary = Color(0xB8FFFFFF)
     val TextMuted = Color(0x75FFFFFF)
+}
+
+internal object OttMotion {
+    val DecelEasing = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+    const val FOCUS_DURATION_MS = 140
+    const val TAB_ENTER_MS = 190
+    const val TAB_EXIT_MS = 120
+    const val FOCUS_SCALE = 1.06f
+    const val PRESS_SCALE = 0.97f
+}
+
+internal fun Activity.applySmoothOpenTransition() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        overrideActivityTransition(
+            Activity.OVERRIDE_TRANSITION_OPEN,
+            android.R.anim.fade_in,
+            android.R.anim.fade_out,
+        )
+    } else {
+        @Suppress("DEPRECATION")
+        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+    }
+}
+
+internal fun Activity.applySmoothCloseTransition() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        overrideActivityTransition(
+            Activity.OVERRIDE_TRANSITION_CLOSE,
+            android.R.anim.fade_in,
+            android.R.anim.fade_out,
+        )
+    } else {
+        @Suppress("DEPRECATION")
+        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+    }
 }
 
 object OttCoilImageLoader {
@@ -186,6 +247,16 @@ internal fun rememberOttShimmerBrush(): Brush {
     )
 }
 
+/**
+ * Self-stopping shimmer placeholder. Compose only inside an active loading guard
+ * so its InfiniteTransition stops and disposes the moment the content loads.
+ */
+@Composable
+internal fun OttShimmerBox(modifier: Modifier = Modifier) {
+    val brush = rememberOttShimmerBrush()
+    Box(modifier = modifier.background(brush))
+}
+
 @Composable
 internal fun OttPrimaryButton(
     label: String,
@@ -200,14 +271,11 @@ internal fun OttPrimaryButton(
     val isFocused by interaction.collectIsFocusedAsState()
     val scale by animateFloatAsState(
         targetValue = when {
-            isPressed -> 0.97f
-            isFocused -> 1.05f
+            isPressed -> OttMotion.PRESS_SCALE
+            isFocused -> 1.04f
             else -> 1f
         },
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow,
-        ),
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
         label = "ottBtnScale",
     )
     val bg = if (filledWhite) OttStudioPalette.StarkWhite else OttStudioPalette.GlassFill
@@ -328,16 +396,18 @@ internal fun ImdbRatingBadge(rating: Double) {
  * - Automatic 1x retry fallback to secondary/backdrop URL on error
  * - Smooth 1.08x TV remote focus scale + outer luminous glow border
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun OttPosterCard(
     media: UnifiedMedia,
     cardWidth: Dp,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
-    val shimmerBrush = rememberOttShimmerBrush()
     val interaction = remember { MutableInteractionSource() }
     val isFocused by interaction.collectIsFocusedAsState()
     val isPressed by interaction.collectIsPressedAsState()
@@ -356,19 +426,16 @@ internal fun OttPosterCard(
 
     val scale by animateFloatAsState(
         targetValue = when {
-            isPressed -> 0.97f
-            isFocused -> 1.08f
+            isPressed -> OttMotion.PRESS_SCALE
+            isFocused -> OttMotion.FOCUS_SCALE
             else -> 1f
         },
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioNoBouncy,
-            stiffness = Spring.StiffnessMediumLow,
-        ),
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
         label = "posterScale_${media.id}",
     )
     val borderColor by animateColorAsState(
         targetValue = if (isFocused) OttStudioPalette.StarkWhite else OttStudioPalette.BorderHairline,
-        animationSpec = tween(150),
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
         label = "posterBorder_${media.id}",
     )
 
@@ -381,10 +448,16 @@ internal fun OttPosterCard(
                 scaleY = scale
             }
             .focusable(interactionSource = interaction)
-            .clickable(
+            .combinedClickable(
                 interactionSource = interaction,
                 indication = null,
                 onClick = onClick,
+                onLongClick = onLongClick?.let { callback ->
+                    {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        callback()
+                    }
+                },
             ),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -413,7 +486,7 @@ internal fun OttPosterCard(
                 val request = remember(activeUrl) {
                     ImageRequest.Builder(context)
                         .data(activeUrl)
-                        .crossfade(200)
+                        .crossfade(160)
                         .bitmapConfig(Bitmap.Config.RGB_565)
                         .allowHardware(true)
                         .build()
@@ -442,11 +515,7 @@ internal fun OttPosterCard(
             }
 
             if (isLoadingImg && !imgFailedCompletely) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(shimmerBrush),
-                )
+                OttShimmerBox(modifier = Modifier.fillMaxSize())
             } else if (imgFailedCompletely) {
                 Box(
                     modifier = Modifier
@@ -530,15 +599,24 @@ internal fun OttLiveChannelCard(
 ) {
     val context = LocalContext.current
     val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
-    val shimmer = rememberOttShimmerBrush()
     val interaction = remember { MutableInteractionSource() }
     val isFocused by interaction.collectIsFocusedAsState()
+    val isPressed by interaction.collectIsPressedAsState()
     var isLoadingLogo by remember(channel.id) { mutableStateOf(channel.poster.isNotBlank()) }
 
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) 1.08f else 1f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+        targetValue = when {
+            isPressed -> OttMotion.PRESS_SCALE
+            isFocused -> OttMotion.FOCUS_SCALE
+            else -> 1f
+        },
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
         label = "ottLiveCard_${channel.id}",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (isFocused) OttStudioPalette.StarkWhite else OttStudioPalette.BorderHairline,
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
+        label = "ottLiveBorder_${channel.id}",
     )
 
     Column(
@@ -553,7 +631,7 @@ internal fun OttLiveChannelCard(
             .background(if (isFocused) OttStudioPalette.CardElevated else OttStudioPalette.CardSurface)
             .border(
                 width = if (isFocused) 2.dp else 1.dp,
-                color = if (isFocused) OttStudioPalette.StarkWhite else OttStudioPalette.BorderHairline,
+                color = borderColor,
                 shape = RoundedCornerShape(12.dp),
             )
             .focusable(interactionSource = interaction)
@@ -573,12 +651,16 @@ internal fun OttLiveChannelCard(
             contentAlignment = Alignment.Center,
         ) {
             if (channel.poster.isNotBlank()) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
+                val request = remember(channel.poster) {
+                    ImageRequest.Builder(context)
                         .data(channel.poster)
-                        .crossfade(200)
+                        .crossfade(160)
                         .bitmapConfig(Bitmap.Config.RGB_565)
-                        .build(),
+                        .allowHardware(true)
+                        .build()
+                }
+                AsyncImage(
+                    model = request,
                     imageLoader = imageLoader,
                     contentDescription = channel.title,
                     contentScale = ContentScale.Fit,
@@ -598,7 +680,7 @@ internal fun OttLiveChannelCard(
                 )
             }
             if (isLoadingLogo) {
-                Box(modifier = Modifier.fillMaxSize().background(shimmer))
+                OttShimmerBox(modifier = Modifier.fillMaxSize())
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -646,24 +728,39 @@ internal fun OttLiveChannelCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun OttContinueWatchingCard(
     item: VodWatchProgressItem,
     cardWidth: Dp,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
-    val shimmer = rememberOttShimmerBrush()
     val interaction = remember { MutableInteractionSource() }
     val isFocused by interaction.collectIsFocusedAsState()
-    var isLoadingImg by remember(item.mediaId) { mutableStateOf(true) }
+    val isPressed by interaction.collectIsPressedAsState()
+    val art = remember(item.mediaId, item.backdrop, item.poster) {
+        OttImageUrlHelper.optimizeBackdrop(item.backdrop.ifBlank { item.poster })
+    }
+    var isLoadingImg by remember(item.mediaId, art) { mutableStateOf(art.isNotBlank()) }
 
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) 1.08f else 1f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow),
+        targetValue = when {
+            isPressed -> OttMotion.PRESS_SCALE
+            isFocused -> OttMotion.FOCUS_SCALE
+            else -> 1f
+        },
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
         label = "cwScale_${item.mediaId}",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (isFocused) OttStudioPalette.StarkWhite else OttStudioPalette.BorderHairline,
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
+        label = "cwBorder_${item.mediaId}",
     )
 
     Column(
@@ -676,10 +773,16 @@ internal fun OttContinueWatchingCard(
                 scaleY = scale
             }
             .focusable(interactionSource = interaction)
-            .clickable(
+            .combinedClickable(
                 interactionSource = interaction,
                 indication = null,
                 onClick = onClick,
+                onLongClick = onLongClick?.let { callback ->
+                    {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        callback()
+                    }
+                },
             ),
     ) {
         Box(
@@ -690,18 +793,21 @@ internal fun OttContinueWatchingCard(
                 .background(OttStudioPalette.CardSurface)
                 .border(
                     width = if (isFocused) 2.dp else 1.dp,
-                    color = if (isFocused) OttStudioPalette.StarkWhite else OttStudioPalette.BorderHairline,
+                    color = borderColor,
                     shape = RoundedCornerShape(12.dp),
                 ),
         ) {
-            val art = OttImageUrlHelper.optimizeBackdrop(item.backdrop.ifBlank { item.poster })
             if (art.isNotBlank()) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
+                val request = remember(art) {
+                    ImageRequest.Builder(context)
                         .data(art)
-                        .crossfade(200)
+                        .crossfade(160)
                         .bitmapConfig(Bitmap.Config.RGB_565)
-                        .build(),
+                        .allowHardware(true)
+                        .build()
+                }
+                AsyncImage(
+                    model = request,
                     imageLoader = imageLoader,
                     contentDescription = item.title,
                     contentScale = ContentScale.Crop,
@@ -712,7 +818,7 @@ internal fun OttContinueWatchingCard(
                 )
             }
             if (isLoadingImg && art.isNotBlank()) {
-                Box(modifier = Modifier.fillMaxSize().background(shimmer))
+                OttShimmerBox(modifier = Modifier.fillMaxSize())
             }
             Box(
                 modifier = Modifier
@@ -812,5 +918,600 @@ internal fun OttStatusChip(
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
         )
+    }
+}
+
+@Composable
+internal fun OttPosterContextMenuDialog(
+    media: UnifiedMedia,
+    isInLibrary: Boolean,
+    isWatched: Boolean,
+    onToggleLibrary: () -> Unit,
+    onToggleWatched: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
+    val firstFocus = remember { FocusRequester() }
+    val posterUrl = remember(media.id, media.poster, media.backdrop) {
+        OttImageUrlHelper.optimizePoster(media.poster.ifBlank { media.backdrop })
+    }
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(media.id) {
+        visible = true
+        runCatching { firstFocus.requestFocus() }
+    }
+    val cardScale by animateFloatAsState(
+        targetValue = if (visible) 1f else 0.94f,
+        animationSpec = tween(durationMillis = 160, easing = OttMotion.DecelEasing),
+        label = "posterHoldScale",
+    )
+    val cardAlpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(durationMillis = 150, easing = OttMotion.DecelEasing),
+        label = "posterHoldAlpha",
+    )
+
+    val subtitleLabel = remember(media.year, media.type) {
+        media.year?.toString() ?: when (media.type) {
+            MediaType.SERIES -> "Series"
+            MediaType.ANIME -> "Anime"
+            MediaType.KIDS -> "Kids"
+            MediaType.MOVIE -> "Movie"
+            else -> ""
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xDA07080C))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                )
+                .padding(horizontal = 24.dp, vertical = 32.dp),
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .widthIn(min = 244.dp, max = 310.dp)
+                    .graphicsLayer {
+                        scaleX = cardScale
+                        scaleY = cardScale
+                        alpha = cardAlpha
+                    }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    ),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(184.dp)
+                        .aspectRatio(2f / 3f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(OttStudioPalette.CardSurface)
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (posterUrl.isNotBlank()) {
+                        AsyncImage(
+                            model = ImageRequest.Builder(context)
+                                .data(posterUrl)
+                                .crossfade(160)
+                                .bitmapConfig(Bitmap.Config.RGB_565)
+                                .allowHardware(true)
+                                .build(),
+                            imageLoader = imageLoader,
+                            contentDescription = media.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.Movie,
+                            contentDescription = null,
+                            tint = OttStudioPalette.TextMuted,
+                            modifier = Modifier.size(36.dp),
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+
+                Text(
+                    text = media.title,
+                    color = OttStudioPalette.TextPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitleLabel.isNotBlank()) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = subtitleLabel,
+                        color = OttStudioPalette.TextSecondary.copy(alpha = 0.65f),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+
+                Spacer(Modifier.height(18.dp))
+
+                OttHoldMenuContainer {
+                    OttHoldMenuRow(
+                        label = if (isInLibrary) "Added to library" else "Add to library",
+                        icon = if (isInLibrary) Icons.Outlined.Check else Icons.Outlined.Add,
+                        accentTint = if (isInLibrary) OttStudioPalette.Emerald else OttStudioPalette.TextPrimary,
+                        modifier = Modifier.focusRequester(firstFocus),
+                        onClick = {
+                            onToggleLibrary()
+                            onDismiss()
+                        },
+                    )
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                    OttHoldMenuRow(
+                        label = if (isWatched) "Marked as watched" else "Mark as watched",
+                        icon = Icons.Outlined.CheckCircle,
+                        accentTint = if (isWatched) OttStudioPalette.Emerald else OttStudioPalette.TextPrimary,
+                        onClick = {
+                            onToggleWatched()
+                            onDismiss()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun OttContinueWatchingContextMenuDialog(
+    item: VodWatchProgressItem,
+    isWatched: Boolean,
+    onGoToDetails: () -> Unit,
+    onPlayManually: () -> Unit,
+    onStartFromBeginning: () -> Unit,
+    onToggleWatched: () -> Unit,
+    onRemove: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
+    val firstFocus = remember { FocusRequester() }
+    val art = remember(item.mediaId, item.backdrop, item.poster) {
+        OttImageUrlHelper.optimizeBackdrop(item.backdrop.ifBlank { item.poster })
+    }
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(item.mediaId) {
+        visible = true
+        runCatching { firstFocus.requestFocus() }
+    }
+    val cardScale by animateFloatAsState(
+        targetValue = if (visible) 1f else 0.94f,
+        animationSpec = tween(durationMillis = 160, easing = OttMotion.DecelEasing),
+        label = "cwHoldScale",
+    )
+    val cardAlpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(durationMillis = 150, easing = OttMotion.DecelEasing),
+        label = "cwHoldAlpha",
+    )
+
+    val typeLabel = when {
+        item.subtitle.isNotBlank() -> item.subtitle
+        item.mediaType == MediaType.SERIES -> "Series"
+        item.mediaType == MediaType.ANIME -> "Anime"
+        item.mediaType == MediaType.KIDS -> "Kids"
+        else -> "Movie"
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xDA07080C))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                )
+                .padding(horizontal = 24.dp, vertical = 28.dp),
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .widthIn(min = 264.dp, max = 336.dp)
+                    .graphicsLayer {
+                        scaleX = cardScale
+                        scaleY = cardScale
+                        alpha = cardAlpha
+                    }
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    ),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(OttStudioPalette.CardSurface)
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp)),
+                ) {
+                    if (art.isNotBlank()) {
+                        AsyncImage(
+                            model = ImageRequest.Builder(context)
+                                .data(art)
+                                .crossfade(160)
+                                .bitmapConfig(Bitmap.Config.RGB_565)
+                                .allowHardware(true)
+                                .build(),
+                            imageLoader = imageLoader,
+                            contentDescription = item.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    0f to Color.Transparent,
+                                    0.5f to Color(0x40000000),
+                                    1f to Color(0xD2090A0D),
+                                ),
+                            ),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(10.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(Color(0xC2090A0D))
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = item.remainingLabel,
+                            color = OttStudioPalette.TextPrimary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Text(
+                        text = item.title,
+                        color = OttStudioPalette.TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .background(Color.White.copy(alpha = 0.28f)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(item.progressFraction)
+                                .background(OttStudioPalette.StarkWhite),
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(16.dp))
+
+                Text(
+                    text = item.title,
+                    color = OttStudioPalette.TextPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    text = typeLabel,
+                    color = OttStudioPalette.TextSecondary.copy(alpha = 0.65f),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+
+                Spacer(Modifier.height(18.dp))
+
+                OttHoldMenuContainer {
+                    OttHoldMenuRow(
+                        label = "Go to details",
+                        icon = Icons.Outlined.Info,
+                        modifier = Modifier.focusRequester(firstFocus),
+                        onClick = {
+                            onDismiss()
+                            onGoToDetails()
+                        },
+                    )
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                    OttHoldMenuRow(
+                        label = "Play manually",
+                        icon = Icons.Outlined.PlayArrow,
+                        onClick = {
+                            onDismiss()
+                            onPlayManually()
+                        },
+                    )
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                    OttHoldMenuRow(
+                        label = "Start from beginning",
+                        icon = Icons.Outlined.Replay,
+                        onClick = {
+                            onDismiss()
+                            onStartFromBeginning()
+                        },
+                    )
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                    OttHoldMenuRow(
+                        label = if (isWatched) "Marked as watched" else "Mark as watched",
+                        icon = Icons.Outlined.CheckCircle,
+                        accentTint = if (isWatched) OttStudioPalette.Emerald else OttStudioPalette.TextPrimary,
+                        onClick = {
+                            onToggleWatched()
+                            onDismiss()
+                        },
+                    )
+                    HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                    OttHoldMenuRow(
+                        label = "Remove",
+                        icon = Icons.Outlined.DeleteOutline,
+                        accentTint = Color(0xFFF87171),
+                        onClick = {
+                            onRemove()
+                            onDismiss()
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OttHoldMenuContainer(
+    content: @Composable () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xF015171F))
+            .border(1.dp, Color.White.copy(alpha = 0.11f), RoundedCornerShape(16.dp)),
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun OttHoldMenuRow(
+    label: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    accentTint: Color = OttStudioPalette.TextPrimary,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = modifier
+            .fillMaxWidth()
+            .background(
+                when {
+                    pressed -> Color.White.copy(alpha = 0.12f)
+                    focused -> Color.White.copy(alpha = 0.08f)
+                    else -> Color.Transparent
+                },
+            )
+            .focusable(interactionSource = interaction)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            )
+            .padding(horizontal = 18.dp, vertical = 14.dp),
+    ) {
+        Text(
+            text = label,
+            color = accentTint,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(12.dp))
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = accentTint,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+private data class DustMoteSpec(
+    val nx: Float,
+    val ny: Float,
+    val radiusDp: Float,
+    val driftXDp: Float,
+    val driftYDp: Float,
+    val tint: Color,
+)
+
+/**
+ * Hardware-accelerated Thanos-style cosmic dust disintegration wrapper.
+ * Zero allocations or frame callbacks run when [isVanishing] is false.
+ */
+@Composable
+internal fun OttDustVanishContainer(
+    isVanishing: Boolean,
+    targetWidth: Dp,
+    onVanishComplete: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    if (!isVanishing) {
+        Box(modifier = modifier.width(targetWidth)) {
+            content()
+        }
+        return
+    }
+
+    val latestComplete by rememberUpdatedState(onVanishComplete)
+    val progress = remember { Animatable(0f) }
+
+    val particles = remember {
+        val palette = listOf(
+            Color(0xFFE7CA94),
+            Color(0xFFBDB3A7),
+            Color(0xFF9399A6),
+            Color(0xFFD2A86C),
+            Color(0xFF7B818E),
+        )
+        var seed = 0x5EED19F3L
+        fun nextRand(): Float {
+            seed = (seed * 1664525L + 1013904223L) and 0xFFFFFFFFL
+            return ((seed ushr 8).toInt() and 0xFFFF).toFloat() / 65535f
+        }
+        List(48) { idx ->
+            val r1 = nextRand()
+            val r2 = nextRand()
+            val r3 = nextRand()
+            val r4 = nextRand()
+            DustMoteSpec(
+                nx = 0.06f + r1 * 0.90f,
+                ny = 0.05f + r2 * 0.88f,
+                radiusDp = 1.6f + r3 * 2.8f,
+                driftXDp = 20f + r4 * 52f,
+                driftYDp = -(16f + r2 * 44f),
+                tint = palette[idx % palette.size],
+            )
+        }
+    }
+
+    LaunchedEffect(isVanishing) {
+        progress.snapTo(0f)
+        try {
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = 640,
+                    easing = CubicBezierEasing(0.22f, 0.08f, 0.2f, 1f),
+                ),
+            )
+        } finally {
+            latestComplete()
+        }
+    }
+
+    val p = progress.value
+    val collapseFraction = ((p - 0.72f) / 0.28f).coerceIn(0f, 1f)
+    val animatedWidth = targetWidth * (1f - collapseFraction)
+    val cardShiftFraction = p.coerceIn(0f, 1f)
+
+    Box(
+        modifier = modifier
+            .width(animatedWidth)
+            .zIndex(4f),
+    ) {
+        Box(modifier = Modifier.width(targetWidth)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer {
+                        val s = 1f - 0.045f * cardShiftFraction
+                        scaleX = s
+                        scaleY = s
+                        translationX = (10.dp.toPx()) * cardShiftFraction
+                        compositingStrategy = CompositingStrategy.Offscreen
+                    }
+                    .drawWithContent {
+                        drawContent()
+                        // Right-to-left wipe dissolution with soft feathered ash edge
+                        val wipeNorm = (p / 0.78f).coerceIn(0f, 1f)
+                        val waveCenter = 1.18f - wipeNorm * 1.44f
+                        val startX = size.width * (waveCenter - 0.22f)
+                        val endX = startX + (size.width * 0.36f).coerceAtLeast(1f)
+                        drawRect(
+                            brush = Brush.horizontalGradient(
+                                0f to Color.Transparent,
+                                0.35f to Color(0x70000000),
+                                0.72f to Color(0xD8000000),
+                                1f to Color.Black,
+                                startX = startX,
+                                endX = endX,
+                            ),
+                            blendMode = BlendMode.DstOut,
+                        )
+                    },
+            ) {
+                content()
+            }
+
+            // Cosmic ash / ember motes drifting outward behind the dissolve wave
+            Canvas(modifier = Modifier.matchParentSize()) {
+                val w = size.width
+                val h = size.height
+                if (w <= 1f || h <= 1f) return@Canvas
+                for (i in particles.indices) {
+                    val pt = particles[i]
+                    val trigger = ((1.04f - pt.nx) / 1.32f).coerceIn(0f, 0.70f)
+                    if (p <= trigger) continue
+                    val localLife = ((p - trigger) / 0.56f).coerceIn(0f, 1f)
+                    if (localLife >= 1f) continue
+                    val fadeInOut = if (localLife < 0.2f) {
+                        localLife / 0.2f
+                    } else {
+                        1f - ((localLife - 0.2f) / 0.8f)
+                    }.coerceIn(0f, 1f)
+                    val cx = w * pt.nx + pt.driftXDp.dp.toPx() * localLife
+                    val cy = h * pt.ny + pt.driftYDp.dp.toPx() * localLife
+                    val r = pt.radiusDp.dp.toPx() * (1f - 0.45f * localLife)
+                    drawCircle(
+                        color = pt.tint.copy(alpha = fadeInOut * 0.92f),
+                        radius = r.coerceAtLeast(0.5f),
+                        center = Offset(cx, cy),
+                    )
+                }
+            }
+        }
     }
 }

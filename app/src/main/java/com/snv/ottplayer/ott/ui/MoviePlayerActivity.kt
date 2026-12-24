@@ -73,7 +73,6 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ClosedCaption
 import androidx.compose.material.icons.outlined.CloudQueue
-import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Forward10
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Lock
@@ -160,6 +159,8 @@ class MoviePlayerActivity : ComponentActivity() {
         const val EXTRA_TITLE = "extra_player_title"
         const val EXTRA_SUBTITLE = "extra_player_subtitle"
         const val EXTRA_RESUME_MS = "extra_player_resume_ms"
+        const val EXTRA_START_FROM_BEGINNING = "extra_player_start_from_beginning"
+        const val EXTRA_OPEN_SOURCES_SHEET = "extra_player_open_sources_sheet"
     }
 
     private val viewModel: MoviePlayerViewModel by viewModels {
@@ -172,6 +173,8 @@ class MoviePlayerActivity : ComponentActivity() {
     private var extraTitle: String = ""
     private var extraSubtitle: String = ""
     private var initialResumeMs: Long = 0L
+    private var startFromBeginning: Boolean = false
+    private var openSourcesOnStart: Boolean = false
 
     @OptIn(UnstableApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -193,6 +196,8 @@ class MoviePlayerActivity : ComponentActivity() {
         extraTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         extraSubtitle = intent.getStringExtra(EXTRA_SUBTITLE).orEmpty()
         initialResumeMs = intent.getLongExtra(EXTRA_RESUME_MS, 0L)
+        startFromBeginning = intent.getBooleanExtra(EXTRA_START_FROM_BEGINNING, false)
+        openSourcesOnStart = intent.getBooleanExtra(EXTRA_OPEN_SOURCES_SHEET, false)
 
         WindowCompat.getInsetsController(window, window.decorView).apply {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -208,6 +213,7 @@ class MoviePlayerActivity : ComponentActivity() {
                 MoviePlayerScreenContent(
                     state = state,
                     telemetry = telemetry,
+                    openSourcesOnStart = openSourcesOnStart,
                     onAttachPlayerView = viewModel::attachPlayerView,
                     onTogglePlayPause = { viewModel.playerManager.togglePlayPause() },
                     onToggleMute = { viewModel.playerManager.toggleMute() },
@@ -242,6 +248,7 @@ class MoviePlayerActivity : ComponentActivity() {
             fallbackTitle = extraTitle,
             fallbackSubtitle = extraSubtitle,
             initialResumeMs = initialResumeMs,
+            startFromBeginning = startFromBeginning,
         )
     }
 
@@ -254,6 +261,11 @@ class MoviePlayerActivity : ComponentActivity() {
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         viewModel.onPauseOrStop()
         super.onDestroy()
+    }
+
+    override fun finish() {
+        super.finish()
+        applySmoothCloseTransition()
     }
 
     private fun adjustScreenBrightness(deltaFraction: Float) {
@@ -272,6 +284,7 @@ private val CinemaRed = Color(0xFFE50914)
 private fun MoviePlayerScreenContent(
     state: MoviePlayerUiState,
     telemetry: VodPlayerTelemetry,
+    openSourcesOnStart: Boolean = false,
     onAttachPlayerView: (PlayerView?) -> Unit,
     onTogglePlayPause: () -> Unit,
     onToggleMute: () -> Unit,
@@ -306,6 +319,15 @@ private fun MoviePlayerScreenContent(
     var gestureBadgeTimestamp by remember { mutableLongStateOf(0L) }
     var interactionTick by remember { mutableLongStateOf(0L) }
     var dragAccumulatedY by remember { mutableFloatStateOf(0f) }
+    var handledInitialSourcesOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(openSourcesOnStart, state.rankedStreams.size) {
+        if (openSourcesOnStart && !handledInitialSourcesOpen && state.rankedStreams.isNotEmpty()) {
+            handledInitialSourcesOpen = true
+            activeModal = PlayerSheetModal.SOURCES
+            controlsVisible = true
+        }
+    }
 
     val playPauseFocus = remember { FocusRequester() }
     val isStage1Splash = state.isResolvingSources && state.rankedStreams.isEmpty() && state.fatalError == null
@@ -672,15 +694,6 @@ private fun MoviePlayerScreenContent(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                    }
-                    if (state.rankedStreams.size > 1) {
-                        CompactHudIconBtn(
-                            icon = Icons.Outlined.Dns,
-                            contentDescription = "Switch Source",
-                            size = 34,
-                            transparentBg = true,
-                            onClick = { activeModal = PlayerSheetModal.SOURCES },
-                        )
                     }
                 }
 

@@ -8,6 +8,9 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -23,6 +27,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -55,6 +60,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,11 +68,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -78,10 +88,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.size.Size as CoilSize
+import coil.transform.Transformation
 import com.snv.ottplayer.OttApplication
 import com.snv.ottplayer.ott.data.OttImageUrlHelper
 import com.snv.ottplayer.ott.model.CastMember
@@ -126,6 +139,7 @@ class MovieDetailActivity : ComponentActivity() {
                         putExtra(MoviePlayerActivity.EXTRA_RESUME_MS, payload.resumePositionMs)
                     }
                     startActivity(intent)
+                    applySmoothOpenTransition()
                     viewModel.consumeLaunchPayload()
                 }
 
@@ -136,6 +150,8 @@ class MovieDetailActivity : ComponentActivity() {
                     onToggleInWatchlist = viewModel::toggleInWatchlist,
                     onCreateWatchlistAndAdd = viewModel::createWatchlistAndAdd,
                     onToggleCompleted = viewModel::toggleCompleted,
+                    onToggleRelatedLibrary = viewModel::toggleSavedMedia,
+                    onToggleRelatedWatched = viewModel::toggleCompletedMedia,
                     onSelectSeason = viewModel::selectSeason,
                     onSelectEpisodeRange = viewModel::selectEpisodeRange,
                     onPlayMain = {
@@ -149,12 +165,18 @@ class MovieDetailActivity : ComponentActivity() {
                             putExtra(EXTRA_MEDIA_TITLE, related.title)
                         }
                         startActivity(intent)
+                        applySmoothOpenTransition()
                     },
                     onCancelResolution = viewModel::cancelResolution,
                     onDismissError = viewModel::dismissError,
                 )
             }
         }
+    }
+
+    override fun finish() {
+        super.finish()
+        applySmoothCloseTransition()
     }
 }
 
@@ -166,6 +188,8 @@ private fun MovieDetailScreenContent(
     onToggleInWatchlist: (String) -> Unit,
     onCreateWatchlistAndAdd: (String) -> Unit,
     onToggleCompleted: () -> Unit,
+    onToggleRelatedLibrary: (UnifiedMedia) -> Unit,
+    onToggleRelatedWatched: (String) -> Unit,
     onSelectSeason: (Int) -> Unit,
     onSelectEpisodeRange: (Int) -> Unit,
     onPlayMain: () -> Unit,
@@ -181,6 +205,7 @@ private fun MovieDetailScreenContent(
     var expandSynopsis by remember { mutableStateOf(false) }
     var previewSourcesOpen by remember { mutableStateOf(false) }
     var watchlistPickerOpen by remember { mutableStateOf(false) }
+    var heldRelatedMedia by remember { mutableStateOf<UnifiedMedia?>(null) }
     var showSeasonPosters by remember { mutableStateOf(true) }
 
     LaunchedEffect(media?.id, isTv) {
@@ -193,7 +218,7 @@ private fun MovieDetailScreenContent(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .background(OttStudioPalette.Background),
     ) {
         val isWide = isTv || maxWidth >= 680.dp
         val backdropH = if (isWide) 390.dp else 340.dp
@@ -220,16 +245,85 @@ private fun MovieDetailScreenContent(
             return@BoxWithConstraints
         }
 
-        val totalSources = (media.sources + state.episodesForSelectedSeason.flatMap { it.sources })
-            .distinctBy { it.providerName + it.playUrl }
-            .size
+        val detailListState = rememberLazyListState()
+        val backdropUrl = remember(media.id, media.backdrop, media.poster) {
+            OttImageUrlHelper.optimizeBackdrop(media.backdrop.ifBlank { media.poster })
+        }
+        val showStickyHeader by remember {
+            derivedStateOf {
+                detailListState.firstVisibleItemIndex > 0 || detailListState.firstVisibleItemScrollOffset > 220
+            }
+        }
+        val stickyProgress by animateFloatAsState(
+            targetValue = if (showStickyHeader) 1f else 0f,
+            animationSpec = tween(durationMillis = OttMotion.TAB_ENTER_MS, easing = OttMotion.DecelEasing),
+            label = "detailStickyBarAlpha",
+        )
+
+        // Page-Wide Soft Blurred Movie-Themed Atmospheric Wash (pre-blurred 160px GPU texture: 60fps, zero heat)
+        if (backdropUrl.isNotBlank()) {
+            val ambientBlurReq = remember(backdropUrl) {
+                ImageRequest.Builder(context)
+                    .data(backdropUrl)
+                    .size(160)
+                    .transformations(SoftBackdropBlurTransformation)
+                    .bitmapConfig(Bitmap.Config.ARGB_8888)
+                    .allowHardware(false)
+                    .crossfade(220)
+                    .build()
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(if (isWide) 0.88f else 0.82f),
+            ) {
+                AsyncImage(
+                    model = ambientBlurReq,
+                    imageLoader = imageLoader,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = 1.12f
+                            scaleY = 1.12f
+                            compositingStrategy = CompositingStrategy.Offscreen
+                        }
+                        .drawWithContent {
+                            drawContent()
+                            drawRect(
+                                brush = Brush.verticalGradient(
+                                    0f to Color.White,
+                                    0.42f to Color(0xD8FFFFFF),
+                                    0.78f to Color(0x52FFFFFF),
+                                    1f to Color.Transparent,
+                                ),
+                                blendMode = BlendMode.DstIn,
+                            )
+                        },
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0f to Color(0x28090A0D),
+                                0.35f to Color(0x46090A0D),
+                                0.68f to Color(0x8E090A0D),
+                                1f to OttStudioPalette.Background,
+                            ),
+                        ),
+                )
+            }
+        }
 
         LazyColumn(
+            state = detailListState,
             contentPadding = PaddingValues(bottom = 44.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            // 1. Edge-to-Edge Fullscreen Backdrop -> Centered TMDB Logo Marquee -> Pill CTA
+            // 1. Edge-to-Edge Hero Backdrop (softly dissolves into the blurred movie wash below) -> Logo Marquee -> Pill CTA
             item(key = "detail_backdrop_header") {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -240,18 +334,35 @@ private fun MovieDetailScreenContent(
                             .fillMaxWidth()
                             .height(backdropH),
                     ) {
-                        val backdropUrl = OttImageUrlHelper.optimizeBackdrop(media.backdrop.ifBlank { media.poster })
                         if (backdropUrl.isNotBlank()) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(context)
+                            val heroReq = remember(backdropUrl) {
+                                ImageRequest.Builder(context)
                                     .data(backdropUrl)
-                                    .crossfade(200)
+                                    .crossfade(180)
                                     .bitmapConfig(Bitmap.Config.RGB_565)
-                                    .build(),
+                                    .allowHardware(true)
+                                    .build()
+                            }
+                            AsyncImage(
+                                model = heroReq,
                                 imageLoader = imageLoader,
                                 contentDescription = media.title,
                                 contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                                    .drawWithContent {
+                                        drawContent()
+                                        drawRect(
+                                            brush = Brush.verticalGradient(
+                                                0f to Color.White,
+                                                0.52f to Color.White,
+                                                0.84f to Color(0x48FFFFFF),
+                                                1f to Color.Transparent,
+                                            ),
+                                            blendMode = BlendMode.DstIn,
+                                        )
+                                    },
                             )
                         }
                         Box(
@@ -259,33 +370,13 @@ private fun MovieDetailScreenContent(
                                 .fillMaxSize()
                                 .background(
                                     Brush.verticalGradient(
-                                        0f to Color(0x66000000),
-                                        0.38f to Color(0x18000000),
-                                        0.74f to Color(0xC8000000),
-                                        1f to Color.Black,
+                                        0f to Color(0x52090A0D),
+                                        0.28f to Color.Transparent,
+                                        0.62f to Color.Transparent,
+                                        1f to Color(0x3D090A0D),
                                     ),
                                 ),
                         )
-
-                        // Floating Top Controls
-                        Row(
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .statusBarsPadding()
-                                .padding(horizontal = 20.dp, vertical = 14.dp),
-                        ) {
-                            DetailGlassCircleBtn(
-                                icon = Icons.AutoMirrored.Outlined.ArrowBack,
-                                contentDescription = "Back",
-                                onClick = onBack,
-                            )
-                            DetailGlassCircleBtn(
-                                icon = if (state.isSavedInList) Icons.Outlined.Check else Icons.Outlined.Add,
-                                contentDescription = if (state.isSavedInList) "Watchlists" else "Add to Watchlist",
-                                onClick = { watchlistPickerOpen = true },
-                            )
-                        }
 
                         // Centered Marquee Logo PNG (or bold Title fallback) anchored cleanly at backdrop base
                         Column(
@@ -398,12 +489,6 @@ private fun MovieDetailScreenContent(
                             contentDescription = if (state.isSavedInList) "Watchlists" else "Add to Watchlist",
                             sizeDp = 48,
                             onClick = { watchlistPickerOpen = true },
-                        )
-                        DetailGlassCircleBtn(
-                            icon = Icons.Outlined.Dns,
-                            contentDescription = "Sources ($totalSources)",
-                            sizeDp = 48,
-                            onClick = { previewSourcesOpen = true },
                         )
                     }
 
@@ -656,7 +741,6 @@ private fun MovieDetailScreenContent(
             }
             if (resolvedCastMembers.isNotEmpty() || state.isLoadingDetails) {
                 item(key = "detail_cast") {
-                    val shimmer = rememberOttShimmerBrush()
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(
                             text = "Cast",
@@ -680,18 +764,16 @@ private fun MovieDetailScreenContent(
                                         verticalArrangement = Arrangement.spacedBy(6.dp),
                                         modifier = Modifier.width(88.dp),
                                     ) {
-                                        Box(
+                                        OttShimmerBox(
                                             modifier = Modifier
                                                 .size(76.dp)
-                                                .clip(CircleShape)
-                                                .background(shimmer),
+                                                .clip(CircleShape),
                                         )
-                                        Box(
+                                        OttShimmerBox(
                                             modifier = Modifier
                                                 .width(62.dp)
                                                 .height(10.dp)
-                                                .clip(RoundedCornerShape(4.dp))
-                                                .background(shimmer),
+                                                .clip(RoundedCornerShape(4.dp)),
                                         )
                                     }
                                 }
@@ -824,18 +906,16 @@ private fun MovieDetailScreenContent(
 
                         val epRowState = rememberLazyListState(state.selectedSeason, state.selectedEpisodeRangeIndex)
                         if (state.isLoadingEpisodes) {
-                            val shimmer = rememberOttShimmerBrush()
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 20.dp),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
                                 items(3, key = { "ep_skel_$it" }) {
-                                    Box(
+                                    OttShimmerBox(
                                         modifier = Modifier
                                             .width(276.dp)
                                             .height(172.dp)
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(shimmer),
+                                            .clip(RoundedCornerShape(14.dp)),
                                     )
                                 }
                             }
@@ -967,6 +1047,7 @@ private fun MovieDetailScreenContent(
                                     media = rel,
                                     cardWidth = if (isWide) 140.dp else 112.dp,
                                     onClick = { onOpenRelated(rel) },
+                                    onLongClick = { heldRelatedMedia = rel },
                                 )
                             }
                         }
@@ -985,6 +1066,86 @@ private fun MovieDetailScreenContent(
                     }
                 }
             }
+        }
+
+        // Pinned Top Navigation & Scrolled Mini Logo Bar (fades in smoothly when scrolled past hero)
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color(0xD80B0D12).copy(alpha = 0.85f * stickyProgress),
+                        0.72f to Color(0x9E0B0D12).copy(alpha = 0.62f * stickyProgress),
+                        1f to Color.Transparent,
+                    ),
+                )
+                .statusBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                DetailGlassCircleBtn(
+                    icon = Icons.AutoMirrored.Outlined.ArrowBack,
+                    contentDescription = "Back",
+                    onClick = onBack,
+                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 14.dp)
+                        .graphicsLayer { alpha = stickyProgress },
+                ) {
+                    var stickyLogoFailed by remember(media.id, media.logoUrl) { mutableStateOf(false) }
+                    if (media.logoUrl.isNotBlank() && !stickyLogoFailed) {
+                        val stickyLogoReq = remember(media.logoUrl) {
+                            ImageRequest.Builder(context)
+                                .data(media.logoUrl)
+                                .crossfade(160)
+                                .build()
+                        }
+                        AsyncImage(
+                            model = stickyLogoReq,
+                            imageLoader = imageLoader,
+                            contentDescription = media.title,
+                            contentScale = ContentScale.Fit,
+                            onError = { stickyLogoFailed = true },
+                            modifier = Modifier
+                                .widthIn(max = 170.dp)
+                                .heightIn(max = 32.dp),
+                        )
+                    } else {
+                        Text(
+                            text = media.title,
+                            color = OttStudioPalette.TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                DetailGlassCircleBtn(
+                    icon = if (state.isSavedInList) Icons.Outlined.Check else Icons.Outlined.Add,
+                    contentDescription = if (state.isSavedInList) "Watchlists" else "Add to Watchlist",
+                    onClick = { watchlistPickerOpen = true },
+                )
+            }
+        }
+
+        heldRelatedMedia?.let { rel ->
+            OttPosterContextMenuDialog(
+                media = rel,
+                isInLibrary = rel.id in state.savedIds,
+                isWatched = rel.id in state.completedIds,
+                onToggleLibrary = { onToggleRelatedLibrary(rel) },
+                onToggleWatched = { onToggleRelatedWatched(rel.id) },
+                onDismiss = { heldRelatedMedia = null },
+            )
         }
 
         // Clean Save to Watchlist & Completed Picker Dialog
@@ -1170,7 +1331,6 @@ private fun MovieDetailScreenContent(
                 onDismissRequest = onCancelResolution,
                 properties = DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = false),
             ) {
-                val shimmer = rememberOttShimmerBrush()
                 Surface(
                     color = OttStudioPalette.CardSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -1192,12 +1352,11 @@ private fun MovieDetailScreenContent(
                             color = OttStudioPalette.TextSecondary,
                             fontSize = 13.sp,
                         )
-                        Box(
+                        OttShimmerBox(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(4.dp)
-                                .clip(CircleShape)
-                                .background(shimmer),
+                                .clip(CircleShape),
                         )
                     }
                 }
@@ -1590,17 +1749,41 @@ private fun EpisodeBackdropCard(
     val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val artUrl = OttImageUrlHelper.optimizeBackdrop(episode.stillUrl.ifBlank { fallbackBackdrop })
+    val pressed by interaction.collectIsPressedAsState()
+    val artUrl = remember(episode.id, episode.stillUrl, fallbackBackdrop) {
+        OttImageUrlHelper.optimizeBackdrop(episode.stillUrl.ifBlank { fallbackBackdrop })
+    }
+    var isLoadingStill by remember(episode.id, artUrl) { mutableStateOf(artUrl.isNotBlank()) }
+
+    val scale by animateFloatAsState(
+        targetValue = when {
+            pressed -> OttMotion.PRESS_SCALE
+            focused -> OttMotion.FOCUS_SCALE
+            else -> 1f
+        },
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
+        label = "epScale_${episode.id}",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.14f),
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
+        label = "epBorder_${episode.id}",
+    )
 
     Box(
         modifier = Modifier
             .width(276.dp)
             .height(172.dp)
+            .zIndex(if (focused) 2f else 0f)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(RoundedCornerShape(14.dp))
             .background(Color(0xFF14161D))
             .border(
                 width = if (focused) 2.dp else 1.dp,
-                color = if (focused) Color.White else Color.White.copy(alpha = 0.14f),
+                color = borderColor,
                 shape = RoundedCornerShape(14.dp),
             )
             .focusable(interactionSource = interaction)
@@ -1611,17 +1794,27 @@ private fun EpisodeBackdropCard(
             ),
     ) {
         if (artUrl.isNotBlank()) {
-            AsyncImage(
-                model = ImageRequest.Builder(context)
+            val request = remember(artUrl) {
+                ImageRequest.Builder(context)
                     .data(artUrl)
-                    .crossfade(180)
+                    .crossfade(160)
                     .bitmapConfig(Bitmap.Config.RGB_565)
-                    .build(),
+                    .allowHardware(true)
+                    .build()
+            }
+            AsyncImage(
+                model = request,
                 imageLoader = imageLoader,
                 contentDescription = episode.title,
                 contentScale = ContentScale.Crop,
+                onLoading = { isLoadingStill = true },
+                onSuccess = { isLoadingStill = false },
+                onError = { isLoadingStill = false },
                 modifier = Modifier.fillMaxSize(),
             )
+        }
+        if (isLoadingStill && artUrl.isNotBlank()) {
+            OttShimmerBox(modifier = Modifier.fillMaxSize())
         }
         Box(
             modifier = Modifier
@@ -1707,6 +1900,16 @@ private fun CastMemberCard(
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     var photoFailed by remember(member.profileUrl) { mutableStateOf(false) }
+    val scale by animateFloatAsState(
+        targetValue = if (focused) 1.06f else 1f,
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
+        label = "castScale_${member.name}",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.14f),
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
+        label = "castBorder_${member.name}",
+    )
     val initials = remember(member.name) {
         member.name
             .trim()
@@ -1721,6 +1924,10 @@ private fun CastMemberCard(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier
             .width(88.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .focusable(interactionSource = interaction)
             .padding(vertical = 4.dp),
     ) {
@@ -1736,17 +1943,21 @@ private fun CastMemberCard(
                 )
                 .border(
                     width = if (focused) 2.dp else 1.dp,
-                    color = if (focused) Color.White else Color.White.copy(alpha = 0.14f),
+                    color = borderColor,
                     shape = CircleShape,
                 ),
         ) {
             if (member.profileUrl.isNotBlank() && !photoFailed) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
+                val request = remember(member.profileUrl) {
+                    ImageRequest.Builder(context)
                         .data(member.profileUrl)
-                        .crossfade(180)
+                        .crossfade(160)
                         .bitmapConfig(Bitmap.Config.RGB_565)
-                        .build(),
+                        .allowHardware(true)
+                        .build()
+                }
+                AsyncImage(
+                    model = request,
                     imageLoader = imageLoader,
                     contentDescription = member.name,
                     contentScale = ContentScale.Crop,
@@ -1781,5 +1992,83 @@ private fun CastMemberCard(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+    }
+}
+
+private object SoftBackdropBlurTransformation : Transformation {
+    override val cacheKey: String = "snv_soft_backdrop_blur_v1"
+
+    override suspend fun transform(input: Bitmap, size: CoilSize): Bitmap {
+        val targetW = 144
+        val aspect = input.height.toFloat() / input.width.coerceAtLeast(1)
+        val targetH = (targetW * aspect).toInt().coerceIn(64, 180)
+        val scaled = Bitmap.createScaledBitmap(input, targetW, targetH, true)
+        val working = if (scaled.config == Bitmap.Config.ARGB_8888 && scaled.isMutable) {
+            scaled
+        } else {
+            scaled.copy(Bitmap.Config.ARGB_8888, true).also {
+                if (scaled !== input) scaled.recycle()
+            }
+        }
+        applySeparableBoxBlur(working, radius = 10, passes = 2)
+        return working
+    }
+
+    private fun applySeparableBoxBlur(bitmap: Bitmap, radius: Int, passes: Int) {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 2 || h < 2 || radius < 1) return
+        val pixels = IntArray(w * h)
+        val temp = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        val window = radius * 2 + 1
+
+        repeat(passes) {
+            // Horizontal pass
+            for (y in 0 until h) {
+                val rowOff = y * w
+                var rSum = 0
+                var gSum = 0
+                var bSum = 0
+                for (dx in -radius..radius) {
+                    val c = pixels[rowOff + dx.coerceIn(0, w - 1)]
+                    rSum += (c shr 16) and 0xFF
+                    gSum += (c shr 8) and 0xFF
+                    bSum += c and 0xFF
+                }
+                for (x in 0 until w) {
+                    val a = (pixels[rowOff + x] ushr 24) and 0xFF
+                    temp[rowOff + x] = (a shl 24) or ((rSum / window) shl 16) or ((gSum / window) shl 8) or (bSum / window)
+                    val oldPx = pixels[rowOff + (x - radius).coerceIn(0, w - 1)]
+                    val newPx = pixels[rowOff + (x + radius + 1).coerceIn(0, w - 1)]
+                    rSum += ((newPx shr 16) and 0xFF) - ((oldPx shr 16) and 0xFF)
+                    gSum += ((newPx shr 8) and 0xFF) - ((oldPx shr 8) and 0xFF)
+                    bSum += (newPx and 0xFF) - (oldPx and 0xFF)
+                }
+            }
+            // Vertical pass
+            for (x in 0 until w) {
+                var rSum = 0
+                var gSum = 0
+                var bSum = 0
+                for (dy in -radius..radius) {
+                    val c = temp[dy.coerceIn(0, h - 1) * w + x]
+                    rSum += (c shr 16) and 0xFF
+                    gSum += (c shr 8) and 0xFF
+                    bSum += c and 0xFF
+                }
+                for (y in 0 until h) {
+                    val idx = y * w + x
+                    val a = (temp[idx] ushr 24) and 0xFF
+                    pixels[idx] = (a shl 24) or ((rSum / window) shl 16) or ((gSum / window) shl 8) or (bSum / window)
+                    val oldPx = temp[(y - radius).coerceIn(0, h - 1) * w + x]
+                    val newPx = temp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
+                    rSum += ((newPx shr 16) and 0xFF) - ((oldPx shr 16) and 0xFF)
+                    gSum += ((newPx shr 8) and 0xFF) - ((oldPx shr 8) and 0xFF)
+                    bSum += (newPx and 0xFF) - (oldPx and 0xFF)
+                }
+            }
+        }
+        bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
     }
 }

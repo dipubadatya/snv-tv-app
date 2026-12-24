@@ -117,6 +117,7 @@ class MoviePlayerViewModel(
         fallbackTitle: String,
         fallbackSubtitle: String,
         initialResumeMs: Long = 0L,
+        startFromBeginning: Boolean = false,
     ) {
         currentMediaId = mediaId
         currentEpisodeId = episodeId
@@ -154,10 +155,10 @@ class MoviePlayerViewModel(
             ?.takeIf { it.isNotBlank() }
             ?: container.ottWatchProgressStore.getPreferredAudioLanguage()
         activePreferredProvider = progressEntry?.preferredProviderHint?.takeIf { it.isNotBlank() }.orEmpty()
-        val storedResume = if (initialResumeMs > 0L) {
-            initialResumeMs
-        } else {
-            progressEntry?.positionMs ?: container.ottWatchProgressStore.getResumePositionMs(
+        val storedResume = when {
+            startFromBeginning -> 0L
+            initialResumeMs > 0L -> initialResumeMs
+            else -> progressEntry?.positionMs ?: container.ottWatchProgressStore.getResumePositionMs(
                 mediaId = mediaId,
                 episodeId = episodeId,
                 tmdbId = media?.tmdbId,
@@ -238,73 +239,134 @@ class MoviePlayerViewModel(
             statusBanner = null,
         )
 
-        viewModelScope.launch {
-            var activeMedia = media
-            var activeEpisodeId = episodeId
-            val needsMetaOrLogo = activeMedia != null &&
-                activeMedia.type != MediaType.LIVE_TV &&
-                (activeMedia.logoUrl.isBlank() ||
-                    activeMedia.imdbId.isNullOrBlank() ||
-                    (isSeries && activeMedia.episodes.isEmpty()))
+        container.nuvioScraperEngine.warmUpInBackground()
 
-            if (needsMetaOrLogo && activeMedia != null) {
-                val enriched = container.ottCatalogRepository.enrichMediaDetailsIfNeeded(activeMedia.id)
-                if (enriched != null) {
-                    activeMedia = enriched
-                }
-            }
-            if (isSeries && activeMedia != null && epSeason > 1 &&
-                activeMedia.episodes.none { it.season == epSeason && (epNumber <= 0 || it.episode == epNumber) }
-            ) {
-                activeMedia = container.ottCatalogRepository.loadSeasonEpisodesIfNeeded(activeMedia.id, epSeason) ?: activeMedia
-            }
-            if (activeMedia != null) {
-                val sortedEps = activeMedia.episodes.sortedWith(compareBy({ it.season }, { it.episode }))
-                val selectedEp = if (activeEpisodeId.isNullOrBlank() && sortedEps.isNotEmpty()) {
-                    sortedEps.first().also { firstEp ->
-                        activeEpisodeId = firstEp.id
-                        currentEpisodeId = firstEp.id
-                        currentStreamCacheKey = MovieDetailViewModel.buildStreamCacheKey(mediaId, firstEp.id)
+        viewModelScope.launch {
+            val canStartResolvingImmediately = immediateSources.isNotEmpty() &&
+                (!isSeries || !episodeId.isNullOrBlank() || !media?.episodes.isNullOrEmpty())
+
+            var resolvedEnrichedMedia = media
+            var resolvedEpId = episodeId
+
+            val enrichJob = launch {
+                var activeMedia = media
+                var activeEpisodeId = episodeId
+                val needsMetaOrLogo = activeMedia != null &&
+                    activeMedia.type != MediaType.LIVE_TV &&
+                    (activeMedia.logoUrl.isBlank() ||
+                        activeMedia.imdbId.isNullOrBlank() ||
+                        (isSeries && activeMedia.episodes.isEmpty()))
+
+                if (needsMetaOrLogo && activeMedia != null) {
+                    val enriched = container.ottCatalogRepository.enrichMediaDetailsIfNeeded(activeMedia.id)
+                    if (enriched != null) {
+                        activeMedia = enriched
                     }
-                } else {
-                    sortedEps.firstOrNull {
-                        it.id == activeEpisodeId || (epSeason > 0 && epNumber > 0 && it.season == epSeason && it.episode == epNumber)
-                    }?.also { foundEp ->
-                        if (foundEp.id != activeEpisodeId) {
-                            activeEpisodeId = foundEp.id
-                            currentEpisodeId = foundEp.id
+                }
+                if (isSeries && activeMedia != null && epSeason > 1 &&
+                    activeMedia.episodes.none { it.season == epSeason && (epNumber <= 0 || it.episode == epNumber) }
+                ) {
+                    activeMedia = container.ottCatalogRepository.loadSeasonEpisodesIfNeeded(activeMedia.id, epSeason) ?: activeMedia
+                }
+                resolvedEnrichedMedia = activeMedia
+                if (activeMedia != null) {
+                    val sortedEps = activeMedia.episodes.sortedWith(compareBy({ it.season }, { it.episode }))
+                    val selectedEp = if (activeEpisodeId.isNullOrBlank() && sortedEps.isNotEmpty()) {
+                        sortedEps.first().also { firstEp ->
+                            activeEpisodeId = firstEp.id
+                            currentEpisodeId = firstEp.id
+                            currentStreamCacheKey = MovieDetailViewModel.buildStreamCacheKey(mediaId, firstEp.id)
+                        }
+                    } else {
+                        sortedEps.firstOrNull {
+                            it.id == activeEpisodeId || (epSeason > 0 && epNumber > 0 && it.season == epSeason && it.episode == epNumber)
+                        }?.also { foundEp ->
+                            if (foundEp.id != activeEpisodeId) {
+                                activeEpisodeId = foundEp.id
+                                currentEpisodeId = foundEp.id
+                            }
                         }
                     }
+                    resolvedEpId = activeEpisodeId
+                    val updatedSeasons = buildSeasonList(activeMedia)
+                    _uiState.update { cur ->
+                        cur.copy(
+                            backdropUrl = activeMedia.backdrop.ifBlank { activeMedia.poster }.ifBlank { cur.backdropUrl },
+                            logoUrl = activeMedia.logoUrl.ifBlank { cur.logoUrl },
+                            isSeriesContent = cur.isSeriesContent || updatedSeasons.isNotEmpty() || sortedEps.isNotEmpty(),
+                            seasonNumbers = if (updatedSeasons.isNotEmpty()) updatedSeasons else cur.seasonNumbers,
+                            episodes = if (sortedEps.isNotEmpty()) sortedEps else cur.episodes,
+                            activeEpisodeId = activeEpisodeId ?: cur.activeEpisodeId,
+                            subtitle = if (selectedEp != null) {
+                                "S${selectedEp.season} E${selectedEp.episode}  ${selectedEp.title}"
+                            } else {
+                                cur.subtitle
+                            },
+                        )
+                    }
                 }
-                val updatedSeasons = buildSeasonList(activeMedia)
-                _uiState.update { cur ->
-                    cur.copy(
-                        backdropUrl = activeMedia.backdrop.ifBlank { activeMedia.poster }.ifBlank { cur.backdropUrl },
-                        logoUrl = activeMedia.logoUrl.ifBlank { cur.logoUrl },
-                        isSeriesContent = cur.isSeriesContent || updatedSeasons.isNotEmpty() || sortedEps.isNotEmpty(),
-                        seasonNumbers = if (updatedSeasons.isNotEmpty()) updatedSeasons else cur.seasonNumbers,
-                        episodes = if (sortedEps.isNotEmpty()) sortedEps else cur.episodes,
-                        activeEpisodeId = activeEpisodeId ?: cur.activeEpisodeId,
-                        subtitle = if (selectedEp != null) {
-                            "S${selectedEp.season} E${selectedEp.episode}  ${selectedEp.title}"
-                        } else {
-                            cur.subtitle
+            }
+
+            if (canStartResolvingImmediately) {
+                activeRawSources = immediateSources
+                _uiState.update {
+                    it.copy(searchingSourceLabel = "Searching ${compactProviderName(immediateSources.first().providerName)}")
+                }
+                val immediateReport = resolveProgressiveWithRetry(immediateSources, resumeAtMs = storedResume)
+                if (immediateReport.playableStreams.isNotEmpty()) {
+                    container.ottCatalogRepository.cacheResolvedStreams(currentStreamCacheKey, immediateReport.playableStreams)
+                    mergeStreamsIntoStatePreservingActive(immediateReport.playableStreams, finishResolving = true)
+                    return@launch
+                }
+                // Fallback if immediate sources returned 0 playable streams while enrichment discovered richer IDs/sources
+                enrichJob.join()
+                val fallbackSources = (resolvedEnrichedMedia?.sourcesForEpisode(resolvedEpId).orEmpty() +
+                    container.ottCatalogRepository.recoverSourcesForPlayback(
+                        mediaId = mediaId,
+                        episodeId = resolvedEpId,
+                        title = resolvedTitle,
+                        imdbId = progressEntry?.imdbId ?: resolvedEnrichedMedia?.imdbId,
+                        tmdbId = progressEntry?.tmdbId ?: resolvedEnrichedMedia?.tmdbId,
+                        mediaType = progressEntry?.mediaType ?: resolvedEnrichedMedia?.type ?: MediaType.UNKNOWN,
+                        storedSources = progressEntry?.fallbackSources.orEmpty(),
+                    ))
+                    .distinctBy { "${it.providerName}|${it.playUrl}" }
+                    .filter { src -> immediateSources.none { it.playUrl == src.playUrl } }
+                if (fallbackSources.isNotEmpty()) {
+                    activeRawSources = (immediateSources + fallbackSources).distinctBy { it.playUrl }
+                    val fallbackReport = resolveProgressiveWithRetry(fallbackSources, resumeAtMs = storedResume)
+                    if (fallbackReport.playableStreams.isNotEmpty()) {
+                        container.ottCatalogRepository.cacheResolvedStreams(currentStreamCacheKey, fallbackReport.playableStreams)
+                        mergeStreamsIntoStatePreservingActive(fallbackReport.playableStreams, finishResolving = true)
+                        return@launch
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        isResolvingSources = false,
+                        searchingSourceLabel = "",
+                        statusBanner = null,
+                        fatalError = "No playable stream returned.",
+                        errorDetails = immediateReport.failureReasons.ifEmpty {
+                            listOf("All tested servers timed out or returned non-video links.")
                         },
                     )
                 }
+                return@launch
             }
 
-            val postEnrichSources = activeMedia?.sourcesForEpisode(activeEpisodeId).orEmpty()
+            enrichJob.join()
+            val postEnrichSources = resolvedEnrichedMedia?.sourcesForEpisode(resolvedEpId).orEmpty()
                 .ifEmpty { immediateSources }
 
             val rawSources = postEnrichSources.ifEmpty {
                 container.ottCatalogRepository.recoverSourcesForPlayback(
                     mediaId = mediaId,
-                    episodeId = activeEpisodeId,
+                    episodeId = resolvedEpId,
                     title = resolvedTitle,
-                    imdbId = progressEntry?.imdbId ?: activeMedia?.imdbId,
-                    tmdbId = progressEntry?.tmdbId ?: activeMedia?.tmdbId,
-                    mediaType = progressEntry?.mediaType ?: activeMedia?.type ?: MediaType.UNKNOWN,
+                    imdbId = progressEntry?.imdbId ?: resolvedEnrichedMedia?.imdbId,
+                    tmdbId = progressEntry?.tmdbId ?: resolvedEnrichedMedia?.tmdbId,
+                    mediaType = progressEntry?.mediaType ?: resolvedEnrichedMedia?.type ?: MediaType.UNKNOWN,
                     storedSources = progressEntry?.fallbackSources.orEmpty(),
                 )
             }

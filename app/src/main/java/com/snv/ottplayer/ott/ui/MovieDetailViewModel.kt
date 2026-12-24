@@ -26,6 +26,8 @@ data class MovieDetailUiState(
     val relatedMedia: List<UnifiedMedia> = emptyList(),
     val isSavedInList: Boolean = false,
     val isCompleted: Boolean = false,
+    val savedIds: Set<String> = emptySet(),
+    val completedIds: Set<String> = emptySet(),
     val watchlists: List<UserWatchlist> = emptyList(),
     val resumePositionMs: Long = 0L,
     val selectedSeason: Int = 1,
@@ -61,10 +63,12 @@ class MovieDetailViewModel(
         viewModelScope.launch {
             container.ottWatchProgressStore.watchlists.collect { lists ->
                 val currentId = _uiState.value.media?.id
+                val allSaved = lists.flatMapTo(HashSet()) { it.mediaIds }
                 _uiState.update { cur ->
                     cur.copy(
                         watchlists = lists,
-                        isSavedInList = currentId != null && lists.any { currentId in it.mediaIds },
+                        savedIds = allSaved,
+                        isSavedInList = currentId != null && currentId in allSaved,
                     )
                 }
             }
@@ -73,7 +77,10 @@ class MovieDetailViewModel(
             container.ottWatchProgressStore.completedIds.collect { completed ->
                 val currentId = _uiState.value.media?.id
                 _uiState.update { cur ->
-                    cur.copy(isCompleted = currentId != null && currentId in completed)
+                    cur.copy(
+                        completedIds = completed,
+                        isCompleted = currentId != null && currentId in completed,
+                    )
                 }
             }
         }
@@ -95,8 +102,10 @@ class MovieDetailViewModel(
         val ranges = computeEpisodeRanges(eps.size)
         val related = container.ottCatalogRepository.getRecommendedForMedia(loaded)
         val listsNow = container.ottWatchProgressStore.watchlists.value
-        val isSaved = mediaId in container.ottWatchProgressStore.savedIds.value
-        val isDone = mediaId in container.ottWatchProgressStore.completedIds.value
+        val savedUnion = container.ottWatchProgressStore.savedIds.value
+        val completedUnion = container.ottWatchProgressStore.completedIds.value
+        val isSaved = mediaId in savedUnion
+        val isDone = mediaId in completedUnion
         val firstEp = eps.firstOrNull()
         val resumeMs = container.ottWatchProgressStore.getResumePositionMs(
             mediaId = mediaId,
@@ -113,6 +122,8 @@ class MovieDetailViewModel(
             relatedMedia = related,
             isSavedInList = isSaved,
             isCompleted = isDone,
+            savedIds = savedUnion,
+            completedIds = completedUnion,
             watchlists = listsNow,
             resumePositionMs = resumeMs,
             selectedSeason = firstSeason,
@@ -184,6 +195,15 @@ class MovieDetailViewModel(
     fun toggleCompleted() {
         val media = _uiState.value.media ?: return
         container.ottWatchProgressStore.toggleCompleted(media.id)
+    }
+
+    fun toggleSavedMedia(target: UnifiedMedia) {
+        container.ottCatalogRepository.putMediaIfAbsent(target)
+        container.ottWatchProgressStore.toggleSaved(target.id, target)
+    }
+
+    fun toggleCompletedMedia(mediaId: String) {
+        container.ottWatchProgressStore.toggleCompleted(mediaId)
     }
 
     fun selectSeason(season: Int) {

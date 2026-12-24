@@ -31,6 +31,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import android.content.Intent
 import com.snv.ottplayer.ott.ui.MovieHomeActivity
+import com.snv.ottplayer.ott.ui.applySmoothOpenTransition
 import com.snv.ottplayer.presentation.components.OtaUpdateDialog
 import com.snv.ottplayer.presentation.components.SnvIntroOverlay
 import com.snv.ottplayer.presentation.components.SnvIntroSession
@@ -149,6 +150,7 @@ class MainActivity : ComponentActivity() {
                                 onNavigateToLiveTv = { viewModel.openLiveTv() },
                                 onNavigateToMovies = {
                                     startActivity(Intent(this@MainActivity, MovieHomeActivity::class.java))
+                                    applySmoothOpenTransition()
                                 },
                                 onNavigateToShows = { viewModel.openTvShows() },
                                 onNavigateToGuide = { viewModel.openTvGuide() },

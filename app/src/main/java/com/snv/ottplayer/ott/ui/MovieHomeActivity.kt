@@ -9,10 +9,13 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -20,13 +23,19 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -110,8 +119,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -124,6 +135,7 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.snv.ottplayer.OttApplication
@@ -153,6 +165,9 @@ class MovieHomeActivity : ComponentActivity() {
             SnvOttTheme {
                 val state by viewModel.uiState.collectAsState()
                 val providerBrowse by viewModel.providerBrowseState.collectAsState()
+                var heldPosterMedia by remember { mutableStateOf<UnifiedMedia?>(null) }
+                var heldContinueItem by remember { mutableStateOf<VodWatchProgressItem?>(null) }
+                var vanishingContinueId by remember { mutableStateOf<String?>(null) }
 
                 BackHandler(enabled = providerBrowse != null || state.activeTab != OttHomeTab.HOME) {
                     if (providerBrowse != null) {
@@ -162,19 +177,31 @@ class MovieHomeActivity : ComponentActivity() {
                     }
                 }
 
-                if (providerBrowse != null) {
-                    ProviderBrowseScreenContent(
-                        providerState = providerBrowse!!,
-                        isTv = viewModel.isTvDevice,
-                        onBack = viewModel::closeProviderScreen,
-                        onRefresh = viewModel::refreshProviderScreen,
-                        onSelectMediaKind = viewModel::setProviderMediaKind,
-                        onSelectSort = viewModel::setProviderSort,
-                        onLoadMore = viewModel::loadMoreProviderPage,
-                        onOpenDetail = { media -> openDetail(media) },
-                    )
-                } else {
-                    MovieHomeScreenContent(
+                AnimatedContent(
+                    targetState = providerBrowse != null,
+                    transitionSpec = {
+                        (fadeIn(tween(OttMotion.TAB_ENTER_MS, easing = OttMotion.DecelEasing)) +
+                            slideInHorizontally(tween(OttMotion.TAB_ENTER_MS, easing = OttMotion.DecelEasing)) {
+                                if (targetState) it / 24 else -it / 24
+                            }).togetherWith(fadeOut(tween(OttMotion.TAB_EXIT_MS)))
+                    },
+                    label = "providerBrowseTransition",
+                ) { showingProvider ->
+                    val currentProvider = providerBrowse
+                    if (showingProvider && currentProvider != null) {
+                        ProviderBrowseScreenContent(
+                            providerState = currentProvider,
+                            isTv = viewModel.isTvDevice,
+                            onBack = viewModel::closeProviderScreen,
+                            onRefresh = viewModel::refreshProviderScreen,
+                            onSelectMediaKind = viewModel::setProviderMediaKind,
+                            onSelectSort = viewModel::setProviderSort,
+                            onLoadMore = viewModel::loadMoreProviderPage,
+                            onOpenDetail = { media -> openDetail(media) },
+                            onHoldPoster = { media -> heldPosterMedia = media },
+                        )
+                    } else {
+                        MovieHomeScreenContent(
                         state = state,
                         isTv = viewModel.isTvDevice,
                         onBack = { finish() },
@@ -200,7 +227,41 @@ class MovieHomeActivity : ComponentActivity() {
                         onOpenDetail = { media -> openDetail(media) },
                         onDirectPlayMedia = { media -> openPlayerDirectly(media) },
                         onResumeContinue = { item -> resumeFromContinueWatching(item) },
+                        onHoldPoster = { media -> heldPosterMedia = media },
+                        onHoldContinue = { item -> heldContinueItem = item },
+                        vanishingContinueId = vanishingContinueId,
+                        onVanishContinueComplete = { targetId ->
+                            viewModel.removeFromContinueWatching(targetId)
+                            if (vanishingContinueId == targetId) {
+                                vanishingContinueId = null
+                            }
+                        },
                         onLoadMore = { tab -> viewModel.loadMoreForTab(tab) },
+                    )
+                    }
+                }
+
+                heldPosterMedia?.let { held ->
+                    OttPosterContextMenuDialog(
+                        media = held,
+                        isInLibrary = held.id in state.savedIds,
+                        isWatched = held.id in state.completedIds,
+                        onToggleLibrary = { viewModel.toggleSaved(held) },
+                        onToggleWatched = { viewModel.toggleCompleted(held.id) },
+                        onDismiss = { heldPosterMedia = null },
+                    )
+                }
+
+                heldContinueItem?.let { heldCw ->
+                    OttContinueWatchingContextMenuDialog(
+                        item = heldCw,
+                        isWatched = heldCw.mediaId in state.completedIds,
+                        onGoToDetails = { openContinueDetail(heldCw) },
+                        onPlayManually = { resumeFromContinueWatching(heldCw, openSourcesSheet = true) },
+                        onStartFromBeginning = { resumeFromContinueWatching(heldCw, forceFromBeginning = true) },
+                        onToggleWatched = { viewModel.toggleCompleted(heldCw.mediaId) },
+                        onRemove = { vanishingContinueId = heldCw.mediaId },
+                        onDismiss = { heldContinueItem = null },
                     )
                 }
             }
@@ -218,6 +279,7 @@ class MovieHomeActivity : ComponentActivity() {
             putExtra(MovieDetailActivity.EXTRA_MEDIA_TITLE, media.title)
         }
         startActivity(intent)
+        applySmoothOpenTransition()
     }
 
     private fun openPlayerDirectly(media: UnifiedMedia) {
@@ -236,17 +298,40 @@ class MovieHomeActivity : ComponentActivity() {
             putExtra(MoviePlayerActivity.EXTRA_SUBTITLE, subtitle)
         }
         startActivity(intent)
+        applySmoothOpenTransition()
     }
 
-    private fun resumeFromContinueWatching(item: VodWatchProgressItem) {
+    private fun resumeFromContinueWatching(
+        item: VodWatchProgressItem,
+        forceFromBeginning: Boolean = false,
+        openSourcesSheet: Boolean = false,
+    ) {
         val intent = Intent(this, MoviePlayerActivity::class.java).apply {
             putExtra(MoviePlayerActivity.EXTRA_MEDIA_ID, item.mediaId)
             putExtra(MoviePlayerActivity.EXTRA_EPISODE_ID, item.episodeId)
             putExtra(MoviePlayerActivity.EXTRA_TITLE, item.title)
             putExtra(MoviePlayerActivity.EXTRA_SUBTITLE, item.subtitle)
-            putExtra(MoviePlayerActivity.EXTRA_RESUME_MS, item.positionMs)
+            putExtra(MoviePlayerActivity.EXTRA_RESUME_MS, if (forceFromBeginning) 0L else item.positionMs)
+            putExtra(MoviePlayerActivity.EXTRA_START_FROM_BEGINNING, forceFromBeginning)
+            putExtra(MoviePlayerActivity.EXTRA_OPEN_SOURCES_SHEET, openSourcesSheet)
         }
         startActivity(intent)
+        applySmoothOpenTransition()
+    }
+
+    private fun openContinueDetail(item: VodWatchProgressItem) {
+        viewModel.ensureContinueItemRegistered(item)
+        val intent = Intent(this, MovieDetailActivity::class.java).apply {
+            putExtra(MovieDetailActivity.EXTRA_MEDIA_ID, item.mediaId)
+            putExtra(MovieDetailActivity.EXTRA_MEDIA_TITLE, item.title)
+        }
+        startActivity(intent)
+        applySmoothOpenTransition()
+    }
+
+    override fun finish() {
+        super.finish()
+        applySmoothCloseTransition()
     }
 }
 
@@ -277,6 +362,10 @@ private fun MovieHomeScreenContent(
     onOpenDetail: (UnifiedMedia) -> Unit,
     onDirectPlayMedia: (UnifiedMedia) -> Unit,
     onResumeContinue: (VodWatchProgressItem) -> Unit,
+    onHoldPoster: (UnifiedMedia) -> Unit = {},
+    onHoldContinue: (VodWatchProgressItem) -> Unit = {},
+    vanishingContinueId: String? = null,
+    onVanishContinueComplete: (String) -> Unit = {},
     onLoadMore: (OttHomeTab) -> Unit,
 ) {
     val context = LocalContext.current
@@ -298,8 +387,22 @@ private fun MovieHomeScreenContent(
         val cwWidth = if (isWide) 256.dp else 208.dp
         val bottomPadForBar = if (isWide) 32.dp else 138.dp
 
+        AnimatedContent(
+            targetState = Triple(
+                state.activeTab,
+                state.isLoading && state.totalUniqueCount == 0,
+                state.errorMessage != null && state.totalUniqueCount == 0,
+            ),
+            transitionSpec = {
+                (fadeIn(tween(OttMotion.TAB_ENTER_MS, easing = OttMotion.DecelEasing)) +
+                    slideInVertically(tween(OttMotion.TAB_ENTER_MS, easing = OttMotion.DecelEasing)) { it / 48 })
+                    .togetherWith(fadeOut(tween(OttMotion.TAB_EXIT_MS)))
+            },
+            label = "ottHomeTabTransition",
+            modifier = Modifier.fillMaxSize(),
+        ) { (activeTab, showInitialSkeleton, showInitialError) ->
         when {
-            state.isLoading && state.totalUniqueCount == 0 -> {
+            showInitialSkeleton -> {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -317,7 +420,7 @@ private fun MovieHomeScreenContent(
                 }
             }
 
-            state.errorMessage != null && state.totalUniqueCount == 0 -> {
+            showInitialError -> {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -341,12 +444,14 @@ private fun MovieHomeScreenContent(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
+                        state.errorMessage?.let { msg ->
                             Text(
-                                text = state.errorMessage,
+                                text = msg,
                                 color = OttStudioPalette.TextSecondary,
                                 fontSize = 14.sp,
                                 textAlign = TextAlign.Center,
                             )
+                        }
                             OttPrimaryButton(
                                 label = "Retry",
                                 icon = Icons.Outlined.Refresh,
@@ -357,7 +462,7 @@ private fun MovieHomeScreenContent(
                 }
             }
 
-            state.activeTab == OttHomeTab.DISCOVER -> {
+            activeTab == OttHomeTab.DISCOVER -> {
                 DiscoverScreenContent(
                     state = state,
                     isWide = isWide,
@@ -374,10 +479,11 @@ private fun MovieHomeScreenContent(
                     onLoadMoreDiscover = onLoadMoreDiscover,
                     onSearchChange = onSearchChange,
                     onOpenDetail = onOpenDetail,
+                    onHoldPoster = onHoldPoster,
                 )
             }
 
-            state.activeTab == OttHomeTab.LIVE_TV -> {
+            activeTab == OttHomeTab.LIVE_TV -> {
                 LiveTvOttScreenContent(
                     channels = state.filteredLiveTvChannels,
                     groups = state.availableLiveGroups,
@@ -393,7 +499,7 @@ private fun MovieHomeScreenContent(
                 )
             }
 
-            state.activeTab == OttHomeTab.MY_LIST -> {
+            activeTab == OttHomeTab.MY_LIST -> {
                 WatchlistScreenContent(
                     state = state,
                     isWide = isWide,
@@ -409,14 +515,15 @@ private fun MovieHomeScreenContent(
                     onRemoveFromWatchlist = onRemoveFromWatchlist,
                     onToggleCompleted = onToggleCompleted,
                     onOpenDetail = onOpenDetail,
+                    onHoldPoster = onHoldPoster,
                 )
             }
 
-            state.activeTab == OttHomeTab.MOVIES ||
-                state.activeTab == OttHomeTab.SERIES ||
-                state.activeTab == OttHomeTab.ANIME ||
-                state.activeTab == OttHomeTab.KIDS -> {
-                val (strictTitle, strictList, emptyMsg) = when (state.activeTab) {
+            activeTab == OttHomeTab.MOVIES ||
+                activeTab == OttHomeTab.SERIES ||
+                activeTab == OttHomeTab.ANIME ||
+                activeTab == OttHomeTab.KIDS -> {
+                val (strictTitle, strictList, emptyMsg) = when (activeTab) {
                     OttHomeTab.MOVIES -> Triple("Movies", state.moviesRow, "No movies loaded from configured repositories.")
                     OttHomeTab.SERIES -> Triple("TV Series", state.seriesRow, "No TV series loaded from configured repositories.")
                     OttHomeTab.ANIME -> Triple("Anime", state.animeRow, "No anime titles loaded from configured repositories.")
@@ -429,7 +536,7 @@ private fun MovieHomeScreenContent(
                     isWide = isWide,
                     cardWidth = cardWidth,
                     bottomPad = bottomPadForBar,
-                    activeTab = state.activeTab,
+                    activeTab = activeTab,
                     isRefreshing = state.isRefreshing,
                     subFilters = state.availableTabSubFilters,
                     activeSubFilter = state.activeTabSubFilter,
@@ -438,9 +545,10 @@ private fun MovieHomeScreenContent(
                     onRefresh = onRefresh,
                     onSelectTab = onSelectTab,
                     onOpenDetail = onOpenDetail,
+                    onHoldPoster = onHoldPoster,
                     isLoadingMore = state.isLoadingMore,
                     canLoadMore = state.canLoadMore,
-                    onLoadMore = { onLoadMore(state.activeTab) },
+                    onLoadMore = { onLoadMore(activeTab) },
                 )
             }
 
@@ -483,7 +591,6 @@ private fun MovieHomeScreenContent(
                             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 OttSectionHeader(
                                     title = "Continue Watching",
-                                    trailingCount = "${state.continueWatching.size}/10",
                                     modifier = Modifier.padding(horizontal = 20.dp),
                                 )
                                 LazyRow(
@@ -495,11 +602,19 @@ private fun MovieHomeScreenContent(
                                         key = { it.mediaId },
                                         contentType = { "cw_card" },
                                     ) { cw ->
-                                        OttContinueWatchingCard(
-                                            item = cw,
-                                            cardWidth = cwWidth,
-                                            onClick = { onResumeContinue(cw) },
-                                        )
+                                        val isVanishing = vanishingContinueId == cw.mediaId
+                                        OttDustVanishContainer(
+                                            isVanishing = isVanishing,
+                                            targetWidth = cwWidth,
+                                            onVanishComplete = { onVanishContinueComplete(cw.mediaId) },
+                                        ) {
+                                            OttContinueWatchingCard(
+                                                item = cw,
+                                                cardWidth = cwWidth,
+                                                onClick = { if (!isVanishing) onResumeContinue(cw) },
+                                                onLongClick = { if (!isVanishing) onHoldContinue(cw) },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -573,6 +688,7 @@ private fun MovieHomeScreenContent(
                                 items = state.selectedProviderItems,
                                 cardWidth = cardWidth,
                                 onOpenDetail = onOpenDetail,
+                                onHoldPoster = onHoldPoster,
                             )
                         }
                     }
@@ -591,6 +707,7 @@ private fun MovieHomeScreenContent(
                                     items = dynRow.items,
                                     cardWidth = cardWidth,
                                     onOpenDetail = onOpenDetail,
+                                    onHoldPoster = onHoldPoster,
                                 )
                             }
                         }
@@ -627,12 +744,14 @@ private fun MovieHomeScreenContent(
                                     items = rowItems,
                                     cardWidth = cardWidth,
                                     onOpenDetail = onOpenDetail,
+                                    onHoldPoster = onHoldPoster,
                                 )
                             }
                         }
                     }
                 }
             }
+        }
         }
 
         if (!isWide) {
@@ -1032,7 +1151,6 @@ private fun LiveTvOttScreenContent(
         )
         OttSectionHeader(
             title = "Indian Live TV",
-            trailingCount = "${channels.size} live",
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
         )
         Spacer(Modifier.height(10.dp))
@@ -1128,6 +1246,7 @@ private fun StrictGridScreenContent(
     onRefresh: () -> Unit,
     onSelectTab: (OttHomeTab) -> Unit,
     onOpenDetail: (UnifiedMedia) -> Unit,
+    onHoldPoster: (UnifiedMedia) -> Unit = {},
     isLoadingMore: Boolean = false,
     canLoadMore: Boolean = false,
     onLoadMore: () -> Unit = {},
@@ -1147,7 +1266,6 @@ private fun StrictGridScreenContent(
         )
         OttSectionHeader(
             title = title,
-            trailingCount = "${items.size} titles",
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
         )
         if (subFilters.size > 1) {
@@ -1236,6 +1354,7 @@ private fun StrictGridScreenContent(
                         media = media,
                         cardWidth = cardWidth,
                         onClick = { onOpenDetail(media) },
+                        onLongClick = { onHoldPoster(media) },
                     )
                 }
                 if (activeTab != OttHomeTab.MY_LIST && isLoadingMore) {
@@ -1287,6 +1406,7 @@ private fun DiscoverScreenContent(
     onLoadMoreDiscover: () -> Unit,
     onSearchChange: (String) -> Unit,
     onOpenDetail: (UnifiedMedia) -> Unit,
+    onHoldPoster: (UnifiedMedia) -> Unit = {},
 ) {
     var showCountryMenu by remember { mutableStateOf(false) }
     var showSortMenu by remember { mutableStateOf(false) }
@@ -1309,25 +1429,14 @@ private fun DiscoverScreenContent(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.padding(horizontal = 20.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            Text(
+                text = "Search",
+                color = OttStudioPalette.TextPrimary,
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.5).sp,
                 modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = "Search",
-                    color = OttStudioPalette.TextPrimary,
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.5).sp,
-                )
-                Text(
-                    text = "${state.discoverGrid.size} titles",
-                    color = OttStudioPalette.TextMuted,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
+            )
 
             var localQuery by remember { mutableStateOf(state.searchQuery) }
             var lastTypedAtMs by remember { mutableLongStateOf(0L) }
@@ -1796,6 +1905,7 @@ private fun DiscoverScreenContent(
                     ProviderGridPosterCard(
                         media = media,
                         onClick = { onOpenDetail(media) },
+                        onLongClick = { onHoldPoster(media) },
                     )
                 }
                 if (state.isLoadingMoreDiscover) {
@@ -2189,14 +2299,14 @@ private fun SnvTwoTierBottomNavigation(
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.BookmarkBorder,
-                            contentDescription = "My List",
+                            contentDescription = "Library",
                             tint = Color.White,
                             modifier = Modifier.size(14.dp),
                         )
                     }
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        text = "My List",
+                        text = "Library",
                         color = if (listSelected) Color.White else Color.White.copy(alpha = 0.56f),
                         fontSize = 11.sp,
                         fontWeight = if (listSelected) FontWeight.SemiBold else FontWeight.Medium,
@@ -2274,6 +2384,7 @@ private fun WatchlistScreenContent(
     onRemoveFromWatchlist: (String, String) -> Unit,
     onToggleCompleted: (String) -> Unit,
     onOpenDetail: (UnifiedMedia) -> Unit,
+    onHoldPoster: (UnifiedMedia) -> Unit = {},
 ) {
     val activeList: UserWatchlist? = state.watchlists.firstOrNull { it.id == state.activeWatchlistId }
         ?: state.watchlists.firstOrNull()
@@ -2289,90 +2400,108 @@ private fun WatchlistScreenContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .background(OttStudioPalette.Background)
             .windowInsetsPadding(WindowInsets.safeDrawing),
     ) {
-        OttHeaderToolbar(
-            isWide = isWide,
-            activeTab = state.activeTab,
-            isRefreshing = state.isRefreshing,
-            onBack = onBack,
-            onRefresh = onRefresh,
-            onSelectTab = onSelectTab,
-        )
+        if (isWide) {
+            OttHeaderToolbar(
+                isWide = true,
+                activeTab = state.activeTab,
+                isRefreshing = state.isRefreshing,
+                onBack = onBack,
+                onRefresh = onRefresh,
+                onSelectTab = onSelectTab,
+            )
+        } else {
+            Spacer(Modifier.height(10.dp))
+        }
 
-        // Header: Watchlist title + "+ New List" pill
+        // Clean Editorial Library Header + Monochrome Action Icons
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 4.dp),
+                .padding(horizontal = 20.dp, vertical = 6.dp),
         ) {
-            Column {
-                Text(
-                    text = "Watchlist",
-                    color = Color.White,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = "${state.watchlists.size} lists · ${state.savedIds.size} saved titles",
-                    color = Color.White.copy(alpha = 0.56f),
-                    fontSize = 12.sp,
-                )
-            }
+            Text(
+                text = "Library",
+                color = OttStudioPalette.TextPrimary,
+                fontSize = 30.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.03).em,
+            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(Color.White)
-                        .clickable { showCreateDialog = true }
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Add,
-                            contentDescription = "New Watchlist",
-                            tint = Color.Black,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = "New List",
-                            color = Color.Black,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
+                LibraryHeaderIconButton(
+                    icon = Icons.Outlined.Add,
+                    contentDescription = "New Watchlist",
+                    onClick = { showCreateDialog = true },
+                )
+                if (activeList != null) {
+                    LibraryHeaderIconButton(
+                        icon = Icons.Outlined.Edit,
+                        contentDescription = "Rename List",
+                        onClick = { renameTarget = activeList },
+                    )
+                    if (state.savedItems.isNotEmpty() || isEditMode) {
+                        LibraryHeaderIconButton(
+                            icon = if (isEditMode) Icons.Outlined.Check else Icons.Outlined.Tune,
+                            contentDescription = if (isEditMode) "Done Editing" else "Manage Items",
+                            isActive = isEditMode,
+                            onClick = { isEditMode = !isEditMode },
                         )
                     }
+                    LibraryHeaderIconButton(
+                        icon = Icons.Outlined.DeleteOutline,
+                        contentDescription = "Delete List",
+                        tintColor = Color(0xFFF87171),
+                        onClick = { deleteTarget = activeList },
+                    )
                 }
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
 
-        // Watchlist Tabs Strip
+        // Clean Watchlist Switcher Pills (Selected = Solid White, Unselected = Subtle Dark Outline)
         if (state.watchlists.isNotEmpty()) {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 items(state.watchlists, key = { it.id }) { wl ->
                     val selected = activeList?.id == wl.id
                     val interaction = remember { MutableInteractionSource() }
                     val focused by interaction.collectIsFocusedAsState()
+                    val pressed by interaction.collectIsPressedAsState()
+                    val scale by animateFloatAsState(
+                        targetValue = when {
+                            pressed -> OttMotion.PRESS_SCALE
+                            focused -> 1.04f
+                            else -> 1f
+                        },
+                        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
+                        label = "wlPill_${wl.id}",
+                    )
                     Box(
                         modifier = Modifier
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                            }
                             .clip(CircleShape)
-                            .background(if (selected) Color.White else Color(0xFF14161D))
+                            .background(if (selected) OttStudioPalette.StarkWhite else Color(0xFF0D0E12))
                             .border(
-                                width = if (focused) 2.dp else 1.dp,
-                                color = if (focused) Color.White else Color.White.copy(alpha = 0.14f),
+                                width = if (focused) 1.5.dp else 1.dp,
+                                color = when {
+                                    focused -> OttStudioPalette.StarkWhite
+                                    selected -> OttStudioPalette.StarkWhite
+                                    else -> Color.White.copy(alpha = 0.14f)
+                                },
                                 shape = CircleShape,
                             )
                             .focusable(interactionSource = interaction)
@@ -2380,142 +2509,122 @@ private fun WatchlistScreenContent(
                                 interactionSource = interaction,
                                 indication = null,
                             ) { onSelectWatchlist(wl.id) }
-                            .padding(horizontal = 15.dp, vertical = 8.dp),
+                            .padding(horizontal = 18.dp, vertical = 8.dp),
                     ) {
                         Text(
-                            text = "${wl.name} (${wl.mediaIds.size})",
-                            color = if (selected) Color.Black else Color.White.copy(alpha = 0.80f),
+                            text = wl.name,
+                            color = if (selected) OttStudioPalette.DarkInk else OttStudioPalette.TextSecondary.copy(alpha = 0.68f),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
                         )
                     }
                 }
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(14.dp))
         }
 
-        // Filter Chips + Rename / Delete / Edit List Actions
-        if (activeList != null) {
+        // Sleek Segmented Filter Strip (All / To Watch / Completed)
+        if (activeList != null && (state.savedItems.isNotEmpty() || activeList.mediaIds.isNotEmpty())) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp),
+                    .padding(horizontal = 20.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF111319))
+                    .border(1.dp, OttStudioPalette.BorderHairline, RoundedCornerShape(12.dp))
+                    .padding(4.dp),
             ) {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    items(WatchlistFilterMode.entries, key = { it.name }) { mode ->
-                        val active = state.activeWatchlistFilter == mode
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (active) Color(0xFF1F222C) else Color(0xFF0E1015))
-                                .border(
-                                    1.dp,
-                                    if (active) Color.White.copy(alpha = 0.7f) else Color.White.copy(alpha = 0.14f),
-                                    RoundedCornerShape(8.dp),
-                                )
-                                .clickable { onSetWatchlistFilter(mode) }
-                                .padding(horizontal = 11.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                text = mode.label,
-                                color = if (active) Color.White else Color.White.copy(alpha = 0.65f),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.width(8.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (state.savedItems.isNotEmpty() || isEditMode) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (isEditMode) Color.White else Color(0xFF14161D))
-                                .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(8.dp))
-                                .clickable { isEditMode = !isEditMode }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                text = if (isEditMode) "Done" else "Edit",
-                                color = if (isEditMode) Color.Black else Color.White,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
+                WatchlistFilterMode.entries.forEach { mode ->
+                    val active = state.activeWatchlistFilter == mode
+                    val interaction = remember { MutableInteractionSource() }
+                    val focused by interaction.collectIsFocusedAsState()
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(30.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFF14161D))
-                            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
-                            .clickable { renameTarget = activeList },
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (active) Color(0xFF222531) else Color.Transparent)
+                            .border(
+                                width = if (focused && !active) 1.dp else 0.dp,
+                                color = if (focused && !active) Color.White.copy(alpha = 0.5f) else Color.Transparent,
+                                shape = RoundedCornerShape(9.dp),
+                            )
+                            .focusable(interactionSource = interaction)
+                            .clickable(
+                                interactionSource = interaction,
+                                indication = null,
+                            ) { onSetWatchlistFilter(mode) }
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Edit,
-                            contentDescription = "Rename List",
-                            tint = Color.White,
-                            modifier = Modifier.size(15.dp),
-                        )
-                    }
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Color(0xFF14161D))
-                            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
-                            .clickable { deleteTarget = activeList },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.DeleteOutline,
-                            contentDescription = "Delete List",
-                            tint = Color(0xFFEF4444),
-                            modifier = Modifier.size(16.dp),
+                        Text(
+                            text = mode.label,
+                            color = if (active) OttStudioPalette.TextPrimary else OttStudioPalette.TextMuted,
+                            fontSize = 12.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
                         )
                     }
                 }
             }
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(14.dp))
         }
 
-        // Watchlist Poster Grid or Empty State
+        if (isEditMode && activeList != null && state.savedItems.isNotEmpty()) {
+            Text(
+                text = "Tap a title to toggle watched, or remove it from this list",
+                color = OttStudioPalette.TextMuted,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+            )
+        }
+
+        // Watchlist Poster Grid or Reference-Matched Empty State Card
         if (activeList == null || state.savedItems.isEmpty()) {
             Box(
-                contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 32.dp, vertical = bottomPad),
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
             ) {
                 Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF12141A))
+                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(18.dp))
+                        .padding(horizontal = 22.dp, vertical = 22.dp),
                 ) {
+                    val emptyHeadline = when {
+                        activeList == null -> "Your library is empty"
+                        state.activeWatchlistFilter == WatchlistFilterMode.COMPLETED -> "No completed titles yet"
+                        state.activeWatchlistFilter == WatchlistFilterMode.TO_WATCH -> "All caught up"
+                        else -> "Your library is empty"
+                    }
+                    val emptyBody = when {
+                        activeList == null ->
+                            "Create a list to organize saved movies, series, and anime."
+                        state.activeWatchlistFilter == WatchlistFilterMode.COMPLETED ->
+                            "Mark any title as watched from its card menu or hold any poster to track finished items here."
+                        state.activeWatchlistFilter == WatchlistFilterMode.TO_WATCH ->
+                            "Every saved title in \"${activeList.name}\" is already marked watched."
+                        else ->
+                            "Saved titles will appear here after you tap Save on a details screen or hold any poster."
+                    }
                     Text(
-                        text = when {
-                            activeList == null -> "No watchlists yet. Create one to organize your movies and series."
-                            state.activeWatchlistFilter == WatchlistFilterMode.COMPLETED ->
-                                "No completed movies in \"${activeList.name}\" yet."
-                            state.activeWatchlistFilter == WatchlistFilterMode.TO_WATCH ->
-                                "No unwatched titles remaining in \"${activeList.name}\"."
-                            else -> "\"${activeList.name}\" is empty. Open any movie or series and tap + to save it here."
-                        },
-                        color = OttStudioPalette.TextMuted,
+                        text = emptyHeadline,
+                        color = OttStudioPalette.TextPrimary,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = emptyBody,
+                        color = OttStudioPalette.TextSecondary.copy(alpha = 0.62f),
                         fontSize = 14.sp,
-                        textAlign = TextAlign.Center,
+                        lineHeight = 20.sp,
                     )
                     if (activeList == null) {
+                        Spacer(Modifier.height(6.dp))
                         OttPrimaryButton(
                             label = "Create Watchlist",
                             icon = Icons.Outlined.Add,
@@ -2544,6 +2653,7 @@ private fun WatchlistScreenContent(
                         progressFraction = progressByMedia[media.id]?.progressFraction ?: 0f,
                         isEditMode = isEditMode,
                         onOpen = { onOpenDetail(media) },
+                        onLongClick = { onHoldPoster(media) },
                         onToggleCompleted = { onToggleCompleted(media.id) },
                         onRemove = { onRemoveFromWatchlist(activeList.id, media.id) },
                     )
@@ -2638,85 +2748,183 @@ private fun WatchlistScreenContent(
 }
 
 @Composable
+private fun LibraryHeaderIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit,
+    isActive: Boolean = false,
+    tintColor: Color = Color(0xFFC5C8D4),
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = when {
+            pressed -> OttMotion.PRESS_SCALE
+            focused -> OttMotion.FOCUS_SCALE
+            else -> 1f
+        },
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
+        label = "libHdrBtnScale",
+    )
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(38.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .clip(CircleShape)
+            .background(
+                when {
+                    isActive -> Color.White
+                    focused -> Color.White.copy(alpha = 0.14f)
+                    else -> Color.Transparent
+                },
+            )
+            .border(
+                width = if (focused) 1.5.dp else 0.dp,
+                color = if (focused) Color.White else Color.Transparent,
+                shape = CircleShape,
+            )
+            .focusable(interactionSource = interaction)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            ),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (isActive) OttStudioPalette.DarkInk else tintColor,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun WatchlistPosterCard(
     media: UnifiedMedia,
     isCompleted: Boolean,
     progressFraction: Float,
     isEditMode: Boolean,
     onOpen: () -> Unit,
+    onLongClick: () -> Unit,
     onToggleCompleted: () -> Unit,
     onRemove: () -> Unit,
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val posterUrl = OttImageUrlHelper.optimizePoster(media.poster.ifBlank { media.backdrop })
+    val pressed by interaction.collectIsPressedAsState()
+    val posterUrl = remember(media.id, media.poster, media.backdrop) {
+        OttImageUrlHelper.optimizePoster(media.poster.ifBlank { media.backdrop })
+    }
+    var isLoadingImg by remember(media.id, posterUrl) { mutableStateOf(posterUrl.isNotBlank()) }
+
+    val scale by animateFloatAsState(
+        targetValue = when {
+            pressed -> OttMotion.PRESS_SCALE
+            focused -> OttMotion.FOCUS_SCALE
+            else -> 1f
+        },
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
+        label = "wlCardScale_${media.id}",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.08f),
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
+        label = "wlCardBorder_${media.id}",
+    )
 
     Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
             .fillMaxWidth()
+            .zIndex(if (focused) 2f else 0f)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .focusable(interactionSource = interaction)
-            .clickable(
+            .combinedClickable(
                 interactionSource = interaction,
                 indication = null,
                 onClick = { if (isEditMode) onToggleCompleted() else onOpen() },
+                onLongClick = if (isEditMode) {
+                    null
+                } else {
+                    {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onLongClick()
+                    }
+                },
             ),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(0.667f)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Color(0xFF14161D))
+                .clip(RoundedCornerShape(12.dp))
+                .background(OttStudioPalette.CardSurface)
                 .border(
                     width = if (focused) 2.dp else 1.dp,
-                    color = when {
-                        focused -> Color.White
-                        isCompleted -> OttStudioPalette.Emerald.copy(alpha = 0.55f)
-                        else -> Color.White.copy(alpha = 0.10f)
-                    },
-                    shape = RoundedCornerShape(10.dp),
+                    color = borderColor,
+                    shape = RoundedCornerShape(12.dp),
                 ),
         ) {
             if (posterUrl.isNotBlank()) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
+                val req = remember(posterUrl) {
+                    ImageRequest.Builder(context)
                         .data(posterUrl)
-                        .crossfade(180)
+                        .crossfade(160)
                         .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
-                        .build(),
+                        .allowHardware(true)
+                        .build()
+                }
+                AsyncImage(
+                    model = req,
                     imageLoader = imageLoader,
                     contentDescription = media.title,
                     contentScale = ContentScale.Crop,
+                    onLoading = { isLoadingImg = true },
+                    onSuccess = { isLoadingImg = false },
+                    onError = { isLoadingImg = false },
                     modifier = Modifier.fillMaxSize(),
                 )
+            }
+            if (isLoadingImg && posterUrl.isNotBlank()) {
+                OttShimmerBox(modifier = Modifier.fillMaxSize())
             }
 
             if (isCompleted) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(6.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xDB0D1411))
-                        .border(1.dp, OttStudioPalette.Emerald.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                        .background(Color(0xD40B0D12))
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
                         .padding(horizontal = 6.dp, vertical = 3.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Check,
-                        contentDescription = "Completed",
+                        contentDescription = "Watched",
                         tint = OttStudioPalette.Emerald,
                         modifier = Modifier.size(11.dp),
                     )
                     Text(
-                        text = "Completed",
-                        color = OttStudioPalette.Emerald,
+                        text = "Watched",
+                        color = OttStudioPalette.TextPrimary,
                         fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
@@ -2730,13 +2938,13 @@ private fun WatchlistPosterCard(
                         .size(28.dp)
                         .clip(CircleShape)
                         .background(Color(0xDB180B0D))
-                        .border(1.dp, Color(0xFFEF4444).copy(alpha = 0.75f), CircleShape)
+                        .border(1.dp, Color(0xFFF87171).copy(alpha = 0.75f), CircleShape)
                         .clickable(onClick = onRemove),
                 ) {
                     Icon(
-                        imageVector = Icons.Outlined.DeleteOutline,
+                        imageVector = Icons.Outlined.Close,
                         contentDescription = "Remove from watchlist",
-                        tint = Color(0xFFEF4444),
+                        tint = Color(0xFFF87171),
                         modifier = Modifier.size(15.dp),
                     )
                 }
@@ -2754,14 +2962,14 @@ private fun WatchlistPosterCard(
                         modifier = Modifier
                             .fillMaxWidth(progressFraction)
                             .height(3.dp)
-                            .background(Color(0xFFE50914)),
+                            .background(OttStudioPalette.StarkWhite),
                     )
                 }
             }
         }
         Text(
             text = media.title,
-            color = Color.White,
+            color = OttStudioPalette.TextPrimary,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 2,
@@ -2775,13 +2983,13 @@ private fun WatchlistPosterCard(
             media.year?.let {
                 Text(
                     text = it.toString(),
-                    color = Color.White.copy(alpha = 0.54f),
+                    color = OttStudioPalette.TextMuted,
                     fontSize = 11.sp,
                 )
             }
             if (isCompleted) {
                 Text(
-                    text = "• Watched",
+                    text = "Watched",
                     color = OttStudioPalette.Emerald,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
@@ -2889,6 +3097,7 @@ private fun ProviderBrowseScreenContent(
     onSelectSort: (ProviderSortOption) -> Unit,
     onLoadMore: () -> Unit,
     onOpenDetail: (UnifiedMedia) -> Unit,
+    onHoldPoster: (UnifiedMedia) -> Unit = {},
 ) {
     val context = LocalContext.current
     val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
@@ -3159,6 +3368,7 @@ private fun ProviderBrowseScreenContent(
                         ProviderGridPosterCard(
                             media = media,
                             onClick = { onOpenDetail(media) },
+                            onLongClick = { onHoldPoster(media) },
                         )
                     }
 
@@ -3194,26 +3404,59 @@ private fun ProviderBrowseScreenContent(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ProviderGridPosterCard(
     media: UnifiedMedia,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val imageLoader = remember(context) { OttCoilImageLoader.get(context) }
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
-    val posterUrl = OttImageUrlHelper.optimizePoster(media.poster.ifBlank { media.backdrop })
+    val pressed by interaction.collectIsPressedAsState()
+    val posterUrl = remember(media.id, media.poster, media.backdrop) {
+        OttImageUrlHelper.optimizePoster(media.poster.ifBlank { media.backdrop })
+    }
+    var isLoadingImg by remember(media.id, posterUrl) { mutableStateOf(posterUrl.isNotBlank()) }
+
+    val scale by animateFloatAsState(
+        targetValue = when {
+            pressed -> OttMotion.PRESS_SCALE
+            focused -> OttMotion.FOCUS_SCALE
+            else -> 1f
+        },
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
+        label = "provScale_${media.id}",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (focused) Color.White else Color.White.copy(alpha = 0.08f),
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
+        label = "provBorder_${media.id}",
+    )
 
     Column(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
             .fillMaxWidth()
+            .zIndex(if (focused) 2f else 0f)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .focusable(interactionSource = interaction)
-            .clickable(
+            .combinedClickable(
                 interactionSource = interaction,
                 indication = null,
                 onClick = onClick,
+                onLongClick = onLongClick?.let { callback ->
+                    {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        callback()
+                    }
+                },
             ),
     ) {
         Box(
@@ -3224,22 +3467,32 @@ private fun ProviderGridPosterCard(
                 .background(Color(0xFF14161D))
                 .border(
                     width = if (focused) 2.dp else 1.dp,
-                    color = if (focused) Color.White else Color.White.copy(alpha = 0.08f),
+                    color = borderColor,
                     shape = RoundedCornerShape(10.dp),
                 ),
         ) {
             if (posterUrl.isNotBlank()) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
+                val request = remember(posterUrl) {
+                    ImageRequest.Builder(context)
                         .data(posterUrl)
-                        .crossfade(180)
+                        .crossfade(160)
                         .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
-                        .build(),
+                        .allowHardware(true)
+                        .build()
+                }
+                AsyncImage(
+                    model = request,
                     imageLoader = imageLoader,
                     contentDescription = media.title,
                     contentScale = ContentScale.Crop,
+                    onLoading = { isLoadingImg = true },
+                    onSuccess = { isLoadingImg = false },
+                    onError = { isLoadingImg = false },
                     modifier = Modifier.fillMaxSize(),
                 )
+            }
+            if (isLoadingImg && posterUrl.isNotBlank()) {
+                OttShimmerBox(modifier = Modifier.fillMaxSize())
             }
         }
         Text(
@@ -3303,7 +3556,6 @@ private fun OttProvidersRail(
         ) {
             OttSectionHeader(
                 title = "Providers",
-                trailingCount = if (selectedKey != null) "Filtered" else "${providers.size}",
                 modifier = Modifier.weight(1f),
             )
             if (selectedKey != null) {
@@ -3409,11 +3661,11 @@ private fun MovieCategoryRow(
     items: List<UnifiedMedia>,
     cardWidth: Dp,
     onOpenDetail: (UnifiedMedia) -> Unit,
+    onHoldPoster: (UnifiedMedia) -> Unit = {},
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         OttSectionHeader(
             title = title,
-            trailingCount = "${items.size}",
             modifier = Modifier.padding(horizontal = 20.dp),
         )
         LazyRow(
@@ -3430,6 +3682,7 @@ private fun MovieCategoryRow(
                     media = media,
                     cardWidth = cardWidth,
                     onClick = { onOpenDetail(media) },
+                    onLongClick = { onHoldPoster(media) },
                 )
             }
         }
@@ -3497,9 +3750,23 @@ private fun CircleGlassIconBtn(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = when {
+            pressed -> OttMotion.PRESS_SCALE
+            focused -> OttMotion.FOCUS_SCALE
+            else -> 1f
+        },
+        animationSpec = tween(durationMillis = OttMotion.FOCUS_DURATION_MS, easing = OttMotion.DecelEasing),
+        label = "circleBtnScale",
+    )
     Box(
         modifier = Modifier
             .size(40.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .clip(CircleShape)
             .background(Color(0x9914151B))
             .border(

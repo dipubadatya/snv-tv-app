@@ -33,7 +33,7 @@ enum class OttHomeTab(val label: String) {
     KIDS("Kids"),
     LIVE_TV("Live TV"),
     DISCOVER("Discover"),
-    MY_LIST("My List"),
+    MY_LIST("Library"),
 }
 
 enum class OttHomeCategoryFilter(val label: String, val apiKey: String) {
@@ -851,6 +851,34 @@ class MovieHomeViewModel(
 
     fun toggleSaved(mediaId: String) {
         container.ottWatchProgressStore.toggleSaved(mediaId)
+    }
+
+    fun toggleSaved(media: UnifiedMedia): Boolean {
+        container.ottCatalogRepository.putMediaIfAbsent(media)
+        return container.ottWatchProgressStore.toggleSaved(media.id, media)
+    }
+
+    fun ensureContinueItemRegistered(item: VodWatchProgressItem) {
+        val existing = container.ottCatalogRepository.findMediaByIdOrTitle(item.mediaId, item.title)
+        if (existing != null) return
+        val fallback = UnifiedMedia(
+            id = item.mediaId,
+            title = item.title,
+            year = item.year,
+            poster = item.poster.ifBlank { item.backdrop },
+            backdrop = item.backdrop.ifBlank { item.poster },
+            type = if (item.mediaType != MediaType.UNKNOWN) {
+                item.mediaType
+            } else if (item.season > 0 || item.episode > 0 || !item.episodeId.isNullOrBlank()) {
+                MediaType.SERIES
+            } else {
+                MediaType.MOVIE
+            },
+            imdbId = item.imdbId,
+            tmdbId = item.tmdbId,
+            sources = item.fallbackSources.toMutableList(),
+        )
+        container.ottCatalogRepository.putMediaIfAbsent(fallback)
     }
 
     fun selectWatchlist(watchlistId: String) {
