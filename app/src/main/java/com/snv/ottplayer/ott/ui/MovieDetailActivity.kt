@@ -93,8 +93,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
-import coil.size.Size as CoilSize
-import coil.transform.Transformation
 import com.snv.ottplayer.OttApplication
 import com.snv.ottplayer.ott.data.OttImageUrlHelper
 import com.snv.ottplayer.ott.model.CastMember
@@ -266,7 +264,7 @@ private fun MovieDetailScreenContent(
                 ImageRequest.Builder(context)
                     .data(backdropUrl)
                     .size(160)
-                    .transformations(SoftBackdropBlurTransformation)
+                    .transformations(OttSoftBackdropBlurTransformation)
                     .bitmapConfig(Bitmap.Config.ARGB_8888)
                     .allowHardware(false)
                     .crossfade(220)
@@ -596,15 +594,15 @@ private fun MovieDetailScreenContent(
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
                                     text = "Director:",
-                                    color = Color.White.copy(alpha = 0.65f),
+                                    color = OttStudioPalette.TextMuted,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium,
                                 )
                                 Text(
                                     text = media.director,
-                                    color = Color.White,
+                                    color = OttStudioPalette.TextPrimary,
                                     fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -614,15 +612,15 @@ private fun MovieDetailScreenContent(
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
                                     text = "Writer:",
-                                    color = Color.White.copy(alpha = 0.65f),
+                                    color = OttStudioPalette.TextMuted,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium,
                                 )
                                 Text(
                                     text = media.writers.joinToString(", "),
-                                    color = Color.White,
+                                    color = OttStudioPalette.TextPrimary,
                                     fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -631,7 +629,7 @@ private fun MovieDetailScreenContent(
                         if (media.tagline.isNotBlank()) {
                             Text(
                                 text = media.tagline,
-                                color = Color.White.copy(alpha = 0.72f),
+                                color = OttStudioPalette.TextSecondary,
                                 fontSize = 12.sp,
                                 fontStyle = FontStyle.Italic,
                                 maxLines = 1,
@@ -651,16 +649,16 @@ private fun MovieDetailScreenContent(
                             ) {
                                 Text(
                                     text = media.synopsis,
-                                    color = Color.White.copy(alpha = 0.86f),
-                                    fontSize = 13.sp,
-                                    lineHeight = 19.sp,
+                                    color = OttStudioPalette.TextSecondary,
+                                    fontSize = 13.5.sp,
+                                    lineHeight = 20.sp,
                                     maxLines = if (expandSynopsis) Int.MAX_VALUE else 3,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 if (media.synopsis.length > 130) {
                                     Text(
                                         text = if (expandSynopsis) "Show Less ▴" else "Show More ▾",
-                                        color = Color.White.copy(alpha = 0.65f),
+                                        color = OttStudioPalette.TextPrimary,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )
@@ -998,14 +996,15 @@ private fun MovieDetailScreenContent(
                             ) {
                                 Text(
                                     text = k,
-                                    color = Color.White.copy(alpha = 0.62f),
+                                    color = OttStudioPalette.TextMuted,
                                     fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
                                 )
                                 Text(
                                     text = v,
-                                    color = Color.White,
+                                    color = OttStudioPalette.TextPrimary,
                                     fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
                             }
                             if (rIdx < detailRows.lastIndex) {
@@ -1167,13 +1166,12 @@ private fun MovieDetailScreenContent(
                         )
                         .padding(24.dp),
                 ) {
-                    Surface(
-                        color = Color(0xFF0E1015),
-                        shape = RoundedCornerShape(18.dp),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-                        shadowElevation = 0.dp,
+                    Box(
                         modifier = Modifier
                             .widthIn(min = 280.dp, max = 420.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(OttStudioPalette.GlassFillBrush)
+                            .border(1.dp, OttStudioPalette.SpecularRimBrush, RoundedCornerShape(18.dp))
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
@@ -1221,9 +1219,9 @@ private fun MovieDetailScreenContent(
                                             .padding(horizontal = 14.dp, vertical = 11.dp),
                                     ) {
                                         Text(
-                                            text = "${wl.name} (${wl.mediaIds.size})",
-                                            color = if (inList) Color.Black else Color.White,
-                                            fontSize = 13.sp,
+                                            text = wl.name,
+                                            color = if (inList) OttStudioPalette.DarkInk else OttStudioPalette.TextPrimary,
+                                            fontSize = 13.5.sp,
                                             fontWeight = FontWeight.SemiBold,
                                         )
                                         if (inList) {
@@ -1331,11 +1329,11 @@ private fun MovieDetailScreenContent(
                 onDismissRequest = onCancelResolution,
                 properties = DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = false),
             ) {
-                Surface(
-                    color = OttStudioPalette.CardSurface,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, OttStudioPalette.BorderStrong),
-                    shadowElevation = 0.dp,
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(OttStudioPalette.GlassFillBrush)
+                        .border(1.dp, OttStudioPalette.SpecularRimBrush, RoundedCornerShape(18.dp)),
                 ) {
                     Column(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1363,51 +1361,17 @@ private fun MovieDetailScreenContent(
             }
         }
 
-        // Transparent Source Failure Diagnostics Dialog (shows exact HTTP/network/addon reasons)
+        // Compact Spatial Glass Diagnostics Error Card
         if (state.resolutionError != null) {
             Dialog(onDismissRequest = onDismissError) {
-                Surface(
-                    color = OttStudioPalette.CardSurface,
-                    shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, OttStudioPalette.BorderStrong),
-                    shadowElevation = 0.dp,
-                ) {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.padding(20.dp),
-                    ) {
-                        Text(
-                            text = state.resolutionError,
-                            color = OttStudioPalette.TextPrimary,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        if (state.resolutionFailureDetails.isNotEmpty()) {
-                            Column(
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(OttStudioPalette.Background)
-                                    .padding(12.dp),
-                            ) {
-                                state.resolutionFailureDetails.take(4).forEach { detail ->
-                                    Text(
-                                        text = "• $detail",
-                                        color = OttStudioPalette.TextSecondary,
-                                        fontSize = 12.sp,
-                                    )
-                                }
-                            }
-                        }
-                        OttPrimaryButton(
-                            label = "OK",
-                            filledWhite = true,
-                            onClick = onDismissError,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
+                OttCompactErrorCard(
+                    title = "Source Unavailable",
+                    message = state.resolutionError,
+                    details = state.resolutionFailureDetails,
+                    primaryLabel = "OK",
+                    onPrimaryClick = onDismissError,
+                    onDismiss = onDismissError,
+                )
             }
         }
 
@@ -1600,10 +1564,14 @@ private fun DetailGlassCircleBtn(
         modifier = Modifier
             .size(sizeDp.dp)
             .clip(CircleShape)
-            .background(Color(0xA614151B))
+            .background(Color(0xA61A1D28))
             .border(
                 width = if (focused) 2.dp else 1.dp,
-                color = if (focused) Color.White else Color.White.copy(alpha = 0.22f),
+                brush = if (focused) {
+                    Brush.linearGradient(listOf(Color.White, Color.White))
+                } else {
+                    OttStudioPalette.SpecularRimBrush
+                },
                 shape = CircleShape,
             )
             .focusable(interactionSource = interaction)
@@ -1985,90 +1953,12 @@ private fun CastMemberCard(
         if (member.character.isNotBlank()) {
             Text(
                 text = member.character,
-                color = Color.White.copy(alpha = 0.56f),
-                fontSize = 10.sp,
+                color = OttStudioPalette.TextMuted,
+                fontSize = 10.5.sp,
                 textAlign = TextAlign.Center,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
-    }
-}
-
-private object SoftBackdropBlurTransformation : Transformation {
-    override val cacheKey: String = "snv_soft_backdrop_blur_v1"
-
-    override suspend fun transform(input: Bitmap, size: CoilSize): Bitmap {
-        val targetW = 144
-        val aspect = input.height.toFloat() / input.width.coerceAtLeast(1)
-        val targetH = (targetW * aspect).toInt().coerceIn(64, 180)
-        val scaled = Bitmap.createScaledBitmap(input, targetW, targetH, true)
-        val working = if (scaled.config == Bitmap.Config.ARGB_8888 && scaled.isMutable) {
-            scaled
-        } else {
-            scaled.copy(Bitmap.Config.ARGB_8888, true).also {
-                if (scaled !== input) scaled.recycle()
-            }
-        }
-        applySeparableBoxBlur(working, radius = 10, passes = 2)
-        return working
-    }
-
-    private fun applySeparableBoxBlur(bitmap: Bitmap, radius: Int, passes: Int) {
-        val w = bitmap.width
-        val h = bitmap.height
-        if (w < 2 || h < 2 || radius < 1) return
-        val pixels = IntArray(w * h)
-        val temp = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-        val window = radius * 2 + 1
-
-        repeat(passes) {
-            // Horizontal pass
-            for (y in 0 until h) {
-                val rowOff = y * w
-                var rSum = 0
-                var gSum = 0
-                var bSum = 0
-                for (dx in -radius..radius) {
-                    val c = pixels[rowOff + dx.coerceIn(0, w - 1)]
-                    rSum += (c shr 16) and 0xFF
-                    gSum += (c shr 8) and 0xFF
-                    bSum += c and 0xFF
-                }
-                for (x in 0 until w) {
-                    val a = (pixels[rowOff + x] ushr 24) and 0xFF
-                    temp[rowOff + x] = (a shl 24) or ((rSum / window) shl 16) or ((gSum / window) shl 8) or (bSum / window)
-                    val oldPx = pixels[rowOff + (x - radius).coerceIn(0, w - 1)]
-                    val newPx = pixels[rowOff + (x + radius + 1).coerceIn(0, w - 1)]
-                    rSum += ((newPx shr 16) and 0xFF) - ((oldPx shr 16) and 0xFF)
-                    gSum += ((newPx shr 8) and 0xFF) - ((oldPx shr 8) and 0xFF)
-                    bSum += (newPx and 0xFF) - (oldPx and 0xFF)
-                }
-            }
-            // Vertical pass
-            for (x in 0 until w) {
-                var rSum = 0
-                var gSum = 0
-                var bSum = 0
-                for (dy in -radius..radius) {
-                    val c = temp[dy.coerceIn(0, h - 1) * w + x]
-                    rSum += (c shr 16) and 0xFF
-                    gSum += (c shr 8) and 0xFF
-                    bSum += c and 0xFF
-                }
-                for (y in 0 until h) {
-                    val idx = y * w + x
-                    val a = (temp[idx] ushr 24) and 0xFF
-                    pixels[idx] = (a shl 24) or ((rSum / window) shl 16) or ((gSum / window) shl 8) or (bSum / window)
-                    val oldPx = temp[(y - radius).coerceIn(0, h - 1) * w + x]
-                    val newPx = temp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
-                    rSum += ((newPx shr 16) and 0xFF) - ((oldPx shr 16) and 0xFF)
-                    gSum += ((newPx shr 8) and 0xFF) - ((oldPx shr 8) and 0xFF)
-                    bSum += (newPx and 0xFF) - (oldPx and 0xFF)
-                }
-            }
-        }
-        bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
     }
 }

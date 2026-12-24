@@ -440,24 +440,12 @@ private fun MovieHomeScreenContent(
                             .padding(24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                        state.errorMessage?.let { msg ->
-                            Text(
-                                text = msg,
-                                color = OttStudioPalette.TextSecondary,
-                                fontSize = 14.sp,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-                            OttPrimaryButton(
-                                label = "Retry",
-                                icon = Icons.Outlined.Refresh,
-                                onClick = onRefresh,
-                            )
-                        }
+                        OttCompactErrorCard(
+                            title = "Unable to Load Catalog",
+                            message = state.errorMessage ?: "Please check your connection and try again.",
+                            primaryLabel = "Retry",
+                            onPrimaryClick = onRefresh,
+                        )
                     }
                 }
             }
@@ -2068,11 +2056,11 @@ private fun SnvTwoTierBottomNavigation(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.padding(top = 4.dp, bottom = 10.dp),
             ) {
-                Surface(
-                    color = capsuleSurface,
-                    shape = CircleShape,
-                    border = BorderStroke(1.dp, capsuleBorder),
-                    shadowElevation = 0.dp,
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(OttStudioPalette.GlassFillBrush)
+                        .border(1.dp, OttStudioPalette.SpecularRimBrush, CircleShape),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -2089,14 +2077,7 @@ private fun SnvTwoTierBottomNavigation(
                             Box(
                                 modifier = Modifier
                                     .clip(CircleShape)
-                                    .background(
-                                        if (selected) snvIndigo.copy(alpha = 0.28f) else Color.Transparent,
-                                    )
-                                    .border(
-                                        width = if (selected) 1.dp else 0.dp,
-                                        color = if (selected) snvSky.copy(alpha = 0.55f) else Color.Transparent,
-                                        shape = CircleShape,
-                                    )
+                                    .background(if (selected) Color.White else Color.Transparent)
                                     .clickable(
                                         interactionSource = remember { MutableInteractionSource() },
                                         indication = null,
@@ -2108,7 +2089,7 @@ private fun SnvTwoTierBottomNavigation(
                             ) {
                                 Text(
                                     text = label,
-                                    color = if (selected) Color.White else Color.White.copy(alpha = 0.86f),
+                                    color = if (selected) OttStudioPalette.DarkInk else OttStudioPalette.TextSecondary,
                                     fontSize = 12.5.sp,
                                     fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
                                     maxLines = 1,
@@ -2591,8 +2572,8 @@ private fun WatchlistScreenContent(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(18.dp))
-                        .background(Color(0xFF12141A))
-                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(18.dp))
+                        .background(OttStudioPalette.GlassFillBrush)
+                        .border(1.dp, OttStudioPalette.SpecularRimBrush, RoundedCornerShape(18.dp))
                         .padding(horizontal = 22.dp, vertical = 22.dp),
                 ) {
                     val emptyHeadline = when {
@@ -3497,9 +3478,10 @@ private fun ProviderGridPosterCard(
         }
         Text(
             text = media.title,
-            color = Color.White,
+            color = OttStudioPalette.TextPrimary,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.01).em,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             lineHeight = 16.sp,
@@ -3513,12 +3495,12 @@ private fun ProviderGridPosterCard(
                     Icon(
                         imageVector = Icons.Outlined.Star,
                         contentDescription = null,
-                        tint = Color(0xFFFACC15),
+                        tint = OttStudioPalette.ImdbYellow,
                         modifier = Modifier.size(12.dp),
                     )
                     Text(
                         text = String.format(java.util.Locale.US, "%.1f", media.rating),
-                        color = Color.White.copy(alpha = 0.72f),
+                        color = OttStudioPalette.TextSecondary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -3527,7 +3509,7 @@ private fun ProviderGridPosterCard(
                     val prefix = if (media.rating > 0.0) "· " else ""
                     Text(
                         text = "$prefix$y",
-                        color = Color.White.copy(alpha = 0.54f),
+                        color = OttStudioPalette.TextMuted,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                     )

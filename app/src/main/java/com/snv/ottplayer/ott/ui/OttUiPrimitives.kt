@@ -45,11 +45,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.LiveTv
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Replay
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -98,6 +101,8 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.CachePolicy
 import coil.request.ImageRequest
+import coil.size.Size as CoilSize
+import coil.transform.Transformation
 import com.snv.ottplayer.ott.data.OttImageUrlHelper
 import com.snv.ottplayer.ott.model.MediaType
 import com.snv.ottplayer.ott.model.UnifiedMedia
@@ -105,26 +110,112 @@ import com.snv.ottplayer.ott.model.VodWatchProgressItem
 import java.util.Locale
 
 internal object OttStudioPalette {
-    val Background = Color(0xFF090A0D)
-    val CardSurface = Color(0xFF14151B)
-    val CardElevated = Color(0xFF1C1E26)
-    val NavBarGlass = Color(0xEB15171F)
+    val Background = Color(0xFF07080C)
+    val CardSurface = Color(0xFF13161E)
+    val CardElevated = Color(0xFF1D212D)
+    val NavBarGlass = Color(0xEB151822)
+
+    val GlassTop = Color(0xDE222634)
+    val GlassBottom = Color(0xEB11131B)
+    val GlassFillBrush = Brush.verticalGradient(listOf(GlassTop, GlassBottom))
+    val SpecularRimBrush = Brush.verticalGradient(
+        listOf(Color.White.copy(alpha = 0.28f), Color.White.copy(alpha = 0.07f)),
+    )
+    val SpecularRimSubtleBrush = Brush.verticalGradient(
+        listOf(Color.White.copy(alpha = 0.20f), Color.White.copy(alpha = 0.05f)),
+    )
 
     val StarkWhite = Color(0xFFFFFFFF)
-    val DarkInk = Color(0xFF090A0D)
-    val GlassFill = Color(0x24FFFFFF)
-    val BorderHairline = Color(0x12FFFFFF)
-    val BorderStrong = Color(0x33FFFFFF)
+    val DarkInk = Color(0xFF07080C)
+    val GlassFill = Color(0x28FFFFFF)
+    val BorderHairline = Color(0x16FFFFFF)
+    val BorderStrong = Color(0x36FFFFFF)
 
     val BrandRed = Color(0xFFE50914)
     val Accent = StarkWhite
     val ImdbYellow = Color(0xFFF5C518)
     val Emerald = Color(0xFF22C55E)
-    val Danger = Color(0xFFEF4444)
+    val Danger = Color(0xFFF87171)
 
-    val TextPrimary = Color(0xFFFAFAFA)
-    val TextSecondary = Color(0xB8FFFFFF)
-    val TextMuted = Color(0x75FFFFFF)
+    val TextPrimary = Color(0xFFF9FAFB)
+    val TextSecondary = Color(0xFFD6DCE8)
+    val TextMuted = Color(0xB3B8C1D4)
+}
+
+internal object OttSoftBackdropBlurTransformation : Transformation {
+    override val cacheKey: String = "snv_soft_backdrop_blur_v1"
+
+    override suspend fun transform(input: Bitmap, size: CoilSize): Bitmap {
+        val targetW = 144
+        val aspect = input.height.toFloat() / input.width.coerceAtLeast(1)
+        val targetH = (targetW * aspect).toInt().coerceIn(64, 180)
+        val scaled = Bitmap.createScaledBitmap(input, targetW, targetH, true)
+        val working = if (scaled.config == Bitmap.Config.ARGB_8888 && scaled.isMutable) {
+            scaled
+        } else {
+            scaled.copy(Bitmap.Config.ARGB_8888, true).also {
+                if (scaled !== input) scaled.recycle()
+            }
+        }
+        applySeparableBoxBlur(working, radius = 10, passes = 2)
+        return working
+    }
+
+    private fun applySeparableBoxBlur(bitmap: Bitmap, radius: Int, passes: Int) {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 2 || h < 2 || radius < 1) return
+        val pixels = IntArray(w * h)
+        val temp = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        val window = radius * 2 + 1
+
+        repeat(passes) {
+            for (y in 0 until h) {
+                val rowOff = y * w
+                var rSum = 0
+                var gSum = 0
+                var bSum = 0
+                for (dx in -radius..radius) {
+                    val c = pixels[rowOff + dx.coerceIn(0, w - 1)]
+                    rSum += (c shr 16) and 0xFF
+                    gSum += (c shr 8) and 0xFF
+                    bSum += c and 0xFF
+                }
+                for (x in 0 until w) {
+                    val a = (pixels[rowOff + x] ushr 24) and 0xFF
+                    temp[rowOff + x] = (a shl 24) or ((rSum / window) shl 16) or ((gSum / window) shl 8) or (bSum / window)
+                    val oldPx = pixels[rowOff + (x - radius).coerceIn(0, w - 1)]
+                    val newPx = pixels[rowOff + (x + radius + 1).coerceIn(0, w - 1)]
+                    rSum += ((newPx shr 16) and 0xFF) - ((oldPx shr 16) and 0xFF)
+                    gSum += ((newPx shr 8) and 0xFF) - ((oldPx shr 8) and 0xFF)
+                    bSum += (newPx and 0xFF) - (oldPx and 0xFF)
+                }
+            }
+            for (x in 0 until w) {
+                var rSum = 0
+                var gSum = 0
+                var bSum = 0
+                for (dy in -radius..radius) {
+                    val c = temp[dy.coerceIn(0, h - 1) * w + x]
+                    rSum += (c shr 16) and 0xFF
+                    gSum += (c shr 8) and 0xFF
+                    bSum += c and 0xFF
+                }
+                for (y in 0 until h) {
+                    val idx = y * w + x
+                    val a = (temp[idx] ushr 24) and 0xFF
+                    pixels[idx] = (a shl 24) or ((rSum / window) shl 16) or ((gSum / window) shl 8) or (bSum / window)
+                    val oldPx = temp[(y - radius).coerceIn(0, h - 1) * w + x]
+                    val newPx = temp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
+                    rSum += ((newPx shr 16) and 0xFF) - ((oldPx shr 16) and 0xFF)
+                    gSum += ((newPx shr 8) and 0xFF) - ((oldPx shr 8) and 0xFF)
+                    bSum += (newPx and 0xFF) - (oldPx and 0xFF)
+                }
+            }
+        }
+        bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
+    }
 }
 
 internal object OttMotion {
@@ -546,12 +637,13 @@ internal fun OttPosterCard(
             }
         }
 
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(
                 text = media.title,
                 color = OttStudioPalette.TextPrimary,
                 fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = (-0.01).em,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -826,8 +918,8 @@ internal fun OttContinueWatchingCard(
                     .background(
                         Brush.verticalGradient(
                             0f to Color.Transparent,
-                            0.55f to Color(0x44000000),
-                            1f to Color(0xCC090A0D),
+                            0.48f to Color(0x4E000000),
+                            1f to Color(0xEB07080C),
                         ),
                     ),
             )
@@ -836,7 +928,8 @@ internal fun OttContinueWatchingCard(
                     .align(Alignment.TopEnd)
                     .padding(8.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .background(Color(0xB8090A0D))
+                    .background(Color(0xCC0A0C12))
+                    .border(1.dp, OttStudioPalette.SpecularRimSubtleBrush, RoundedCornerShape(6.dp))
                     .padding(horizontal = 7.dp, vertical = 3.dp),
             ) {
                 Text(
@@ -970,17 +1063,53 @@ internal fun OttPosterContextMenuDialog(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xDA07080C))
+                .background(Color(0xC205060A))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onDismiss,
-                )
-                .padding(horizontal = 24.dp, vertical = 32.dp),
+                ),
         ) {
+            if (posterUrl.isNotBlank()) {
+                val ambientReq = remember(posterUrl) {
+                    ImageRequest.Builder(context)
+                        .data(posterUrl)
+                        .size(160)
+                        .transformations(OttSoftBackdropBlurTransformation)
+                        .bitmapConfig(Bitmap.Config.ARGB_8888)
+                        .allowHardware(false)
+                        .crossfade(180)
+                        .build()
+                }
+                AsyncImage(
+                    model = ambientReq,
+                    imageLoader = imageLoader,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = 1.15f
+                            scaleY = 1.15f
+                            alpha = cardAlpha
+                        },
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0f to Color(0xA606070B),
+                                0.5f to Color(0xB806070B),
+                                1f to Color(0xDE06070B),
+                            ),
+                        ),
+                )
+            }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
+                    .padding(horizontal = 24.dp, vertical = 32.dp)
                     .widthIn(min = 244.dp, max = 310.dp)
                     .graphicsLayer {
                         scaleX = cardScale
@@ -999,7 +1128,7 @@ internal fun OttPosterContextMenuDialog(
                         .aspectRatio(2f / 3f)
                         .clip(RoundedCornerShape(16.dp))
                         .background(OttStudioPalette.CardSurface)
-                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp)),
+                        .border(1.dp, OttStudioPalette.SpecularRimBrush, RoundedCornerShape(16.dp)),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (posterUrl.isNotBlank()) {
@@ -1030,8 +1159,9 @@ internal fun OttPosterContextMenuDialog(
                 Text(
                     text = media.title,
                     color = OttStudioPalette.TextPrimary,
-                    fontSize = 18.sp,
+                    fontSize = 19.sp,
                     fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.01).em,
                     textAlign = TextAlign.Center,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -1040,7 +1170,7 @@ internal fun OttPosterContextMenuDialog(
                     Spacer(Modifier.height(3.dp))
                     Text(
                         text = subtitleLabel,
-                        color = OttStudioPalette.TextSecondary.copy(alpha = 0.65f),
+                        color = OttStudioPalette.TextSecondary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
                         textAlign = TextAlign.Center,
@@ -1125,17 +1255,53 @@ internal fun OttContinueWatchingContextMenuDialog(
             contentAlignment = Alignment.Center,
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xDA07080C))
+                .background(Color(0xC205060A))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                     onClick = onDismiss,
-                )
-                .padding(horizontal = 24.dp, vertical = 28.dp),
+                ),
         ) {
+            if (art.isNotBlank()) {
+                val ambientReq = remember(art) {
+                    ImageRequest.Builder(context)
+                        .data(art)
+                        .size(160)
+                        .transformations(OttSoftBackdropBlurTransformation)
+                        .bitmapConfig(Bitmap.Config.ARGB_8888)
+                        .allowHardware(false)
+                        .crossfade(180)
+                        .build()
+                }
+                AsyncImage(
+                    model = ambientReq,
+                    imageLoader = imageLoader,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = 1.15f
+                            scaleY = 1.15f
+                            alpha = cardAlpha
+                        },
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0f to Color(0xA606070B),
+                                0.5f to Color(0xB806070B),
+                                1f to Color(0xDE06070B),
+                            ),
+                        ),
+                )
+            }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
+                    .padding(horizontal = 24.dp, vertical = 28.dp)
                     .widthIn(min = 264.dp, max = 336.dp)
                     .graphicsLayer {
                         scaleX = cardScale
@@ -1154,7 +1320,7 @@ internal fun OttContinueWatchingContextMenuDialog(
                         .aspectRatio(16f / 9f)
                         .clip(RoundedCornerShape(16.dp))
                         .background(OttStudioPalette.CardSurface)
-                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp)),
+                        .border(1.dp, OttStudioPalette.SpecularRimBrush, RoundedCornerShape(16.dp)),
                 ) {
                     if (art.isNotBlank()) {
                         AsyncImage(
@@ -1229,8 +1395,9 @@ internal fun OttContinueWatchingContextMenuDialog(
                 Text(
                     text = item.title,
                     color = OttStudioPalette.TextPrimary,
-                    fontSize = 18.sp,
+                    fontSize = 19.sp,
                     fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.01).em,
                     textAlign = TextAlign.Center,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
@@ -1238,7 +1405,7 @@ internal fun OttContinueWatchingContextMenuDialog(
                 Spacer(Modifier.height(3.dp))
                 Text(
                     text = typeLabel,
-                    color = OttStudioPalette.TextSecondary.copy(alpha = 0.65f),
+                    color = OttStudioPalette.TextSecondary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
                     textAlign = TextAlign.Center,
@@ -1309,9 +1476,9 @@ private fun OttHoldMenuContainer(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color(0xF015171F))
-            .border(1.dp, Color.White.copy(alpha = 0.11f), RoundedCornerShape(16.dp)),
+            .clip(RoundedCornerShape(18.dp))
+            .background(OttStudioPalette.GlassFillBrush)
+            .border(1.dp, OttStudioPalette.SpecularRimBrush, RoundedCornerShape(18.dp)),
     ) {
         content()
     }
@@ -1509,6 +1676,162 @@ internal fun OttDustVanishContainer(
                         color = pt.tint.copy(alpha = fadeInOut * 0.92f),
                         radius = r.coerceAtLeast(0.5f),
                         center = Offset(cx, cy),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Unified compact spatial-glass error card used across Player, Detail, and Home screens.
+ */
+@Composable
+internal fun OttCompactErrorCard(
+    title: String,
+    message: String,
+    primaryLabel: String,
+    onPrimaryClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    details: List<String> = emptyList(),
+    secondaryLabel: String? = null,
+    onSecondaryClick: (() -> Unit)? = null,
+    onDismiss: (() -> Unit)? = null,
+) {
+    val cleanDetails = remember(details) {
+        details.map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(2)
+    }
+
+    Box(
+        modifier = modifier
+            .widthIn(min = 272.dp, max = 380.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(OttStudioPalette.GlassFillBrush)
+            .border(1.dp, OttStudioPalette.SpecularRimBrush, RoundedCornerShape(20.dp)),
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(18.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(11.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x26F87171))
+                        .border(1.dp, Color(0x4DF87171), CircleShape),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.ErrorOutline,
+                        contentDescription = null,
+                        tint = Color(0xFFFCA5A5),
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = title,
+                        color = OttStudioPalette.TextPrimary,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.01).em,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = message,
+                        color = OttStudioPalette.TextSecondary,
+                        fontSize = 12.5.sp,
+                        lineHeight = 17.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (onDismiss != null) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(1.dp, OttStudioPalette.SpecularRimSubtleBrush, CircleShape)
+                            .clickable(onClick = onDismiss),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Close",
+                            tint = OttStudioPalette.TextSecondary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
+            }
+
+            if (cleanDetails.isNotEmpty()) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0x7507080C))
+                        .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                ) {
+                    cleanDetails.forEach { reason ->
+                        Row(
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 5.dp)
+                                    .size(5.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFFFCA5A5).copy(alpha = 0.85f)),
+                            )
+                            Text(
+                                text = reason,
+                                color = OttStudioPalette.TextMuted,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                OttPrimaryButton(
+                    label = primaryLabel,
+                    filledWhite = true,
+                    height = 40.dp,
+                    onClick = onPrimaryClick,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!secondaryLabel.isNullOrBlank() && onSecondaryClick != null) {
+                    OttPrimaryButton(
+                        label = secondaryLabel,
+                        filledWhite = false,
+                        height = 40.dp,
+                        onClick = onSecondaryClick,
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }

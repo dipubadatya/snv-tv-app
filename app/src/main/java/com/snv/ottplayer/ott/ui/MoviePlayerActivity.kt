@@ -549,72 +549,22 @@ private fun MoviePlayerScreenContent(
             }
         }
 
-        // Compact Fatal Playback Error Card
+        // Compact Spatial Glass Playback Error Card
         if (state.fatalError != null) {
-            Surface(
-                color = OttStudioPalette.CardSurface,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, OttStudioPalette.BorderStrong),
-                shadowElevation = 0.dp,
+            OttCompactErrorCard(
+                title = "Playback Issue",
+                message = state.fatalError,
+                details = state.errorDetails.asReversed(),
+                primaryLabel = "Retry",
+                onPrimaryClick = onRetry,
+                secondaryLabel = "Sources",
+                onSecondaryClick = { activeModal = PlayerSheetModal.SOURCES },
+                onDismiss = onExit,
                 modifier = Modifier
                     .align(Alignment.Center)
                     .padding(20.dp)
-                    .widthIn(max = 420.dp)
                     .fillMaxWidth(0.90f),
-            ) {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.padding(18.dp),
-                ) {
-                    Text(
-                        text = "Playback Issue",
-                        color = OttStudioPalette.TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = state.fatalError,
-                        color = OttStudioPalette.TextSecondary,
-                        fontSize = 13.sp,
-                    )
-                    if (state.errorDetails.isNotEmpty()) {
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(OttStudioPalette.Background)
-                                .padding(10.dp),
-                        ) {
-                            state.errorDetails.takeLast(2).forEach { msg ->
-                                Text(
-                                    text = "• $msg",
-                                    color = OttStudioPalette.TextMuted,
-                                    fontSize = 11.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OttPrimaryButton(
-                            label = "Retry",
-                            filledWhite = true,
-                            height = 42.dp,
-                            onClick = onRetry,
-                            modifier = Modifier.weight(1f),
-                        )
-                        OttPrimaryButton(
-                            label = "Sources",
-                            filledWhite = false,
-                            height = 42.dp,
-                            onClick = { activeModal = PlayerSheetModal.SOURCES },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
+            )
         }
 
         // Lock Overlay Chip when locked
@@ -1179,14 +1129,13 @@ private fun PlayerPopoverScaffold(
         ) {
             val resolvedMaxWidth = minOf(cardMaxWidth, (maxWidth - 8.dp).coerceAtLeast(260.dp))
             val resolvedMaxHeight = (maxHeight * 0.86f).coerceIn(220.dp, 460.dp)
-            Surface(
-                color = Color(0xEB0E1118),
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-                shadowElevation = 0.dp,
+            Box(
                 modifier = Modifier
                     .widthIn(min = 260.dp, max = resolvedMaxWidth)
                     .heightIn(max = resolvedMaxHeight)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(OttStudioPalette.GlassFillBrush)
+                    .border(1.dp, OttStudioPalette.SpecularRimBrush, RoundedCornerShape(18.dp))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -1323,7 +1272,7 @@ private fun PopoverMenuRow(
         if (valueText.isNotBlank()) {
             Text(
                 text = valueText,
-                color = Color.White.copy(alpha = 0.58f),
+                color = OttStudioPalette.TextSecondary,
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Normal,
                 maxLines = 1,
@@ -1461,10 +1410,10 @@ private fun FullscreenSourcesOverlay(
                     fontSize = 13.5.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
-                errorDetails.take(4).forEach { reason ->
+                errorDetails.distinct().take(3).forEach { reason ->
                     Text(
                         text = "• $reason",
-                        color = Color.White.copy(alpha = 0.65f),
+                        color = OttStudioPalette.TextMuted,
                         fontSize = 11.5.sp,
                     )
                 }
