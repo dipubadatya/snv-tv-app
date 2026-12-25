@@ -1,7 +1,6 @@
 package com.snv.ottplayer.ott.ui
 
 import android.content.Context
-import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.os.Bundle
 import android.view.KeyEvent
@@ -28,6 +27,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -81,6 +81,7 @@ import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Replay10
+import androidx.compose.material.icons.outlined.ScreenRotation
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.SkipNext
 import androidx.compose.material.icons.outlined.Speed
@@ -99,24 +100,32 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -138,7 +147,9 @@ import com.snv.ottplayer.ott.model.EpisodeItem
 import com.snv.ottplayer.ott.model.VodResizeMode
 import com.snv.ottplayer.ott.model.VodTrackOption
 import com.snv.ottplayer.ott.player.VodPlayerTelemetry
+import com.snv.ottplayer.presentation.theme.ScreenOrientationHelper
 import com.snv.ottplayer.presentation.theme.SnvOttTheme
+import com.snv.ottplayer.presentation.theme.TvRemoteFeedback
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -175,10 +186,11 @@ class MoviePlayerActivity : ComponentActivity() {
     private var initialResumeMs: Long = 0L
     private var startFromBeginning: Boolean = false
     private var openSourcesOnStart: Boolean = false
+    private var isFullscreenLandscape by mutableStateOf(true)
 
     @OptIn(UnstableApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        ScreenOrientationHelper.applyPlayerOrientation(this, viewModel.isTvDevice, fullscreenLandscape = true)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -209,11 +221,37 @@ class MoviePlayerActivity : ComponentActivity() {
             SnvOttTheme {
                 val state by viewModel.uiState.collectAsState()
                 val telemetry by viewModel.telemetry.collectAsState()
+                val keepScreenAwake = (telemetry.isPlaying || telemetry.isBuffering || state.isResolvingSources) && state.fatalError == null
+
+                DisposableEffect(keepScreenAwake) {
+                    if (keepScreenAwake) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    onDispose { }
+                }
 
                 MoviePlayerScreenContent(
                     state = state,
                     telemetry = telemetry,
+                    isTvDevice = viewModel.isTvDevice,
                     openSourcesOnStart = openSourcesOnStart,
+                    onToggleMobileOrientation = {
+                        if (!viewModel.isTvDevice) {
+                            val nextLandscape = !isFullscreenLandscape
+                            isFullscreenLandscape = nextLandscape
+                            if (nextLandscape) {
+                                ScreenOrientationHelper.applyPlayerOrientation(
+                                    this@MoviePlayerActivity,
+                                    isTv = false,
+                                    fullscreenLandscape = true,
+                                )
+                            } else {
+                                ScreenOrientationHelper.lockPortraitForMobileExit(this@MoviePlayerActivity)
+                            }
+                        }
+                    },
                     onAttachPlayerView = viewModel::attachPlayerView,
                     onTogglePlayPause = { viewModel.playerManager.togglePlayPause() },
                     onToggleMute = { viewModel.playerManager.toggleMute() },
@@ -263,6 +301,15 @@ class MoviePlayerActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        TvRemoteFeedback.onActivityDispatchKeyEvent(
+            decorView = window?.decorView,
+            event = event,
+            isTextInputActive = false,
+        )
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun finish() {
         super.finish()
         applySmoothCloseTransition()
@@ -284,7 +331,9 @@ private val CinemaRed = Color(0xFFE50914)
 private fun MoviePlayerScreenContent(
     state: MoviePlayerUiState,
     telemetry: VodPlayerTelemetry,
+    isTvDevice: Boolean = false,
     openSourcesOnStart: Boolean = false,
+    onToggleMobileOrientation: () -> Unit = {},
     onAttachPlayerView: (PlayerView?) -> Unit,
     onTogglePlayPause: () -> Unit,
     onToggleMute: () -> Unit,
@@ -340,7 +389,7 @@ private fun MoviePlayerScreenContent(
         state.isResolvingSources -> state.searchingSourceLabel.ifBlank { state.statusBanner ?: "Searching sources..." }
         !telemetry.hasFirstFrame -> "Connecting to $compactProvider..."
         telemetry.usingSoftwareDecoder -> "Buffering ${telemetry.bufferingPercent}% · SW"
-        else -> "Connecting to $compactProvider..."
+        else -> "Buffering ${telemetry.bufferingPercent}%..."
     }
 
     LaunchedEffect(controlsVisible, interactionTick, activeModal, isLoadingCenter, isLocked) {
@@ -380,27 +429,40 @@ private fun MoviePlayerScreenContent(
             .onPreviewKeyEvent { ev ->
                 val native = ev.nativeKeyEvent
                 if (native.action != KeyEvent.ACTION_DOWN) return@onPreviewKeyEvent false
-                if (activeModal != PlayerSheetModal.NONE || isLocked) return@onPreviewKeyEvent false
+                if (activeModal != PlayerSheetModal.NONE || isLocked || state.fatalError != null) return@onPreviewKeyEvent false
                 interactionTick = System.currentTimeMillis()
-                when (native.keyCode) {
-                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                when {
+                    native.keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+                        native.keyCode == KeyEvent.KEYCODE_MEDIA_REWIND ||
+                        native.keyCode == KeyEvent.KEYCODE_J ||
+                        native.keyCode == KeyEvent.KEYCODE_LEFT_BRACKET
+                        -> {
                         onSeekBy(-10_000L)
                         gestureBadgeText = "-10s"
                         gestureBadgeTimestamp = System.currentTimeMillis()
                         controlsVisible = true
                         true
                     }
-                    KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    native.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
+                        native.keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD ||
+                        native.keyCode == KeyEvent.KEYCODE_L ||
+                        native.keyCode == KeyEvent.KEYCODE_RIGHT_BRACKET
+                        -> {
                         onSeekBy(10_000L)
                         gestureBadgeText = "+10s"
                         gestureBadgeTimestamp = System.currentTimeMillis()
                         controlsVisible = true
                         true
                     }
-                    KeyEvent.KEYCODE_DPAD_CENTER,
-                    KeyEvent.KEYCODE_ENTER,
-                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                        -> {
+                    TvRemoteFeedback.isPlayPauseKey(native.keyCode) -> {
+                        val playing = !telemetry.isPlaying
+                        onTogglePlayPause()
+                        gestureBadgeText = if (playing) "Play" else "Paused"
+                        gestureBadgeTimestamp = System.currentTimeMillis()
+                        controlsVisible = true
+                        true
+                    }
+                    TvRemoteFeedback.isConfirmKey(native.keyCode) -> {
                         if (!controlsVisible) {
                             onTogglePlayPause()
                             controlsVisible = true
@@ -409,7 +471,50 @@ private fun MoviePlayerScreenContent(
                             false
                         }
                     }
-                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    native.keyCode == KeyEvent.KEYCODE_M || native.keyCode == KeyEvent.KEYCODE_VOLUME_MUTE -> {
+                        onToggleMute()
+                        gestureBadgeText = if (telemetry.isMuted) "Unmuted" else "Muted"
+                        gestureBadgeTimestamp = System.currentTimeMillis()
+                        controlsVisible = true
+                        true
+                    }
+                    native.keyCode == KeyEvent.KEYCODE_MEDIA_NEXT || native.keyCode == KeyEvent.KEYCODE_N -> {
+                        if (state.isSeriesContent) {
+                            onNextEpisode()
+                            controlsVisible = true
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    native.keyCode == KeyEvent.KEYCODE_CAPTIONS -> {
+                        activeModal = PlayerSheetModal.SUBTITLES
+                        true
+                    }
+                    native.keyCode == KeyEvent.KEYCODE_A -> {
+                        activeModal = PlayerSheetModal.AUDIO
+                        true
+                    }
+                    native.keyCode == KeyEvent.KEYCODE_MENU ||
+                        native.keyCode == KeyEvent.KEYCODE_SETTINGS ||
+                        native.keyCode == KeyEvent.KEYCODE_S
+                        -> {
+                        activeModal = PlayerSheetModal.SOURCES
+                        true
+                    }
+                    TvRemoteFeedback.isBackKey(native.keyCode) -> {
+                        if (controlsVisible) {
+                            controlsVisible = false
+                        } else {
+                            onExit()
+                        }
+                        true
+                    }
+                    native.keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+                        native.keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+                        native.keyCode == KeyEvent.KEYCODE_I ||
+                        native.keyCode == KeyEvent.KEYCODE_INFO
+                        -> {
                         controlsVisible = true
                         runCatching { playPauseFocus.requestFocus() }
                         false
@@ -607,7 +712,7 @@ private fun MoviePlayerScreenContent(
                     .displayCutoutPadding()
                     .padding(horizontal = 24.dp, vertical = 14.dp),
             ) {
-                // Top Bar: Back Arrow + Bold Movie/Series Title + Episode Line (for Series)
+                // Top Bar: Circular Translucent Back Arrow + Bold Movie/Series Title + Episode Line (Reference Layout)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -618,8 +723,8 @@ private fun MoviePlayerScreenContent(
                     CompactHudIconBtn(
                         icon = Icons.AutoMirrored.Outlined.ArrowBack,
                         contentDescription = "Back",
-                        size = 36,
-                        transparentBg = true,
+                        size = 38,
+                        transparentBg = false,
                         onClick = onExit,
                     )
                     Column(
@@ -644,6 +749,18 @@ private fun MoviePlayerScreenContent(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                    }
+                    if (!isTvDevice) {
+                        CompactHudIconBtn(
+                            icon = Icons.Outlined.ScreenRotation,
+                            contentDescription = "Rotate screen",
+                            size = 34,
+                            transparentBg = true,
+                            onClick = {
+                                interactionTick = System.currentTimeMillis()
+                                onToggleMobileOrientation()
+                            },
+                        )
                     }
                 }
 
@@ -793,6 +910,7 @@ private fun MoviePlayerScreenContent(
                     telemetry = telemetry,
                     state = state,
                     onInteraction = { interactionTick = System.currentTimeMillis() },
+                    onSeekBy = onSeekBy,
                     onSeekTo = onSeekTo,
                     onTogglePlayPause = onTogglePlayPause,
                     onNextEpisode = onNextEpisode,
@@ -906,6 +1024,7 @@ private fun PlayerBottomScrubberBar(
     telemetry: VodPlayerTelemetry,
     state: MoviePlayerUiState,
     onInteraction: () -> Unit,
+    onSeekBy: (Long) -> Unit,
     onSeekTo: (Long) -> Unit,
     onTogglePlayPause: () -> Unit,
     onNextEpisode: () -> Unit,
@@ -915,11 +1034,12 @@ private fun PlayerBottomScrubberBar(
     modifier: Modifier = Modifier,
 ) {
     Column(
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
         modifier = modifier,
     ) {
         val dur = telemetry.durationMs.coerceAtLeast(1L)
         val playerPos = telemetry.positionMs.coerceIn(0L, dur)
+        val bufferedFraction = (telemetry.bufferedPositionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
         var isScrubbing by remember { mutableStateOf(false) }
         var scrubFraction by remember { mutableFloatStateOf(0f) }
         val sliderFraction = if (isScrubbing) {
@@ -933,28 +1053,34 @@ private fun PlayerBottomScrubberBar(
             playerPos
         }
 
-        Slider(
-            value = sliderFraction,
-            onValueChange = { fraction ->
+        OttDualBufferSeekBar(
+            progressFraction = sliderFraction,
+            bufferedFraction = maxOf(sliderFraction, bufferedFraction),
+            durationMs = telemetry.durationMs,
+            displayPosMs = displayPos,
+            isScrubbing = isScrubbing,
+            onScrubStart = { frac ->
                 onInteraction()
                 isScrubbing = true
-                scrubFraction = fraction.coerceIn(0f, 1f)
+                scrubFraction = frac
             },
-            onValueChangeFinished = {
-                if (isScrubbing) {
-                    val targetMs = (scrubFraction * dur).toLong().coerceIn(0L, dur)
-                    onSeekTo(targetMs)
-                    isScrubbing = false
-                }
+            onScrubChange = { frac ->
+                onInteraction()
+                scrubFraction = frac
             },
-            colors = SliderDefaults.colors(
-                thumbColor = Color.White,
-                activeTrackColor = CinemaRed,
-                inactiveTrackColor = Color.White.copy(alpha = 0.24f),
-            ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(24.dp),
+            onScrubCommit = { frac ->
+                onInteraction()
+                val targetMs = (frac * dur).toLong().coerceIn(0L, dur)
+                isScrubbing = false
+                onSeekTo(targetMs)
+            },
+            onScrubCancel = {
+                isScrubbing = false
+            },
+            onSeekStep = { deltaMs ->
+                onInteraction()
+                onSeekBy(deltaMs)
+            },
         )
 
         Row(
@@ -1097,6 +1223,160 @@ private fun PlayerBottomScrubberBar(
                     transparentBg = true,
                     onClick = { onOpenModal(PlayerSheetModal.QUALITY) },
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OttDualBufferSeekBar(
+    progressFraction: Float,
+    bufferedFraction: Float,
+    durationMs: Long,
+    displayPosMs: Long,
+    isScrubbing: Boolean,
+    onScrubStart: (Float) -> Unit,
+    onScrubChange: (Float) -> Unit,
+    onScrubCommit: (Float) -> Unit,
+    onScrubCancel: () -> Unit,
+    onSeekStep: (Long) -> Unit,
+) {
+    var widthPx by remember { mutableIntStateOf(1) }
+    var focused by remember { mutableStateOf(false) }
+    var activeFraction by remember { mutableFloatStateOf(progressFraction.coerceIn(0f, 1f)) }
+    val latestOnStart by rememberUpdatedState(onScrubStart)
+    val latestOnChange by rememberUpdatedState(onScrubChange)
+    val latestOnCommit by rememberUpdatedState(onScrubCommit)
+    val latestOnCancel by rememberUpdatedState(onScrubCancel)
+
+    val displayedPct = progressFraction.coerceIn(0f, 1f)
+    val bufferedPct = bufferedFraction.coerceIn(displayedPct, 1f)
+    val barHeight = if (isScrubbing || focused) 5.5.dp else 3.5.dp
+    val thumbSize = if (isScrubbing || focused) 15.dp else 12.dp
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        if (isScrubbing && durationMs > 0L) {
+            Box(
+                modifier = Modifier
+                    .padding(bottom = 4.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xD9101218))
+                    .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 9.dp, vertical = 3.dp),
+            ) {
+                Text(
+                    text = formatDurationMs(displayPosMs),
+                    color = Color.White,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(24.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .onSizeChanged { widthPx = it.width.coerceAtLeast(1) }
+                .onFocusChanged { focused = it.isFocused }
+                .border(
+                    width = if (focused) 1.5.dp else 0.dp,
+                    color = if (focused) Color.White.copy(alpha = 0.72f) else Color.Transparent,
+                    shape = RoundedCornerShape(8.dp),
+                )
+                .focusable()
+                .onPreviewKeyEvent { ev ->
+                    if (ev.type == KeyEventType.KeyDown) {
+                        when (ev.key) {
+                            Key.DirectionLeft -> {
+                                onSeekStep(-10_000L)
+                                true
+                            }
+                            Key.DirectionRight -> {
+                                onSeekStep(10_000L)
+                                true
+                            }
+                            else -> false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectTapGestures { offset ->
+                        val tapped = (offset.x / widthPx.toFloat()).coerceIn(0f, 1f)
+                        activeFraction = tapped
+                        latestOnCommit(tapped)
+                    }
+                }
+                .pointerInput(Unit) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { startOffset ->
+                            val frac = (startOffset.x / widthPx.toFloat()).coerceIn(0f, 1f)
+                            activeFraction = frac
+                            latestOnStart(frac)
+                        },
+                        onHorizontalDrag = { change, _ ->
+                            change.consume()
+                            val frac = (change.position.x / widthPx.toFloat()).coerceIn(0f, 1f)
+                            activeFraction = frac
+                            latestOnChange(frac)
+                        },
+                        onDragEnd = {
+                            latestOnCommit(activeFraction)
+                        },
+                        onDragCancel = {
+                            latestOnCancel()
+                        },
+                    )
+                },
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            // Dual-buffer progress track: semi-transparent base -> buffered chunks -> solid white playhead
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(barHeight)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.24f)),
+            ) {
+                if (bufferedPct > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(bufferedPct)
+                            .background(Color.White.copy(alpha = 0.45f)),
+                    )
+                }
+                if (displayedPct > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(displayedPct)
+                            .background(Color.White),
+                    )
+                }
+            }
+
+            // Crisp white circular thumb
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (displayedPct > 0.008f) {
+                    Spacer(Modifier.weight(displayedPct.coerceAtMost(0.992f)))
+                }
+                Box(
+                    modifier = Modifier
+                        .size(thumbSize)
+                        .clip(CircleShape)
+                        .background(Color.White),
+                )
+                val remaining = (1f - displayedPct).coerceAtLeast(0.001f)
+                if (displayedPct < 0.992f) {
+                    Spacer(Modifier.weight(remaining))
+                }
             }
         }
     }

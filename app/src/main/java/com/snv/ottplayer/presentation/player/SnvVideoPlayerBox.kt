@@ -362,6 +362,8 @@ fun SnvVideoPlayerBox(
                     KeyEvent.KEYCODE_DPAD_CENTER,
                     KeyEvent.KEYCODE_ENTER,
                     KeyEvent.KEYCODE_NUMPAD_ENTER,
+                    KeyEvent.KEYCODE_BUTTON_SELECT,
+                    KeyEvent.KEYCODE_BUTTON_A,
                     -> {
                         if (!showControls && !settingsOpen && !channelDrawerOpen) {
                             if (isFullscreen) {
@@ -424,7 +426,11 @@ fun SnvVideoPlayerBox(
                             false
                         }
                     }
-                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE -> {
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                    KeyEvent.KEYCODE_MEDIA_PLAY,
+                    KeyEvent.KEYCODE_MEDIA_PAUSE,
+                    KeyEvent.KEYCODE_SPACE,
+                    -> {
                         onTogglePause()
                         showControls = true
                         interactionTick++
@@ -508,7 +514,10 @@ fun SnvVideoPlayerBox(
                         showControls = true
                         true
                     }
-                    KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BACK -> {
+                    KeyEvent.KEYCODE_ESCAPE,
+                    KeyEvent.KEYCODE_BACK,
+                    KeyEvent.KEYCODE_BUTTON_B,
+                    -> {
                         when {
                             settingsOpen -> {
                                 settingsOpen = false
@@ -639,6 +648,7 @@ fun SnvVideoPlayerBox(
                     .height(heightDp),
                 factory = { ctx ->
                     SurfaceView(ctx).apply {
+                        keepScreenOn = true
                         layoutParams = FrameLayout.LayoutParams(
                             FrameLayout.LayoutParams.MATCH_PARENT,
                             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -659,6 +669,7 @@ fun SnvVideoPlayerBox(
                             }
 
                             override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                keepScreenOn = false
                                 if (surfaceRef == this@apply) {
                                     surfaceRef = null
                                 }
@@ -669,6 +680,10 @@ fun SnvVideoPlayerBox(
                 update = { sv ->
                     if (surfaceRef !== sv) {
                         surfaceRef = sv
+                    }
+                    val shouldStayAwake = telemetry.isPlaying || telemetry.isBuffering || telemetry.isRetrying
+                    if (sv.keepScreenOn != shouldStayAwake) {
+                        sv.keepScreenOn = shouldStayAwake
                     }
                 },
             )
@@ -1492,7 +1507,7 @@ private fun CinemaSeekTrackBar(
                 },
             contentAlignment = Alignment.CenterStart,
         ) {
-            // Background track + Buffered track + Active crimson track
+            // Dual-layer OTT progress bar: semi-transparent grey buffered chunks + solid white playback track
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1505,18 +1520,18 @@ private fun CinemaSeekTrackBar(
                         modifier = Modifier
                             .fillMaxHeight()
                             .fillMaxWidth(bufferedProgress.coerceIn(0f, 1f))
-                            .background(Color.White.copy(alpha = 0.34f)),
+                            .background(Color.White.copy(alpha = 0.45f)),
                     )
                 }
                 Box(
                     modifier = Modifier
                         .fillMaxHeight()
                         .fillMaxWidth(displayedPct)
-                        .background(CinemaRed),
+                        .background(Color.White),
                 )
             }
 
-            // Thumb dot positioned accurately along track
+            // Crisp white thumb dot positioned accurately along track
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1528,8 +1543,7 @@ private fun CinemaSeekTrackBar(
                     modifier = Modifier
                         .size(knobSize)
                         .clip(CircleShape)
-                        .background(CinemaRed)
-                        .border(2.dp, Color.White, CircleShape),
+                        .background(Color.White),
                 )
                 val rem = (1f - displayedPct).coerceAtLeast(0.001f)
                 if (displayedPct < 0.99f) {
