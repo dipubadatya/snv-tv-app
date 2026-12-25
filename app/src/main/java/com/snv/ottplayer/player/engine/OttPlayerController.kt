@@ -43,6 +43,7 @@ import com.snv.ottplayer.player.config.NetworkSpeedClass
 import com.snv.ottplayer.player.loadcontrol.AdaptiveMemoryLoadControl
 import com.snv.ottplayer.player.network.MediaSourceFactoryProvider
 import com.snv.ottplayer.player.network.NetworkClients
+import com.snv.ottplayer.player.network.NetworkConnectivityMonitor
 import com.snv.ottplayer.player.track.OttTrackSelector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -71,9 +72,13 @@ class OttPlayerController(
     private val networkClients: NetworkClients,
 ) {
     private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val networkMonitor = NetworkConnectivityMonitor(context.applicationContext)
     private val mediaSourceProvider = MediaSourceFactoryProvider(context.applicationContext, networkClients)
     private val audioDelayProcessor = AudioDelayProcessor()
     private val fpsTracker = SlidingFpsTracker()
+
+    @Volatile
+    var isAutoReconnectEnabled: Boolean = true
 
     private var exoPlayer: ExoPlayer? = null
     private var trackSelector: OttTrackSelector? = null
@@ -158,6 +163,52 @@ class OttPlayerController(
 
     private val _telemetry = MutableStateFlow(PlaybackTelemetry())
     val telemetry: StateFlow<PlaybackTelemetry> = _telemetry.asStateFlow()
+
+    init {
+        controllerScope.launch {
+            networkMonitor.networkRestored.collect {
+                val ch = currentChannel ?: return@collect
+                if (!isAutoReconnectEnabled) return@collect
+                val snap = _telemetry.value
+                if (!snap.isPlaying || lastFailureCategory == FailureCategory.OFFLINE || snap.isRetrying) {
+                    Log.i(TAG, "Network restored -> immediately reconnecting Live TV to ${ch.name}")
+                    retryJob?.cancel()
+                    retryJob = null
+                    silentRetryCount = 0
+                    formatAttemptIndex = 0
+                    uaAttemptIndex = 0
+                    lastFailureCategory = FailureCategory.NONE
+                    _telemetry.value = snap.copy(
+                        isRetrying = false,
+                        isBuffering = true,
+                        retryAttempt = 0,
+                        loadingStage = "Wi-Fi restored · Reconnecting to ${ch.name}...",
+                        statusNotice = null,
+                        statusDetail = null,
+                    )
+                    prepareCurrentAttempt()
+                }
+            }
+        }
+        controllerScope.launch {
+            networkMonitor.isOnline.collect { online ->
+                val ch = currentChannel ?: return@collect
+                if (!online && !_telemetry.value.isPlaying) {
+                    retryJob?.cancel()
+                    lastFailureCategory = FailureCategory.OFFLINE
+                    _telemetry.value = _telemetry.value.copy(
+                        isBuffering = false,
+                        isRetrying = true,
+                        loadingStage = null,
+                        statusNotice = OFFLINE_NOTICE,
+                        statusDetail = "Waiting for Wi-Fi or mobile data. Will auto-reconnect immediately...",
+                    )
+                } else if (!online) {
+                    Log.w(TAG, "Network connection dropped during playback of ${ch.name}")
+                }
+            }
+        }
+    }
 
     val deviceProfile: DeviceProfile
         get() = currentProfile
@@ -348,6 +399,8 @@ class OttPlayerController(
 
         releaseExoPlayer()
         fpsTracker.reset()
+        currentProfile = DeviceCapabilityDetector.detect(context)
+        val liveNetSpeed = DeviceCapabilityDetector.detectNetworkSpeed(context)
 
         val baseClient = networkClients.buildBaseClient(
             dohProvider = config.dohProvider,
@@ -358,16 +411,30 @@ class OttPlayerController(
 
         val effectiveTier = resolveAutomaticTier(channel, config)
         val rawSpec = BufferTiers.getSpec(effectiveTier)
-        // Live streams open fast (~1.5s) while maintaining a stable 20s-30s cushion to prevent constant buffering
-        val tunedSpec = if (channel.kind == MediaKind.LIVE && activeTierOverride == null) {
-            rawSpec.copy(
-                minBufferMs = rawSpec.minBufferMs.coerceIn(18_000, 22_000),
-                maxBufferMs = rawSpec.maxBufferMs.coerceIn(28_000, 32_000),
-                bufferForPlaybackMs = 1_500,
-                bufferForPlaybackAfterRebufferMs = 3_000,
-            )
+        // Deep buffer cushion (25-30s min, 60s max, 1.5s start, 2.5s rebuffer) + 30s keyframe backbuffer
+        val tunedSpec = if (channel.kind == MediaKind.LIVE) {
+            if (liveNetSpeed == NetworkSpeedClass.SLOW_CELLULAR || activeTierOverride != null) {
+                rawSpec.copy(
+                    minBufferMs = 30_000,
+                    maxBufferMs = 75_000,
+                    bufferForPlaybackMs = 1_500,
+                    bufferForPlaybackAfterRebufferMs = 2_500,
+                )
+            } else {
+                rawSpec.copy(
+                    minBufferMs = 25_000,
+                    maxBufferMs = 60_000,
+                    bufferForPlaybackMs = 1_500,
+                    bufferForPlaybackAfterRebufferMs = 2_500,
+                )
+            }
         } else {
-            rawSpec
+            rawSpec.copy(
+                minBufferMs = 28_000,
+                maxBufferMs = 75_000,
+                bufferForPlaybackMs = 1_500,
+                bufferForPlaybackAfterRebufferMs = 2_500,
+            )
         }
         val loadControl = AdaptiveMemoryLoadControl(
             context = context,
@@ -418,6 +485,8 @@ class OttPlayerController(
             .setLoadControl(loadControl)
             .setBandwidthMeter(bandwidthMeter)
             .setLivePlaybackSpeedControl(liveSpeedControl)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .setSeekBackIncrementMs(10_000L)
             .setSeekForwardIncrementMs(10_000L)
             .build()
@@ -1054,6 +1123,7 @@ class OttPlayerController(
 
     fun destroy() {
         release()
+        networkMonitor.close()
         controllerScope.cancel()
     }
 

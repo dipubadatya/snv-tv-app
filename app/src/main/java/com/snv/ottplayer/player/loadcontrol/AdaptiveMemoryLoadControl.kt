@@ -77,9 +77,9 @@ class AdaptiveMemoryLoadControl private constructor(
     tierSpec.bufferForPlaybackMs,
     tierSpec.bufferForPlaybackAfterRebufferMs,
     targetBufferBytes,
-    true,  // prioritize time thresholds so live HLS segments do not stall under tight byte caps
-    10_000, // cap back-buffer at 10s so watched RAM is freed automatically without re-fetch stalls
-    false, // retainBackBufferFromKeyframe = false (`Leb1`)
+    true,  // prioritize time thresholds so live/VOD HLS segments do not stall under byte caps
+    30_000, // retain 30s back-buffer from keyframe so backward -10s seeks play from RAM without re-download
+    true,
 ) {
 
     constructor(

@@ -791,6 +791,7 @@ class OttPlayerViewModel(
         )
 
         // Re-validate premium access against the latest config's `premium_code` (revokes automatically if changed)
+        playerController.isAutoReconnectEnabled = remoteConfigLoader.isAutoReconnectLiveTvEnabled()
         val premiumUnlocked = remoteConfigLoader.syncUnlockStatusWithConfigCode(loaded.premiumCode)
         isPremiumUnlockedFlow.value = premiumUnlocked
         hasPremiumServersFlow.value = loaded.playlists.any { it.isPremium } || loaded.premiumCode.isNotBlank()
@@ -1416,6 +1417,33 @@ class OttPlayerViewModel(
 
     fun retryPlayback() {
         playerController.retryCurrent()
+    }
+
+    /**
+     * Releases hardware MediaCodec decoders and player buffers immediately when switching to OTT
+     * Movies & Series or leaving the app to prevent OOM and decoder exhaustion on low-RAM TVs.
+     */
+    fun releaseLivePlayerForNavigationOrBackground() {
+        playJob?.cancel()
+        val current = _activeChannel.value
+        val snap = telemetry.value
+        if (current != null && snap.positionMs > 0L) {
+            viewModelScope.launch {
+                watchRepo.recordWatchProgress(
+                    WatchHistoryEntry(
+                        channelId = current.id,
+                        providerId = current.providerId,
+                        channelName = current.name,
+                        streamUrl = current.streamUrl,
+                        positionMs = snap.positionMs,
+                        durationMs = snap.durationMs,
+                    ),
+                )
+            }
+        }
+        playerController.release()
+        startedChannelId = null
+        com.snv.ottplayer.presentation.components.ChannelLogoCache.trim(aggressive = false)
     }
 
     fun stopPlayback() {

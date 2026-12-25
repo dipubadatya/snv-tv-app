@@ -17,7 +17,10 @@ import com.snv.ottplayer.ott.model.VodWatchProgressItem
 import com.snv.ottplayer.ott.player.OttVodPlayerManager
 import com.snv.ottplayer.ott.player.VodPlayerTelemetry
 import com.snv.ottplayer.player.config.DeviceCapabilityDetector
+import com.snv.ottplayer.player.network.NetworkConnectivityMonitor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -74,6 +77,7 @@ class MoviePlayerViewModel(
     }
 
     val isTvDevice: Boolean = DeviceCapabilityDetector.detect(application).isTv
+    private val networkMonitor = NetworkConnectivityMonitor(application)
     val playerManager = OttVodPlayerManager(
         context = application,
         sharedHttpClient = container.networkClients.buildStreamingClient(container.baseHttpClient),
@@ -93,6 +97,10 @@ class MoviePlayerViewModel(
     private var activePreferredLanguage: String = container.ottWatchProgressStore.getPreferredAudioLanguage()
     private var activePreferredProvider: String = ""
     private var userManuallySelectedSource: Boolean = false
+
+    @Volatile
+    private var isWaitingForNetworkReconnect: Boolean = false
+    private var pendingReconnectJob: Job? = null
     private val runtimeFailureLog = mutableListOf<String>()
 
     init {
@@ -104,6 +112,30 @@ class MoviePlayerViewModel(
                 saveWatchCheckpoint(posMs, durMs)
             },
         )
+        viewModelScope.launch {
+            networkMonitor.networkRestored.collect {
+                if (!isWaitingForNetworkReconnect) return@collect
+                isWaitingForNetworkReconnect = false
+                pendingReconnectJob?.cancel()
+                val active = _uiState.value.activeStream
+                _uiState.update {
+                    it.copy(
+                        fatalError = null,
+                        errorDetails = emptyList(),
+                        statusBanner = "Connection restored · Resuming...",
+                    )
+                }
+                if (active != null) {
+                    playerManager.playStream(
+                        active,
+                        resumePositionMs = playerManager.lastSavedPositionMs,
+                        preferredAudioLanguage = activePreferredLanguage,
+                    )
+                } else {
+                    refreshSources()
+                }
+            }
+        }
     }
 
     @OptIn(UnstableApi::class)
@@ -341,16 +373,28 @@ class MoviePlayerViewModel(
                         return@launch
                     }
                 }
-                _uiState.update {
-                    it.copy(
-                        isResolvingSources = false,
-                        searchingSourceLabel = "",
-                        statusBanner = null,
-                        fatalError = "No playable stream returned.",
-                        errorDetails = immediateReport.failureReasons.ifEmpty {
-                            listOf("All tested servers timed out or returned non-video links.")
-                        },
-                    )
+                if (!networkMonitor.isOnlineNow()) {
+                    isWaitingForNetworkReconnect = true
+                    _uiState.update {
+                        it.copy(
+                            isResolvingSources = false,
+                            searchingSourceLabel = "Waiting for internet...",
+                            statusBanner = "Internet disconnected · Auto-reconnecting when Wi-Fi returns...",
+                            fatalError = null,
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isResolvingSources = false,
+                            searchingSourceLabel = "",
+                            statusBanner = null,
+                            fatalError = "No playable stream returned.",
+                            errorDetails = immediateReport.failureReasons.ifEmpty {
+                                listOf("All tested servers timed out or returned non-video links.")
+                            },
+                        )
+                    }
                 }
                 return@launch
             }
@@ -778,9 +822,64 @@ class MoviePlayerViewModel(
         _uiState.update { it.copy(statusBanner = null) }
     }
 
+    private fun isNetworkDisconnectError(error: PlaybackException): Boolean {
+        if (!networkMonitor.isOnlineNow()) return true
+        if (error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+        ) {
+            return true
+        }
+        return generateSequence<Throwable>(error) { it.cause }.any {
+            it is java.net.UnknownHostException ||
+                it is java.net.ConnectException ||
+                it is java.net.SocketTimeoutException ||
+                it is java.net.SocketException
+        }
+    }
+
     private fun handlePlaybackError(error: PlaybackException, reason: String) {
         val current = _uiState.value
-        val failedSourceName = current.activeStream?.source?.providerName ?: "Source"
+        val activeStream = current.activeStream
+
+        // If Wi-Fi / Mobile data dropped, pause cleanly and auto-resume from last position when network returns
+        if (!networkMonitor.isOnlineNow() && activeStream != null) {
+            isWaitingForNetworkReconnect = true
+            _uiState.update {
+                it.copy(
+                    statusBanner = "Internet disconnected · Auto-reconnecting when back online...",
+                    fatalError = null,
+                )
+            }
+            return
+        }
+
+        // On transient network jitter while online, give active stream one quick 2s reconnect before switching mirrors
+        if (isNetworkDisconnectError(error) && activeStream != null && !isWaitingForNetworkReconnect && current.fallbackAttemptCount == 0) {
+            isWaitingForNetworkReconnect = true
+            _uiState.update {
+                it.copy(
+                    fallbackAttemptCount = 1,
+                    statusBanner = "Weak signal · Reconnecting...",
+                    fatalError = null,
+                )
+            }
+            pendingReconnectJob?.cancel()
+            pendingReconnectJob = viewModelScope.launch {
+                delay(2_000L)
+                if (networkMonitor.isOnlineNow() && isWaitingForNetworkReconnect) {
+                    isWaitingForNetworkReconnect = false
+                    playerManager.playStream(
+                        activeStream,
+                        resumePositionMs = playerManager.lastSavedPositionMs,
+                        preferredAudioLanguage = activePreferredLanguage,
+                    )
+                }
+            }
+            return
+        }
+
+        isWaitingForNetworkReconnect = false
+        val failedSourceName = activeStream?.source?.providerName ?: "Source"
         runtimeFailureLog.add("$failedSourceName: $reason")
 
         val nextIndex = current.activeSourceIndex + 1
@@ -912,6 +1011,8 @@ class MoviePlayerViewModel(
     }
 
     override fun onCleared() {
+        pendingReconnectJob?.cancel()
+        networkMonitor.close()
         playerManager.savePositionAndRelease()
         super.onCleared()
     }

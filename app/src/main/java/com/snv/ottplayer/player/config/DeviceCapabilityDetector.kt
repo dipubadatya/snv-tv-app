@@ -141,10 +141,10 @@ object DeviceCapabilityDetector {
             NetworkSpeedClass.SLOW_CELLULAR, NetworkSpeedClass.OFFLINE -> 2500
         }.coerceIn(1500, 2500)
 
-        // Conservative startup ABR bitrate starts first video frame immediately without 5Mbps buffer stalls, then ramps up cleanly
+        // Conservative startup ABR bitrate starts first video frame immediately without buffer stalls, then ramps up cleanly
         val initialBitrateBps = when (networkSpeed) {
-            NetworkSpeedClass.OFFLINE, NetworkSpeedClass.SLOW_CELLULAR -> 800_000L
-            NetworkSpeedClass.FAST_CELLULAR -> if (tier == DeviceTier.LOW_END_PHONE) 1_000_000L else 1_400_000L
+            NetworkSpeedClass.OFFLINE, NetworkSpeedClass.SLOW_CELLULAR -> 550_000L
+            NetworkSpeedClass.FAST_CELLULAR -> if (tier == DeviceTier.LOW_END_PHONE) 900_000L else 1_200_000L
             NetworkSpeedClass.WIFI_ETHERNET -> when (tier) {
                 DeviceTier.LOW_END_PHONE -> 1_100_000L
                 DeviceTier.MID_PHONE -> 1_400_000L

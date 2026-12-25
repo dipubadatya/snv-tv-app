@@ -6,6 +6,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import com.snv.ottplayer.domain.model.BitratePreference
 import com.snv.ottplayer.domain.model.PlayerConfig
@@ -16,12 +17,21 @@ import com.snv.ottplayer.player.config.DeviceTier
  * Custom [DefaultTrackSelector] reconstructed from `Lrq1` (`extends Lbc1`):
  * - Relaxes viewport/audio/capability restrictions for resilient IPTV playback
  * - Allows mixed MIME types, mixed sample rates, non-seamless video adaptiveness, multiple adaptive selections
+ * - Uses calm ABR thresholds (15s up-switch, 5s down-switch, 0.70 bandwidth fraction) to avoid stalling on slow connections
  * - Supports hardware tunneling (`setTunnelingEnabled`), bitrate preference, subtitle disable
  * - Blacklists broken DRM formats on `MediaCodec.CryptoException(ERROR_NO_KEY)` using the exact key format:
  *   `"${id}|${codecs}|${width}x${height}|${bitrate}|${sampleMimeType}"`
  */
 @OptIn(UnstableApi::class)
-class OttTrackSelector(private val appContext: Context) : DefaultTrackSelector(appContext.applicationContext) {
+class OttTrackSelector(private val appContext: Context) : DefaultTrackSelector(
+    appContext.applicationContext,
+    AdaptiveTrackSelection.Factory(
+        /* minDurationForQualityIncreaseMs = */ 15_000,
+        /* maxDurationForQualityDecreaseMs = */ 5_000,
+        /* minDurationToRetainAfterDiscardMs = */ 15_000,
+        /* bandwidthFraction = */ 0.70f,
+    ),
+) {
 
     private val blacklistedFormatKeys = LinkedHashSet<String>()
 

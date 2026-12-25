@@ -30,7 +30,11 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecRenderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultAllocator
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -39,7 +43,9 @@ import com.snv.ottplayer.ott.model.VodResizeMode
 import com.snv.ottplayer.ott.model.VodTrackKind
 import com.snv.ottplayer.ott.model.VodTrackOption
 import com.snv.ottplayer.ott.resolver.SourceResolver
+import com.snv.ottplayer.player.config.BufferTiers
 import com.snv.ottplayer.player.config.DeviceCapabilityDetector
+import com.snv.ottplayer.player.config.NetworkSpeedClass
 import com.snv.ottplayer.player.network.StreamHeaderParser
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -173,6 +179,15 @@ class OttVodPlayerManager(
 
     private val appContext = context.applicationContext
     private val isTvDevice: Boolean = DeviceCapabilityDetector.detect(appContext).isTv
+    private val tunedSharedHttpClient: OkHttpClient? by lazy {
+        sharedHttpClient?.newBuilder()
+            ?.connectTimeout(15_000L, TimeUnit.MILLISECONDS)
+            ?.readTimeout(20_000L, TimeUnit.MILLISECONDS)
+            ?.followRedirects(true)
+            ?.followSslRedirects(true)
+            ?.retryOnConnectionFailure(true)
+            ?.build()
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
     private var exoPlayer: ExoPlayer? = null
     private var trackSelector: DefaultTrackSelector? = null
@@ -201,6 +216,14 @@ class OttVodPlayerManager(
     private var pendingSeekTargetMs: Long? = null
     private var pendingSeekExpiresAtMs: Long = 0L
     private var pendingInitialResumeMs: Long = 0L
+    private var isAwaitingBufferingDebounce: Boolean = false
+    private val bufferingDebounceRunnable = Runnable {
+        isAwaitingBufferingDebounce = false
+        val p = exoPlayer
+        if (p != null && p.playbackState == Player.STATE_BUFFERING) {
+            _telemetry.update { it.copy(isBuffering = true) }
+        }
+    }
 
     private val stereoAudioAndSoftwareSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
         val defaultList = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
@@ -312,23 +335,57 @@ class OttVodPlayerManager(
                 }
             }
             val buffering = playbackState == Player.STATE_BUFFERING
-            _telemetry.update {
-                it.copy(
-                    isBuffering = buffering,
-                    bufferingPercent = if (buffering) it.bufferingPercent.coerceIn(5, 99) else 100,
-                    isPlaying = player.isPlaying,
-                    durationMs = player.duration.takeIf { d -> d > 0L && d != C.TIME_UNSET } ?: it.durationMs,
-                )
+            if (buffering) {
+                val hasStarted = _telemetry.value.hasFirstFrame
+                if (!hasStarted) {
+                    mainHandler.removeCallbacks(bufferingDebounceRunnable)
+                    isAwaitingBufferingDebounce = false
+                    _telemetry.update {
+                        it.copy(
+                            isBuffering = true,
+                            bufferingPercent = it.bufferingPercent.coerceIn(5, 99),
+                            isPlaying = player.isPlaying,
+                            durationMs = player.duration.takeIf { d -> d > 0L && d != C.TIME_UNSET } ?: it.durationMs,
+                        )
+                    }
+                } else if (!isAwaitingBufferingDebounce) {
+                    // Keyframe seeks within memory backBuffer/aheadBuffer settle in <180ms without showing spinner
+                    isAwaitingBufferingDebounce = true
+                    mainHandler.removeCallbacks(bufferingDebounceRunnable)
+                    mainHandler.postDelayed(bufferingDebounceRunnable, 180L)
+                }
+            } else {
+                mainHandler.removeCallbacks(bufferingDebounceRunnable)
+                isAwaitingBufferingDebounce = false
+                _telemetry.update {
+                    it.copy(
+                        isBuffering = false,
+                        bufferingPercent = 100,
+                        isPlaying = player.isPlaying,
+                        durationMs = player.duration.takeIf { d -> d > 0L && d != C.TIME_UNSET } ?: it.durationMs,
+                    )
+                }
             }
             boundPlayerView?.keepScreenOn = player.playWhenReady && playbackState != Player.STATE_IDLE && playbackState != Player.STATE_ENDED
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            _telemetry.update { it.copy(isPlaying = isPlaying) }
+            if (isPlaying) {
+                mainHandler.removeCallbacks(bufferingDebounceRunnable)
+                isAwaitingBufferingDebounce = false
+            }
+            _telemetry.update {
+                it.copy(
+                    isPlaying = isPlaying,
+                    isBuffering = if (isPlaying) false else it.isBuffering,
+                )
+            }
             boundPlayerView?.keepScreenOn = isPlaying
         }
 
         override fun onRenderedFirstFrame() {
+            mainHandler.removeCallbacks(bufferingDebounceRunnable)
+            isAwaitingBufferingDebounce = false
             _telemetry.update { it.copy(hasFirstFrame = true, isBuffering = false, bufferingPercent = 100, errorMessage = null) }
         }
 
@@ -576,14 +633,27 @@ class OttVodPlayerManager(
     fun ensureInitialized(): ExoPlayer {
         exoPlayer?.let { return it }
 
+        val deviceProfile = DeviceCapabilityDetector.detect(appContext)
+        val netSpeed = DeviceCapabilityDetector.detectNetworkSpeed(appContext)
+        val isSlowNet = netSpeed == NetworkSpeedClass.SLOW_CELLULAR || netSpeed == NetworkSpeedClass.OFFLINE
+        val minBufMs = if (isSlowNet) 30_000 else 28_000
+        val maxBufMs = if (deviceProfile.isLowRam) 60_000 else 80_000
+        val targetBufferBytes = if (deviceProfile.isLowRam) {
+            BufferTiers.computeHeapBufferBudgetBytes(appContext).coerceAtLeast(32 * 1024 * 1024)
+        } else {
+            C.LENGTH_UNSET
+        }
+
         val loadControl = DefaultLoadControl.Builder()
+            .setAllocator(DefaultAllocator(true, BufferTiers.DEFAULT_ALLOCATION_SIZE_BYTES))
             .setBufferDurationsMs(
-                /* minBufferMs = */ 15_000,
-                /* maxBufferMs = */ 45_000,
-                /* bufferForPlaybackMs = */ 1_000,
-                /* bufferForPlaybackAfterRebufferMs = */ 2_000,
+                /* minBufferMs = */ minBufMs,
+                /* maxBufferMs = */ maxBufMs,
+                /* bufferForPlaybackMs = */ 1_500,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_500,
             )
-            .setBackBuffer(/* backBufferDurationMs = */ 10_000, /* retainBackBufferFromKeyframe = */ false)
+            .setTargetBufferBytes(targetBufferBytes)
+            .setBackBuffer(/* backBufferDurationMs = */ 30_000, /* retainBackBufferFromKeyframe = */ true)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -603,7 +673,17 @@ class OttVodPlayerManager(
             .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
             .build()
 
-        val selector = DefaultTrackSelector(appContext).apply {
+        val abrFactory = AdaptiveTrackSelection.Factory(
+            /* minDurationForQualityIncreaseMs = */ if (isSlowNet) 18_000 else 12_000,
+            /* maxDurationForQualityDecreaseMs = */ if (isSlowNet) 4_000 else 5_000,
+            /* minDurationToRetainAfterDiscardMs = */ 15_000,
+            /* bandwidthFraction = */ if (isSlowNet) 0.65f else 0.72f,
+        )
+        val bandwidthMeter = DefaultBandwidthMeter.Builder(appContext)
+            .setInitialBitrateEstimate(deviceProfile.recommendedInitialBitrateBps)
+            .build()
+
+        val selector = DefaultTrackSelector(appContext, abrFactory).apply {
             parameters = buildUponParameters()
                 .setPreferredAudioLanguages(*preferredAudioCodesForLanguage(preferredAudioLanguage))
                 .setPreferredAudioRoleFlags(C.ROLE_FLAG_MAIN)
@@ -612,6 +692,9 @@ class OttVodPlayerManager(
                 .apply {
                     if (!hasUserEnabledSubtitles) {
                         clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    }
+                    if (deviceProfile.isLowRam) {
+                        setMaxVideoSize(deviceProfile.maxRecommendedVideoWidth, deviceProfile.maxRecommendedVideoHeight)
                     }
                 }
                 .setAudioOffloadPreferences(offloadDisabled)
@@ -637,6 +720,7 @@ class OttVodPlayerManager(
         val created = ExoPlayer.Builder(appContext, renderersFactory)
             .setTrackSelector(selector)
             .setLoadControl(loadControl)
+            .setBandwidthMeter(bandwidthMeter)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
@@ -693,15 +777,8 @@ class OttVodPlayerManager(
 
         val extraHeaders = allHeaders.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
 
-        val dataSourceFactory = if (sharedHttpClient != null) {
-            val tunedClient = sharedHttpClient.newBuilder()
-                .connectTimeout(15_000L, TimeUnit.MILLISECONDS)
-                .readTimeout(20_000L, TimeUnit.MILLISECONDS)
-                .followRedirects(true)
-                .followSslRedirects(true)
-                .retryOnConnectionFailure(true)
-                .build()
-            OkHttpDataSource.Factory(tunedClient)
+        val dataSourceFactory = if (tunedSharedHttpClient != null) {
+            OkHttpDataSource.Factory(tunedSharedHttpClient!!)
                 .setUserAgent(userAgent)
                 .apply {
                     if (extraHeaders.isNotEmpty()) {
@@ -755,7 +832,9 @@ class OttVodPlayerManager(
             }
             .build()
 
-        val mediaSource = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory).createMediaSource(mediaItem)
+        val mediaSource = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(5))
+            .createMediaSource(mediaItem)
 
         _telemetry.update {
             it.copy(
@@ -896,6 +975,7 @@ class OttVodPlayerManager(
         pendingSeekTargetMs = target
         pendingSeekExpiresAtMs = nowMs + 3_500L
         lastSavedPositionMs = target
+        player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
         _telemetry.update { it.copy(positionMs = target) }
         player.seekTo(target)
     }
@@ -909,12 +989,15 @@ class OttVodPlayerManager(
         pendingSeekTargetMs = target
         pendingSeekExpiresAtMs = System.currentTimeMillis() + 3_500L
         lastSavedPositionMs = target
+        player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
         _telemetry.update { it.copy(positionMs = target) }
         player.seekTo(target)
     }
 
     fun savePositionAndRelease(preservePosition: Boolean = true) {
         mainHandler.removeCallbacks(progressPoller)
+        mainHandler.removeCallbacks(bufferingDebounceRunnable)
+        isAwaitingBufferingDebounce = false
         exoPlayer?.let { player ->
             val rawPos = player.currentPosition.coerceAtLeast(0L)
             val effectivePos = if (rawPos < 2_000L && pendingInitialResumeMs > 2_000L) {
@@ -930,11 +1013,15 @@ class OttVodPlayerManager(
             runCatching {
                 player.removeListener(playerListener)
                 player.stop()
+                player.clearMediaItems()
+                player.setVideoSurfaceView(null)
                 player.release()
             }
         }
         boundPlayerView?.keepScreenOn = false
         boundPlayerView?.player = null
+        currentTracks = Tracks.EMPTY
+        trackSelector = null
         exoPlayer = null
     }
 
