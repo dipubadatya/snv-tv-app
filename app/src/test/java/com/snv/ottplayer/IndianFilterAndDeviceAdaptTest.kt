@@ -266,6 +266,42 @@ class IndianFilterAndDeviceAdaptTest {
         assertEquals(listOf("Kushi TV"), teluguTab.map { it.name })
     }
 
+    @Test
+    fun `slow cellular and low ram tv tuning keeps startup bitrate low and avoids 4k oom`() {
+        val slowLowRamTv = DeviceCapabilityDetector.classify(
+            isTv = true,
+            isTablet = false,
+            isLowRamFlag = true,
+            totalRamMb = 1024L,
+            cpuCores = 4,
+            supportsHardwareH264 = true,
+            supportsHardwareHevc = true,
+            networkSpeed = NetworkSpeedClass.SLOW_CELLULAR,
+        )
+        assertEquals(550_000L, slowLowRamTv.recommendedInitialBitrateBps)
+        assertEquals(1, slowLowRamTv.recommendedLiveTierIndex)
+        assertEquals(1920, slowLowRamTv.maxRecommendedVideoWidth)
+        assertEquals(1080, slowLowRamTv.maxRecommendedVideoHeight)
+    }
+
+    @Test
+    fun `universal remote key helpers recognize TV, Fire TV, gamepad, and PC keys`() {
+        assertTrue(com.snv.ottplayer.presentation.theme.TvRemoteFeedback.isConfirmKey(android.view.KeyEvent.KEYCODE_DPAD_CENTER))
+        assertTrue(com.snv.ottplayer.presentation.theme.TvRemoteFeedback.isConfirmKey(android.view.KeyEvent.KEYCODE_ENTER))
+        assertTrue(com.snv.ottplayer.presentation.theme.TvRemoteFeedback.isConfirmKey(android.view.KeyEvent.KEYCODE_NUMPAD_ENTER))
+        assertTrue(com.snv.ottplayer.presentation.theme.TvRemoteFeedback.isConfirmKey(android.view.KeyEvent.KEYCODE_BUTTON_A))
+        assertTrue(com.snv.ottplayer.presentation.theme.TvRemoteFeedback.isConfirmKey(android.view.KeyEvent.KEYCODE_BUTTON_SELECT))
+
+        assertTrue(com.snv.ottplayer.presentation.theme.TvRemoteFeedback.isBackKey(android.view.KeyEvent.KEYCODE_BACK))
+        assertTrue(com.snv.ottplayer.presentation.theme.TvRemoteFeedback.isBackKey(android.view.KeyEvent.KEYCODE_ESCAPE))
+        assertTrue(com.snv.ottplayer.presentation.theme.TvRemoteFeedback.isBackKey(android.view.KeyEvent.KEYCODE_BUTTON_B))
+
+        assertTrue(com.snv.ottplayer.presentation.theme.TvRemoteFeedback.isPlayPauseKey(android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+        assertTrue(com.snv.ottplayer.presentation.theme.TvRemoteFeedback.isPlayPauseKey(android.view.KeyEvent.KEYCODE_MEDIA_PLAY))
+        assertTrue(com.snv.ottplayer.presentation.theme.TvRemoteFeedback.isPlayPauseKey(android.view.KeyEvent.KEYCODE_MEDIA_PAUSE))
+        assertTrue(com.snv.ottplayer.presentation.theme.TvRemoteFeedback.isPlayPauseKey(android.view.KeyEvent.KEYCODE_SPACE))
+    }
+
     private fun ch(
         name: String,
         url: String,

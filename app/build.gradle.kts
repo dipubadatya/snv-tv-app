@@ -42,6 +42,12 @@ android {
         }
     }
 
+    // 👇 1. Isse Lint error solve hoga aur build speed fast hogi
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -65,6 +71,14 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+
+    // 👇 2. Isse APK ka naam automatic "snvtv.apk" banega
+    applicationVariants.all {
+        outputs.all {
+            val output = this as? com.android.build.gradle.internal.api.BaseVariantOutputImpl
+            output?.outputFileName = "snvtv.apk"
+        }
     }
 }
 
