@@ -45,6 +45,8 @@ data class RemoteOttRepositoryEntry(
     val enabled: Boolean = true,
     val priority: Int = 0,
     val type: String = "json",
+    val category: String = "",
+    val description: String = "",
     val headers: Map<String, String> = emptyMap(),
     val is_premium: Boolean = false,
 )
@@ -59,6 +61,8 @@ data class RemoteOttSectionPayload(
 @Serializable
 data class RemoteFeaturesPayload(
     val use_dynamic_catalog: Boolean = true,
+    val fast_cloud_resolver: Boolean = true,
+    val auto_reconnect_live_tv: Boolean = true,
 )
 
 @Serializable
@@ -99,6 +103,9 @@ data class ParsedRemoteConfig(
     val tmdbApiKey: String = "",
     val tmdbReadToken: String = "",
     val useDynamicCatalog: Boolean = true,
+    val fastCloudResolver: Boolean = true,
+    val autoReconnectLiveTv: Boolean = true,
+    val configFingerprint: String = "",
 )
 
 data class RemoteConfigLoadResult(
@@ -108,6 +115,7 @@ data class RemoteConfigLoadResult(
     val fromLiveRemote: Boolean,
     val fetchFailed: Boolean = false,
     val ottRepositories: List<OttRepositorySpec> = emptyList(),
+    val configFingerprint: String = "",
 )
 
 object RemotePlaylistConfigParser {
@@ -118,12 +126,59 @@ object RemotePlaylistConfigParser {
     }
 
     /**
+     * Strips JSONC `/* ... */` block comments and `// ...` line comments outside of JSON string
+     * literals so URLs (`https://...`) inside strings are preserved intact.
+     */
+    fun stripJsonComments(rawJson: String): String {
+        if (!rawJson.contains("/*") && !rawJson.contains("//")) return rawJson
+        val sb = StringBuilder(rawJson.length)
+        var i = 0
+        val len = rawJson.length
+        var inString = false
+        var escaped = false
+        while (i < len) {
+            val c = rawJson[i]
+            if (inString) {
+                sb.append(c)
+                if (escaped) {
+                    escaped = false
+                } else if (c == '\\') {
+                    escaped = true
+                } else if (c == '"') {
+                    inString = false
+                }
+                i++
+                continue
+            }
+            if (c == '"') {
+                inString = true
+                sb.append(c)
+                i++
+            } else if (c == '/' && i + 1 < len && rawJson[i + 1] == '*') {
+                val end = rawJson.indexOf("*/", i + 2)
+                i = if (end >= 0) end + 2 else len
+            } else if (c == '/' && i + 1 < len && rawJson[i + 1] == '/') {
+                var end = i + 2
+                while (end < len && rawJson[end] != '\n' && rawJson[end] != '\r') {
+                    end++
+                }
+                i = end
+            } else {
+                sb.append(c)
+                i++
+            }
+        }
+        return sb.toString()
+    }
+
+    /**
      * Parses both `app_update` and `playlists` from the single `playlist-config.json` payload.
      * - Retains ONLY `enabled == true` playlists with valid `id` & `url`, sorted ascending by `order`.
      * - Validates `app_update`: returns `null` silently if missing or `download_url` is blank.
      */
     fun parseConfig(rawJson: String): ParsedRemoteConfig {
-        val payload = json.decodeFromString(RemotePlaylistConfigPayload.serializer(), rawJson)
+        val cleanedJson = stripJsonComments(rawJson)
+        val payload = json.decodeFromString(RemotePlaylistConfigPayload.serializer(), cleanedJson)
         val seenIds = HashSet<String>(payload.playlists.size)
         val playlists = payload.playlists
             .asSequence()
@@ -186,20 +241,46 @@ object RemotePlaylistConfigParser {
                                 },
                                 headers = repo.headers,
                                 isPremium = repo.is_premium,
+                                category = repo.category.trim(),
                             ),
                         )
                     }
                 }
         }.sortedWith(compareBy<OttRepositorySpec>({ it.priority }, { it.name.lowercase() }))
 
+        val tmdbApiKey = payload.ott?.tmdb_api_key?.trim().orEmpty()
+        val tmdbReadToken = payload.ott?.tmdb_read_token?.trim().orEmpty()
+        val useDynamicCatalog = payload.features?.use_dynamic_catalog ?: true
+        val fastCloudResolver = payload.features?.fast_cloud_resolver ?: true
+        val autoReconnectLiveTv = payload.features?.auto_reconnect_live_tv ?: true
+        val fingerprintInput = buildString {
+            append(cleanPremiumCode).append('|')
+            append(tmdbApiKey).append('|')
+            append(tmdbReadToken).append('|')
+            append(useDynamicCatalog).append('|')
+            append(fastCloudResolver).append('|')
+            append(autoReconnectLiveTv).append('|')
+            ottRepos.forEach { r ->
+                append(r.id).append(':').append(r.url).append(':')
+                    .append(r.type).append(':').append(r.category).append(':')
+                    .append(r.priority).append(':').append(r.isPremium).append(';')
+            }
+        }
+        val configFingerprint = MessageDigest.getInstance("SHA-256")
+            .digest(fingerprintInput.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
         return ParsedRemoteConfig(
             appUpdate = parsedUpdate,
             playlists = playlists,
             premiumCode = cleanPremiumCode,
             ottRepositories = ottRepos,
-            tmdbApiKey = payload.ott?.tmdb_api_key?.trim().orEmpty(),
-            tmdbReadToken = payload.ott?.tmdb_read_token?.trim().orEmpty(),
-            useDynamicCatalog = payload.features?.use_dynamic_catalog ?: true,
+            tmdbApiKey = tmdbApiKey,
+            tmdbReadToken = tmdbReadToken,
+            useDynamicCatalog = useDynamicCatalog,
+            fastCloudResolver = fastCloudResolver,
+            autoReconnectLiveTv = autoReconnectLiveTv,
+            configFingerprint = configFingerprint,
         )
     }
 
@@ -326,6 +407,17 @@ class RemotePlaylistConfigLoader(
 
     fun isDynamicCatalogEnabled(): Boolean = readCachedConfig()?.useDynamicCatalog ?: true
 
+    fun isFastCloudResolverEnabled(): Boolean = readCachedConfig()?.fastCloudResolver ?: true
+
+    fun isAutoReconnectLiveTvEnabled(): Boolean = readCachedConfig()?.autoReconnectLiveTv ?: true
+
+    fun readConfigFingerprint(): String = readCachedConfig()?.configFingerprint.orEmpty()
+
+    fun hasRemoteConfigChanged(previousFingerprint: String): Boolean {
+        val current = readConfigFingerprint()
+        return previousFingerprint.isNotBlank() && current.isNotBlank() && previousFingerprint != current
+    }
+
     suspend fun loadActivePlaylists(
         configUrl: String = RemotePlaylistConfig.REMOTE_CONFIG_URL,
     ): RemoteConfigLoadResult {
@@ -341,6 +433,7 @@ class RemotePlaylistConfigLoader(
                     .getOrNull()
                 if (parsed != null) {
                     prefs.edit().putString(KEY_CACHED_JSON, remoteRaw).apply()
+                    syncUnlockStatusWithConfigCode(parsed.premiumCode)
                     return RemoteConfigLoadResult(
                         playlists = parsed.playlists,
                         appUpdate = parsed.appUpdate,
@@ -348,6 +441,7 @@ class RemotePlaylistConfigLoader(
                         fromLiveRemote = true,
                         fetchFailed = false,
                         ottRepositories = parsed.ottRepositories,
+                        configFingerprint = parsed.configFingerprint,
                     )
                 }
             }
@@ -363,6 +457,7 @@ class RemotePlaylistConfigLoader(
                 fromLiveRemote = false,
                 fetchFailed = false,
                 ottRepositories = parsedCached.ottRepositories,
+                configFingerprint = parsedCached.configFingerprint,
             )
         }
 
@@ -392,6 +487,7 @@ class RemotePlaylistConfigLoader(
                 playlists = loaded.playlists,
                 premiumCode = loaded.premiumCode,
                 ottRepositories = loaded.ottRepositories,
+                configFingerprint = loaded.configFingerprint,
             )
         }
         val unlocked = syncUnlockStatusWithConfigCode(activeParsed.premiumCode)

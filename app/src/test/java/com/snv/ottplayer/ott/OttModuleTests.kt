@@ -8,6 +8,7 @@ import com.snv.ottplayer.ott.model.EpisodeItem
 import com.snv.ottplayer.ott.model.MediaSource
 import com.snv.ottplayer.ott.model.MediaType
 import com.snv.ottplayer.ott.model.OttRepositorySpec
+import com.snv.ottplayer.ott.model.OttStremioEndpointSpec
 import com.snv.ottplayer.ott.model.ResolvedMediaStream
 import com.snv.ottplayer.ott.model.SeasonMeta
 import com.snv.ottplayer.ott.model.StreamFormat
@@ -24,6 +25,7 @@ import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -1565,5 +1567,194 @@ class OttModuleTests {
             }
         """.trimIndent()
         assertTrue(RemotePlaylistConfigParser.parseConfig(legacyWithoutFeaturesJson).useDynamicCatalog)
+    }
+
+    @Test
+    fun remoteConfigStripsJsonCommentsAndTracksFingerprintChanges() {
+        val jsoncConfig = """
+            {
+              "premium_code": "SNVULTRA05",
+              "features": {
+                "use_dynamic_catalog": true,
+                "fast_cloud_resolver": true,
+                "auto_reconnect_live_tv": false
+              },
+              "ott": {
+                "tmdb_api_key": "key_one",
+                "repositories": [
+                  /* Block comment section header */
+                  {
+                    "id": "cncverse_anime_kids_master",
+                    "name": "Anime Master",
+                    "category": "Anime & Cartoons",
+                    "description": "Primary anime server",
+                    "url": "https://cncverse.dpdns.org/u/test/manifest.json", // inline comment
+                    "type": "stream",
+                    "enabled": true,
+                    "priority": 4
+                  }
+                ]
+              },
+              "playlists": []
+            }
+        """.trimIndent()
+
+        val parsed = RemotePlaylistConfigParser.parseConfig(jsoncConfig)
+        assertEquals("SNVULTRA05", parsed.premiumCode)
+        assertTrue(parsed.fastCloudResolver)
+        assertFalse(parsed.autoReconnectLiveTv)
+        assertEquals(1, parsed.ottRepositories.size)
+        assertEquals("Anime & Cartoons", parsed.ottRepositories.first().category)
+        assertEquals("https://cncverse.dpdns.org/u/test/manifest.json", parsed.ottRepositories.first().url)
+        assertTrue(parsed.configFingerprint.isNotBlank())
+
+        val updatedCodeJson = jsoncConfig.replace("SNVULTRA05", "SNVULTRA06")
+        val parsedUpdated = RemotePlaylistConfigParser.parseConfig(updatedCodeJson)
+        assertNotEquals(parsed.configFingerprint, parsedUpdated.configFingerprint)
+
+        val updatedRepoJson = jsoncConfig.replace("/u/test/", "/u/new_server/")
+        val parsedRepoChanged = RemotePlaylistConfigParser.parseConfig(updatedRepoJson)
+        assertNotEquals(parsed.configFingerprint, parsedRepoChanged.configFingerprint)
+    }
+
+    @Test
+    fun categorySmartRoutingPrioritizesServersPerMediaTypeAndDetectsIndianSerials() {
+        val endpoints = listOf(
+            OttStremioEndpointSpec(
+                name = "Anime Master",
+                baseUrl = "https://cncverse.dpdns.org/u/anime",
+                priority = 4,
+                category = "Anime & Cartoons",
+            ),
+            OttStremioEndpointSpec(
+                name = "Pengu VIP",
+                baseUrl = "https://pengu.uk/token",
+                priority = 7,
+                category = "VIP Streams",
+            ),
+            OttStremioEndpointSpec(
+                name = "MoviesDrive",
+                baseUrl = "https://raw.githubusercontent.com/yoruix/nuvio-providers/refs/heads/main",
+                priority = 9,
+                category = "Bollywood & Hindi Dubbed",
+            ),
+            OttStremioEndpointSpec(
+                name = "DesiFlix",
+                baseUrl = "https://manifest.desitvhub.eu.org",
+                priority = 11,
+                category = "Indian TV Serials",
+            ),
+            OttStremioEndpointSpec(
+                name = "Torrentio Backup",
+                baseUrl = "https://torrentio.strem.fun/cfg",
+                priority = 99,
+                category = "Backup Streams",
+            ),
+        )
+
+        val animeOrder = OttFeedParser.prioritizeStreamEndpointsForMedia(endpoints, MediaType.ANIME, isIndianSerial = false)
+        assertEquals("Anime Master", animeOrder.first().name)
+        assertEquals("Torrentio Backup", animeOrder.last().name)
+
+        assertTrue(OttFeedParser.isIndianSerialMedia("Taarak Mehta Ka Ooltah Chashmah", originCountry = "IN"))
+        assertTrue(OttFeedParser.isIndianSerialMedia("C.I.D.", originCountry = "IN"))
+        val serialOrder = OttFeedParser.prioritizeStreamEndpointsForMedia(endpoints, MediaType.SERIES, isIndianSerial = true)
+        assertEquals("DesiFlix", serialOrder.first().name)
+        assertEquals("Torrentio Backup", serialOrder.last().name)
+
+        val movieOrder = OttFeedParser.prioritizeStreamEndpointsForMedia(endpoints, MediaType.MOVIE, isIndianSerial = false)
+        assertEquals("Pengu VIP", movieOrder.first().name)
+        assertEquals("MoviesDrive", movieOrder[1].name)
+        assertEquals("Torrentio Backup", movieOrder.last().name)
+    }
+
+    @Test
+    fun sourceResolverRejectsWrongEpisodeOrYearAndSkipsBackupWhenFastWins() = runBlocking {
+        val resolver = SourceResolver(OkHttpClient())
+        val epPayload = """
+            {
+              "streams": [
+                {
+                  "name": "Wrong Episode Server",
+                  "title": "One.Piece.S02E05.1080p.mkv",
+                  "url": "https://cdn.example/s02e05.mp4"
+                },
+                {
+                  "name": "Exact Episode Hindi",
+                  "title": "One.Piece.S01E02.Hindi.1080p.m3u8",
+                  "url": "https://cdn.example/s01e02.m3u8"
+                }
+              ]
+            }
+        """.trimIndent()
+        val epResults = resolver.extractCandidateStreamsFromPayload(
+            body = epPayload,
+            baseSource = MediaSource("Stremio", "https://addon.example/stream/series/tt0388629:1:2.json"),
+        )
+        assertEquals(1, epResults.size)
+        assertEquals("https://cdn.example/s01e02.m3u8", epResults.first().resolvedUrl)
+
+        val moviePayload = """
+            {
+              "streams": [
+                {
+                  "name": "Wrong Year Remake",
+                  "title": "Title.2023.1080p.WEB-DL",
+                  "url": "https://cdn.example/wrong_2023.m3u8"
+                },
+                {
+                  "name": "Exact Movie Match",
+                  "title": "Title.2019.Hindi.Dual.Audio.1080p",
+                  "url": "https://cdn.example/exact_2019.m3u8"
+                }
+              ]
+            }
+        """.trimIndent()
+        val movieResults = resolver.extractCandidateStreamsFromPayload(
+            body = moviePayload,
+            baseSource = MediaSource("VIP", "https://pengu.uk/stream/movie/tt1234.json", expectedYear = 2019),
+        )
+        assertEquals(1, movieResults.size)
+        assertEquals("https://cdn.example/exact_2019.m3u8", movieResults.first().resolvedUrl)
+
+        val probedUrls = mutableListOf<String>()
+        val fakeProber = SourceProber { url, _ ->
+            probedUrls.add(url)
+            SourceProbeResult(
+                resolvedUrl = url,
+                contentType = "application/vnd.apple.mpegurl",
+                reachable = true,
+                isDirectMedia = true,
+                latencyMs = 40L,
+                httpCode = 200,
+            )
+        }
+        val progressiveResolver = SourceResolver(OkHttpClient(), customProber = fakeProber)
+        progressiveResolver.resolveProgressive(
+            sources = listOf(
+                MediaSource("VIP Fast", "https://cdn.example/fast_vip.m3u8", priority = 1, isDirectCdn = true),
+                MediaSource("Torrentio Backup", "https://torrentio.strem.fun/stream/movie/tt1234.json", priority = 99),
+            ),
+            onInitialPlayable = {},
+        )
+        assertEquals(listOf("https://cdn.example/fast_vip.m3u8"), probedUrls)
+    }
+
+    @Test
+    fun isEpisodicMediaSeparatesCartoonSeriesFromAnimatedMovies() {
+        val motuPatlu = UnifiedMedia(
+            id = "tmdb_tv_62715",
+            title = "Motu Patlu",
+            type = MediaType.KIDS,
+            tmdbId = "62715",
+        )
+        val insideOut = UnifiedMedia(
+            id = "tmdb_movie_150540",
+            title = "Inside Out",
+            type = MediaType.KIDS,
+            tmdbId = "150540",
+        )
+        assertTrue(OttFeedParser.isEpisodicMedia(motuPatlu))
+        assertFalse(OttFeedParser.isEpisodicMedia(insideOut))
     }
 }

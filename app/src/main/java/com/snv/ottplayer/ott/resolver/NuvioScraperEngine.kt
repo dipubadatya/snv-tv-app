@@ -97,6 +97,15 @@ class NuvioScraperEngine(
             "4khdhub",
             "1shows",
         )
+
+        private val ANIME_ONLY_PROVIDER_IDS = setOf(
+            "animesalt",
+            "animedekho",
+            "allanime",
+            "hianime",
+            "animekai",
+            "reanime",
+        )
     }
 
     private val appContext = context.applicationContext
@@ -156,6 +165,7 @@ class NuvioScraperEngine(
         val isAnimeHint = parsed.getQueryParameter("anime") == "1"
         val season = parsed.getQueryParameter("s")?.toIntOrNull() ?: 0
         val episode = parsed.getQueryParameter("e")?.toIntOrNull() ?: 0
+        val expectedYear = parsed.getQueryParameter("y")?.toIntOrNull()
 
         val allScrapers = scraperSupplier()
         if (allScrapers.isEmpty()) return emptyList()
@@ -201,7 +211,15 @@ class NuvioScraperEngine(
                             )
                         } ?: return@async
                         val latencyMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
-                        val parsedStreams = parseNuvioOutput(rawJson, scraper, latencyMs)
+                        val parsedStreams = parseNuvioOutput(
+                            rawJson = rawJson,
+                            scraper = scraper,
+                            latencyMs = latencyMs,
+                            expectedSeason = season,
+                            expectedEpisode = episode,
+                            expectedYear = expectedYear,
+                            isEpisodicQuery = nuvioMediaType == "tv",
+                        )
                         if (parsedStreams.isNotEmpty()) {
                             parsedStreams.forEach(bag::add)
                             emitMutex.lock()
@@ -231,15 +249,39 @@ class NuvioScraperEngine(
         nuvioType: String,
         isAnime: Boolean,
     ): List<NuvioScraperSpec> {
-        val eligible = scrapers.filter { spec ->
+        val baseEligible = scrapers.filter { spec ->
             val cleanId = spec.id.lowercase(Locale.US)
             cleanId !in SKIPPED_PROVIDER_IDS &&
                 (spec.supportedTypes.isEmpty() || spec.supportedTypes.any { it.equals(nuvioType, ignoreCase = true) })
         }
+        val filtered = if (!isAnime) {
+            val nonAnime = baseEligible.filterNot { spec ->
+                val cat = spec.sourceRepoCategory.lowercase(Locale.US)
+                val cleanId = spec.id.lowercase(Locale.US)
+                cat.contains("anime") || cat.contains("cartoon") || cleanId in ANIME_ONLY_PROVIDER_IDS
+            }
+            nonAnime.ifEmpty { baseEligible }
+        } else {
+            baseEligible
+        }
         val orderList = if (isAnime) PRIORITY_ORDER_ANIME else PRIORITY_ORDER_VOD
-        return eligible
+        return filtered
             .sortedWith(
                 compareBy<NuvioScraperSpec> { spec ->
+                    val cat = spec.sourceRepoCategory.lowercase(Locale.US)
+                    val cleanId = spec.id.lowercase(Locale.US)
+                    if (isAnime) {
+                        when {
+                            cat.contains("anime") || cat.contains("cartoon") || cat.contains("kids") || cleanId in ANIME_ONLY_PROVIDER_IDS -> 0
+                            else -> 1
+                        }
+                    } else {
+                        when {
+                            cat.contains("vip") || cat.contains("bollywood") || cat.contains("hindi") || cat.contains("serial") -> 0
+                            else -> 1
+                        }
+                    }
+                }.thenBy { spec ->
                     val idx = orderList.indexOfFirst { it.equals(spec.id, ignoreCase = true) }
                     if (idx >= 0) idx else 1_000
                 }.thenBy { spec ->
@@ -253,6 +295,10 @@ class NuvioScraperEngine(
         rawJson: String,
         scraper: NuvioScraperSpec,
         latencyMs: Long,
+        expectedSeason: Int = 0,
+        expectedEpisode: Int = 0,
+        expectedYear: Int? = null,
+        isEpisodicQuery: Boolean = expectedSeason > 0 && expectedEpisode > 0,
     ): List<ResolvedMediaStream> {
         val trimmed = rawJson.trim()
         if (!trimmed.startsWith("[")) return emptyList()
@@ -293,6 +339,17 @@ class NuvioScraperEngine(
             val qualityRaw = obj.optString("quality", "").trim()
             val rawSizeField = obj.optString("size", "").trim()
             val combinedHint = "$streamName $titleMeta $descMeta $qualityRaw $rawSizeField".trim()
+            if (SourceResolver.isStreamMismatchForExpected(
+                    labelText = "$streamName $titleMeta $descMeta",
+                    rawUrl = cleanUrl,
+                    expectedSeason = expectedSeason,
+                    expectedEpisode = expectedEpisode,
+                    expectedYear = expectedYear,
+                    isEpisodic = isEpisodicQuery,
+                )
+            ) {
+                continue
+            }
 
             val langs = SourceResolver.extractLanguagesFromMeta(combinedHint)
             val format = SourceResolver.detectFormat("$cleanUrl $combinedHint", null)

@@ -199,6 +199,12 @@ class OttCatalogRepository(
     private var lastLoadedAtMs: Long = 0L
 
     @Volatile
+    private var activeConfigFingerprint: String = ""
+
+    @Volatile
+    private var hasSyncedRemoteConfigThisSession: Boolean = false
+
+    @Volatile
     private var backgroundJob: Job? = null
 
     @Volatile
@@ -244,6 +250,22 @@ class OttCatalogRepository(
         }
     }
 
+    private fun applyConfigFingerprintChangeIfNeeded(newFingerprint: String): Boolean {
+        val cleanNew = newFingerprint.trim()
+        if (cleanNew.isEmpty()) return false
+        val prev = activeConfigFingerprint
+        activeConfigFingerprint = cleanNew
+        if (prev.isNotBlank() && prev != cleanNew) {
+            resolvedStreamsCache.clear()
+            searchResultsCache.clear()
+            exhaustedCatalogKeys.clear()
+            nextSkipByCatalog.clear()
+            lastLoadedAtMs = 0L
+            return true
+        }
+        return false
+    }
+
     fun findMediaByIdOrTitle(mediaId: String, title: String? = null): UnifiedMedia? {
         catalogById[mediaId]?.let { return it }
         val cleanTitle = title?.trim().orEmpty()
@@ -272,8 +294,7 @@ class OttCatalogRepository(
         var resolvedMedia = findMediaByIdOrTitle(mediaId, title)
         val isEpisodic = mediaType == MediaType.SERIES ||
             mediaType == MediaType.ANIME ||
-            resolvedMedia?.type == MediaType.SERIES ||
-            resolvedMedia?.type == MediaType.ANIME ||
+            (resolvedMedia != null && OttFeedParser.isEpisodicMedia(resolvedMedia)) ||
             !episodeId.isNullOrBlank()
         val parsedSeasonEp = episodeId?.let { OttWatchProgressStore.extractSeasonEpisode(it) }
             ?.takeIf { it.first > 0 && it.second > 0 }
@@ -313,6 +334,19 @@ class OttCatalogRepository(
         }
         if (imdbClean != null || tmdbClean != null) {
             val stremioType = if (isEpisodic) "series" else "movie"
+            val effectiveType = resolvedMedia?.type ?: mediaType
+            val isIndianSerial = OttFeedParser.isIndianSerialMedia(
+                title = resolvedMedia?.title ?: title,
+                originCountry = resolvedMedia?.originCountry.orEmpty(),
+                originalLanguage = resolvedMedia?.originalLanguage.orEmpty(),
+                collections = resolvedMedia?.collections.orEmpty(),
+                genres = resolvedMedia?.genres.orEmpty(),
+            )
+            val routedEndpoints = OttFeedParser.prioritizeStreamEndpointsForMedia(
+                endpoints = stremioStreamBases,
+                mediaType = effectiveType,
+                isIndianSerial = isIndianSerial,
+            )
 
             val synthesized = buildList {
                 if (nuvioScrapersSnapshot.isNotEmpty()) {
@@ -323,12 +357,14 @@ class OttCatalogRepository(
                                 tmdbId = tmdbClean,
                                 imdbId = imdbClean,
                                 stremioType = stremioType,
-                                isAnime = mediaType == MediaType.ANIME || resolvedMedia?.type == MediaType.ANIME,
+                                isAnime = effectiveType == MediaType.ANIME || effectiveType == MediaType.KIDS,
                                 season = parsedSeasonEp.first,
                                 episode = parsedSeasonEp.second,
+                                year = resolvedMedia?.year,
                             ),
                             priority = 0,
                             isDirectCdn = true,
+                            expectedYear = resolvedMedia?.year,
                         ),
                     )
                 }
@@ -341,13 +377,15 @@ class OttCatalogRepository(
                         else -> ":${parsedSeasonEp.first}:${parsedSeasonEp.second}"
                     }
                     val encodedStreamId = OttFeedParser.encodeStremioPathSegment("$baseSeriesId$epSuffix")
-                    stremioStreamBases.forEach { ep ->
+                    routedEndpoints.forEachIndexed { idx, ep ->
+                        val routedPriority = if (OttFeedParser.isBackupEndpoint(ep)) 95 + idx else idx + 1
                         add(
                             MediaSource(
                                 providerName = ep.name,
                                 playUrl = "${ep.baseUrl}/stream/$stremioType/$encodedStreamId.json",
-                                priority = ep.priority + 1,
+                                priority = routedPriority,
                                 headers = ep.headers,
+                                expectedYear = resolvedMedia?.year,
                             ),
                         )
                     }
@@ -422,9 +460,18 @@ class OttCatalogRepository(
 
     suspend fun loadMergedCatalog(forceRefresh: Boolean = false): OttCatalogLoadOutcome =
         syncMutex.withLock {
-            if (!forceRefresh && cachedCatalog.isNotEmpty()) {
+            val latestLocalFingerprint = configLoader.readConfigFingerprint()
+            val localConfigChanged = !forceRefresh &&
+                activeConfigFingerprint.isNotBlank() &&
+                latestLocalFingerprint.isNotBlank() &&
+                activeConfigFingerprint != latestLocalFingerprint
+            if (localConfigChanged) {
+                applyConfigFingerprintChangeIfNeeded(latestLocalFingerprint)
+            }
+
+            if (!forceRefresh && !localConfigChanged && cachedCatalog.isNotEmpty()) {
                 val ageMs = System.currentTimeMillis() - lastLoadedAtMs
-                if (ageMs > CATALOG_STALE_MS) {
+                if (!hasSyncedRemoteConfigThisSession || ageMs > CATALOG_STALE_MS) {
                     launchSilentBackgroundRevalidate()
                 }
                 return@withLock OttCatalogLoadOutcome(
@@ -437,13 +484,17 @@ class OttCatalogRepository(
 
             withContext(Dispatchers.IO) {
                 // Fast disk cache hit (<50ms) so reopening Movies & Series after exit never shows a 5-10s loader
-                if (!forceRefresh) {
+                if (!forceRefresh && !localConfigChanged) {
                     val diskSnap = readDiskCacheSnapshot()
-                    if (diskSnap != null && diskSnap.items.isNotEmpty()) {
+                    val diskConfigMismatch = diskSnap != null &&
+                        latestLocalFingerprint.isNotBlank() &&
+                        diskSnap.configFingerprint.isNotBlank() &&
+                        diskSnap.configFingerprint != latestLocalFingerprint
+                    if (diskSnap != null && diskSnap.items.isNotEmpty() && !diskConfigMismatch) {
                         applySnapshotToMemory(diskSnap)
                         val ageMs = System.currentTimeMillis() - diskSnap.savedAtMs
                         val missingCollections = diskSnap.items.none { it.collections.isNotEmpty() }
-                        if (ageMs > CATALOG_STALE_MS || diskSnap.nuvioScrapers.isEmpty() || missingCollections) {
+                        if (!hasSyncedRemoteConfigThisSession || ageMs > CATALOG_STALE_MS || diskSnap.nuvioScrapers.isEmpty() || missingCollections || diskSnap.configFingerprint.isBlank()) {
                             launchSilentBackgroundRevalidate()
                         }
                         return@withContext OttCatalogLoadOutcome(
@@ -456,6 +507,8 @@ class OttCatalogRepository(
                 }
 
                 val rawRepos = configLoader.loadOttRepositories(forceRefreshConfig = forceRefresh)
+                applyConfigFingerprintChangeIfNeeded(configLoader.readConfigFingerprint())
+                hasSyncedRemoteConfigThisSession = true
                 // Deduplicate identical repository endpoints (e.g. same manifest URL listed under multiple sections)
                 val repos = rawRepos.distinctBy { RemotePlaylistConfigParser.normalizeOttUrl(it.url).trim().trimEnd('/') }
                 if (repos.isEmpty()) {
@@ -635,6 +688,8 @@ class OttCatalogRepository(
             runCatching {
                 val repos = configLoader.loadOttRepositories(forceRefreshConfig = true)
                     .distinctBy { RemotePlaylistConfigParser.normalizeOttUrl(it.url).trim().trimEnd('/') }
+                applyConfigFingerprintChangeIfNeeded(configLoader.readConfigFingerprint())
+                hasSyncedRemoteConfigThisSession = true
                 if (repos.isEmpty()) return@runCatching
                 lateinit var results: List<RepoFetchResult?>
                 var tmdbTrending: List<UnifiedMedia> = emptyList()
@@ -709,6 +764,7 @@ class OttCatalogRepository(
                 nextSkipByCatalog = HashMap(nextSkipByCatalog),
                 nuvioScrapers = nuvioScrapersSnapshot,
                 providerLogos = _providerLogos.value,
+                configFingerprint = activeConfigFingerprint,
             )
             val file = File(appContext.filesDir, DISK_CACHE_FILE)
             file.writeText(diskJson.encodeToString(OttDiskCacheSnapshot.serializer(), snap), Charsets.UTF_8)
@@ -717,6 +773,9 @@ class OttCatalogRepository(
 
     private fun applySnapshotToMemory(snap: OttDiskCacheSnapshot) {
         lastLoadedAtMs = snap.savedAtMs
+        if (snap.configFingerprint.isNotBlank()) {
+            activeConfigFingerprint = snap.configFingerprint
+        }
         cachedCatalog = snap.items
         catalogById.clear()
         snap.items.forEach { catalogById[it.id] = it }
@@ -796,7 +855,22 @@ class OttCatalogRepository(
                     )
                 }
 
-                val streamPairs = stremioStreamBases.map { Triple(it.name, it.baseUrl, it.priority to it.headers) }
+                val isIndianSerial = OttFeedParser.isIndianSerialMedia(
+                    title = initial.title,
+                    originCountry = initial.originCountry,
+                    originalLanguage = initial.originalLanguage,
+                    collections = initial.collections,
+                    genres = initial.genres,
+                )
+                val routedStreamBases = OttFeedParser.prioritizeStreamEndpointsForMedia(
+                    endpoints = stremioStreamBases,
+                    mediaType = initial.type,
+                    isIndianSerial = isIndianSerial,
+                )
+                val streamPairs = routedStreamBases.mapIndexed { idx, ep ->
+                    val routedPrio = if (OttFeedParser.isBackupEndpoint(ep)) 95 + idx else idx * 2
+                    Triple(ep.name, ep.baseUrl, routedPrio to ep.headers)
+                }
                 var best: UnifiedMedia? = null
                 for (metaEndpoint in candidateEndpoints) {
                     val isCinemeta = metaEndpoint.baseUrl.contains("v3-cinemeta.strem.io", ignoreCase = true)
@@ -941,7 +1015,19 @@ class OttCatalogRepository(
             ?: tmdbClean?.let { "tmdb:$it" }
             ?: rawExternalSeries
         val baseSeriesId = streamLookupId?.let { OttFeedParser.stripEpisodeSuffixFromSeriesId(it) }
-        val isAnime = media.type == MediaType.ANIME
+        val isAnime = media.type == MediaType.ANIME || media.type == MediaType.KIDS
+        val isIndianSerial = OttFeedParser.isIndianSerialMedia(
+            title = media.title,
+            originCountry = media.originCountry,
+            originalLanguage = media.originalLanguage,
+            collections = media.collections,
+            genres = media.genres,
+        )
+        val routedStreamBases = OttFeedParser.prioritizeStreamEndpointsForMedia(
+            endpoints = stremioStreamBases,
+            mediaType = media.type,
+            isIndianSerial = isIndianSerial,
+        )
 
         val updatedEps = media.episodes.map { ep ->
             val hasBrokenTmdbOne = ep.sources.any {
@@ -966,26 +1052,30 @@ class OttCatalogRepository(
                                     isAnime = isAnime,
                                     season = ep.season,
                                     episode = ep.episode,
+                                    year = media.year,
                                 ),
                                 priority = 0,
                                 isDirectCdn = true,
+                                expectedYear = media.year,
                             ),
                         )
                     }
-                    if (baseSeriesId != null && stremioStreamBases.isNotEmpty()) {
+                    if (baseSeriesId != null && routedStreamBases.isNotEmpty()) {
                         val primaryEpStr = if (baseSeriesId.startsWith("kitsu:", ignoreCase = true)) {
                             "$baseSeriesId:${ep.episode}"
                         } else {
                             "$baseSeriesId:${ep.season}:${ep.episode}"
                         }
                         val epKey = OttFeedParser.encodeStremioPathSegment(primaryEpStr)
-                        stremioStreamBases.forEach { endpoint ->
+                        routedStreamBases.forEachIndexed { idx, endpoint ->
+                            val routedPrio = if (OttFeedParser.isBackupEndpoint(endpoint)) 95 + idx else idx + 1
                             add(
                                 MediaSource(
                                     providerName = endpoint.name,
                                     playUrl = "${endpoint.baseUrl}/stream/series/$epKey.json",
-                                    priority = endpoint.priority + 1,
+                                    priority = routedPrio,
                                     headers = endpoint.headers,
+                                    expectedYear = media.year,
                                 ),
                             )
                         }
@@ -1192,8 +1282,15 @@ class OttCatalogRepository(
             val streamLookupId = imdbLookup
                 ?: tmdbClean?.let { "tmdb:$it" }
                 ?: item.externalId?.takeIf { it.isNotBlank() }
-            val isEpisodicType = item.type == MediaType.SERIES || item.type == MediaType.ANIME
+            val isEpisodicType = OttFeedParser.isEpisodicMedia(item)
             val stremioType = if (isEpisodicType) "series" else "movie"
+            val isIndianSerial = OttFeedParser.isIndianSerialMedia(
+                title = item.title,
+                originCountry = item.originCountry,
+                originalLanguage = item.originalLanguage,
+                collections = item.collections,
+                genres = item.genres,
+            )
 
             val nuvioSources = if (nuvioScrapersSnapshot.isNotEmpty() &&
                 item.type != MediaType.LIVE_TV &&
@@ -1206,19 +1303,26 @@ class OttCatalogRepository(
                             tmdbId = tmdbClean,
                             imdbId = imdbLookup,
                             stremioType = stremioType,
-                            isAnime = item.type == MediaType.ANIME,
+                            isAnime = item.type == MediaType.ANIME || item.type == MediaType.KIDS,
                             season = if (isEpisodicType) 1 else 0,
                             episode = if (isEpisodicType) 1 else 0,
+                            year = item.year,
                         ),
                         priority = 0,
                         isDirectCdn = true,
+                        expectedYear = item.year,
                     ),
                 )
             } else {
                 emptyList()
             }
 
-            val stremioSources = if (streamLookupId != null && stremioStreamBases.isNotEmpty() && item.type != MediaType.LIVE_TV) {
+            val routedEndpoints = OttFeedParser.prioritizeStreamEndpointsForMedia(
+                endpoints = stremioStreamBases,
+                mediaType = item.type,
+                isIndianSerial = isIndianSerial,
+            )
+            val stremioSources = if (streamLookupId != null && routedEndpoints.isNotEmpty() && item.type != MediaType.LIVE_TV) {
                 val baseSeriesId = OttFeedParser.stripEpisodeSuffixFromSeriesId(streamLookupId)
                 val targetLookup = if (isEpisodicType) {
                     if (baseSeriesId.startsWith("kitsu:", ignoreCase = true)) {
@@ -1230,12 +1334,14 @@ class OttCatalogRepository(
                     streamLookupId
                 }
                 val encodedLookupId = OttFeedParser.encodeStremioPathSegment(targetLookup)
-                stremioStreamBases.map { endpoint ->
+                routedEndpoints.mapIndexed { idx, endpoint ->
+                    val routedPrio = if (OttFeedParser.isBackupEndpoint(endpoint)) 95 + idx else idx + 1
                     MediaSource(
                         providerName = endpoint.name,
                         playUrl = "${endpoint.baseUrl}/stream/$stremioType/$encodedLookupId.json",
-                        priority = endpoint.priority + 1,
+                        priority = routedPrio,
                         headers = endpoint.headers,
+                        expectedYear = item.year,
                     )
                 }
             } else {
@@ -1503,6 +1609,8 @@ class OttCatalogRepository(
                             formats = formats,
                             contentLanguage = langs,
                             priority = repo.priority + i,
+                            sourceRepoCategory = repo.category,
+                            repoId = repo.id,
                         ),
                     )
                 }
@@ -1524,11 +1632,21 @@ class OttCatalogRepository(
                 val baseUrl = httpUrl.toString().substringBeforeLast("/manifest.json").trimEnd('/')
                 val supportsStreams = stremioSupportsResource(cleanManifestObj, "stream")
                 val supportsMeta = stremioSupportsResource(cleanManifestObj, "meta")
+                val repoTypeLower = repo.type.trim().lowercase(Locale.US)
+                val repoCategoryLower = repo.category.trim().lowercase(Locale.US)
+                val isSubtitlesOnlyRepo = repoTypeLower == "subtitles" ||
+                    repoTypeLower == "subtitle" ||
+                    repoCategoryLower == "subtitles"
+                val isLiveTvRepo = repoTypeLower == "tv" ||
+                    repoTypeLower == "live" ||
+                    repoCategoryLower == "live tv"
+                val supportsVodStreams = supportsStreams && !isSubtitlesOnlyRepo && !isLiveTvRepo
                 val endpoint = OttStremioEndpointSpec(
                     name = repo.name,
                     baseUrl = baseUrl,
                     priority = repo.priority,
                     headers = repo.headers,
+                    category = repo.category,
                 )
                 val stremioCatalogs = rootObj.optJSONArray("catalogs")
                 val collected = mutableListOf<UnifiedMedia>()
@@ -1684,7 +1802,7 @@ class OttCatalogRepository(
                 return RepoFetchResult(
                     items = collected,
                     isCloudStreamBinaryRepo = false,
-                    streamBase = if (supportsStreams) endpoint else null,
+                    streamBase = if (supportsVodStreams) endpoint else null,
                     metaBase = if (supportsMeta) endpoint else null,
                     searchableCatalogs = foundSearchable,
                     paginatableCatalogs = foundPaginatable,
@@ -1882,6 +2000,125 @@ object OttFeedParser {
         return out
     }
 
+    private val INDIAN_SERIAL_TOKENS = listOf(
+        "c i d",
+        "cid",
+        "taarak mehta",
+        "tmkoc",
+        "baalveer",
+        "balveer",
+        "bhabiji",
+        "anupama",
+        "kapil sharma",
+        "crime patrol",
+        "adaalat",
+        "shaktimaan",
+        "hatim",
+        "son pari",
+        "sarabhai",
+        "khichdi",
+        "bigg boss",
+        "indian idol",
+        "kaun banega crorepati",
+    )
+
+    fun isEpisodicMedia(item: UnifiedMedia): Boolean {
+        if (item.type == MediaType.SERIES || item.type == MediaType.ANIME) return true
+        if (item.type == MediaType.MOVIE || item.type == MediaType.LIVE_TV || item.type == MediaType.UNKNOWN) return false
+        if (item.episodes.isNotEmpty()) return true
+        if (item.id.startsWith("tmdb_tv_", ignoreCase = true)) return true
+        if (item.externalId?.startsWith("kitsu:", ignoreCase = true) == true) return true
+        return item.sources.any {
+            it.playUrl.contains("/stream/series/", ignoreCase = true) ||
+                it.playUrl.contains("type=series", ignoreCase = true)
+        }
+    }
+
+    fun isIndianSerialMedia(
+        title: String,
+        originCountry: String = "",
+        originalLanguage: String = "",
+        collections: List<String> = emptyList(),
+        genres: List<String> = emptyList(),
+    ): Boolean {
+        if (collections.any { it.contains("indian_tv_shows", ignoreCase = true) || it.contains("indian serial", ignoreCase = true) }) {
+            return true
+        }
+        val normTitle = DeduplicationMerger.normalizeTitle(title)
+        if (INDIAN_SERIAL_TOKENS.any { tok -> normTitle == tok || normTitle.startsWith("$tok ") || normTitle.contains(" $tok") }) {
+            return true
+        }
+        val isIndianOrigin = originCountry.contains("IN", ignoreCase = true) || originalLanguage.equals("hi", ignoreCase = true)
+        if (!isIndianOrigin) return false
+        return genres.any { g ->
+            g.equals("Soap", ignoreCase = true) ||
+                g.equals("Drama", ignoreCase = true) ||
+                g.equals("Comedy", ignoreCase = true) ||
+                g.equals("Family", ignoreCase = true) ||
+                g.equals("Reality", ignoreCase = true)
+        }
+    }
+
+    fun isBackupEndpoint(endpoint: OttStremioEndpointSpec): Boolean {
+        val cat = endpoint.category.lowercase(Locale.US)
+        val name = endpoint.name.lowercase(Locale.US)
+        val url = endpoint.baseUrl.lowercase(Locale.US)
+        return endpoint.priority >= 90 ||
+            cat.contains("backup") ||
+            name.contains("torrentio") ||
+            url.contains("torrentio")
+    }
+
+    /**
+     * Category-smart fast routing: orders endpoints dynamically by media category so Anime/Kids
+     * fast-track Anime & Cartoons hubs first, Indian TV Serials fast-track DesiFlix first, Movies &
+     * Web Series fast-track VIP Cloud + Bollywood Hindi first, and Torrentio stays strictly last-resort.
+     */
+    fun prioritizeStreamEndpointsForMedia(
+        endpoints: List<OttStremioEndpointSpec>,
+        mediaType: MediaType,
+        isIndianSerial: Boolean = false,
+    ): List<OttStremioEndpointSpec> {
+        if (endpoints.size <= 1) return endpoints
+        fun rankFor(ep: OttStremioEndpointSpec): Int {
+            if (isBackupEndpoint(ep)) return 9_000 + ep.priority
+            val cat = ep.category.lowercase(Locale.US)
+            val name = ep.name.lowercase(Locale.US)
+            val url = ep.baseUrl.lowercase(Locale.US)
+            val isAnimeHub = cat.contains("anime") || cat.contains("cartoon") || cat.contains("kids") ||
+                url.contains("cncverse") || name.contains("anime")
+            val isVipCloud = cat.contains("vip") || url.contains("pengu") || url.contains("plavio")
+            val isHindiMovies = cat.contains("bollywood") || cat.contains("hindi") ||
+                url.contains("nuvio-providers") || url.contains("masoko") || name.contains("moviesdrive")
+            val isIndianSerialHub = cat.contains("indian tv serial") || url.contains("desitvhub") || name.contains("desiflix")
+
+            return when {
+                mediaType == MediaType.ANIME || mediaType == MediaType.KIDS -> when {
+                    isAnimeHub -> 0 + ep.priority
+                    isVipCloud -> 100 + ep.priority
+                    isHindiMovies -> 200 + ep.priority
+                    isIndianSerialHub -> 600 + ep.priority
+                    else -> 350 + ep.priority
+                }
+                isIndianSerial -> when {
+                    isIndianSerialHub -> 0 + ep.priority
+                    isVipCloud -> 60 + ep.priority
+                    isHindiMovies -> 140 + ep.priority
+                    isAnimeHub -> 700 + ep.priority
+                    else -> 350 + ep.priority
+                }
+                else -> when {
+                    isVipCloud -> 0 + ep.priority
+                    isHindiMovies -> 60 + ep.priority
+                    isIndianSerialHub -> 240 + ep.priority
+                    isAnimeHub -> 600 + ep.priority
+                    else -> 320 + ep.priority
+                }
+            }
+        }
+        return endpoints.sortedWith(compareBy<OttStremioEndpointSpec>({ rankFor(it) }, { it.priority }))
+    }
+
     fun buildNuvioResolveUri(
         tmdbId: String?,
         imdbId: String?,
@@ -1889,6 +2126,7 @@ object OttFeedParser {
         isAnime: Boolean,
         season: Int,
         episode: Int,
+        year: Int? = null,
     ): String {
         return buildString {
             append("nuvio://resolve?tmdb=")
@@ -1903,6 +2141,9 @@ object OttFeedParser {
             append(season)
             append("&e=")
             append(episode)
+            if (year != null && year in 1900..2100) {
+                append("&y=").append(year)
+            }
         }
     }
 
@@ -1928,7 +2169,7 @@ object OttFeedParser {
 
         val episodes = mutableListOf<EpisodeItem>()
         val imdbLookup = metaImdbId
-        val isAnime = baseMedia.type == MediaType.ANIME
+        val isAnime = baseMedia.type == MediaType.ANIME || baseMedia.type == MediaType.KIDS
         meta.optJSONArray("videos")?.let { vidArr ->
             for (i in 0 until vidArr.length()) {
                 val v = vidArr.optJSONObject(i) ?: continue
@@ -1950,9 +2191,11 @@ object OttFeedParser {
                                 isAnime = isAnime,
                                 season = season,
                                 episode = episode,
+                                year = baseMedia.year,
                             ),
                             priority = 0,
                             isDirectCdn = true,
+                            expectedYear = baseMedia.year,
                         ),
                     )
                 } else {
@@ -1968,6 +2211,7 @@ object OttFeedParser {
                                     playUrl = "$baseUrl/stream/series/$encodedEp.json",
                                     priority = prioHeaders.first + 1,
                                     headers = prioHeaders.second,
+                                    expectedYear = baseMedia.year,
                                 ),
                             )
                         }
@@ -1978,6 +2222,7 @@ object OttFeedParser {
                                     playUrl = "$baseUrl/stream/series/$imdbEpId.json",
                                     priority = prioHeaders.first + 2,
                                     headers = prioHeaders.second,
+                                    expectedYear = baseMedia.year,
                                 ),
                             )
                         }
@@ -2233,13 +2478,15 @@ object OttFeedParser {
             sources.add(cncEmbedded.first)
         }
         if (episodes.isEmpty() && !stremioStreamBaseUrl.isNullOrBlank() && !rawItemId.isNullOrBlank()) {
+            val isEpisodic = type == MediaType.SERIES ||
+                type == MediaType.ANIME ||
+                (type == MediaType.KIDS && (rawTypeStr.equals("series", true) || rawTypeStr.equals("tv", true) || rawItemId.startsWith("kitsu:", true)))
             val stremioType = when {
                 type == MediaType.LIVE_TV -> rawTypeStr.ifBlank { "tv" }
-                type == MediaType.SERIES || type == MediaType.ANIME -> "series"
+                isEpisodic -> "series"
                 rawTypeStr.isNotBlank() && !rawTypeStr.equals("HdHub", ignoreCase = true) -> rawTypeStr
                 else -> "movie"
             }
-            val isEpisodic = type == MediaType.SERIES || type == MediaType.ANIME
             val streamLookupRaw = if (isEpisodic && rawItemId.startsWith("kitsu:", true) && rawItemId.count { it == ':' } == 1) {
                 "$rawItemId:1"
             } else if (isEpisodic && !rawItemId.contains(':')) {
@@ -2256,6 +2503,7 @@ object OttFeedParser {
                     playUrl = "$stremioStreamBaseUrl/stream/$stremioType/$encodedId.json",
                     priority = repo.priority,
                     headers = itemHeaders,
+                    expectedYear = rawYear,
                 ),
             )
         }

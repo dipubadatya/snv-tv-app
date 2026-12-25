@@ -293,6 +293,70 @@ class SourceResolver(
             """^(.*/stream/series/([^/]+))\.json(?:\?.*)?$""",
             RegexOption.IGNORE_CASE,
         )
+        private val STREAM_SEASON_EP_REGEX = Regex(
+            """\b(?:S(\d{1,2})[\s._-]*E(\d{1,4})|Season\s*(\d{1,2})[^\n]{0,20}?Episode\s*(\d{1,4}))\b""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val STREAM_RELEASE_YEAR_REGEX = Regex(
+            """(?:^|[\s.(\[_-])((?:19\d\d|20[0-3]\d))(?=$|[\s.)\]_-])""",
+        )
+
+        fun isBackupFallbackSource(source: MediaSource): Boolean =
+            source.priority >= 90 ||
+                source.providerName.contains("torrentio", ignoreCase = true) ||
+                source.playUrl.contains("torrentio", ignoreCase = true)
+
+        fun extractExpectedSeasonEpisodeFromSourceUrl(url: String): Pair<Int, Int>? {
+            if (url.isBlank()) return null
+            val decoded = runCatching {
+                java.net.URLDecoder.decode(url, "UTF-8")
+            }.getOrDefault(url)
+            if (decoded.startsWith("nuvio://", ignoreCase = true)) {
+                val s = Regex("""[?&]s=(\d+)""").find(decoded)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                val e = Regex("""[?&]e=(\d+)""").find(decoded)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                if (s > 0 && e > 0) return s to e
+            }
+            val stremioEp = Regex("""/stream/series/[^/:]+:(\d+):(\d+)\.json""", RegexOption.IGNORE_CASE)
+                .find(decoded)
+            if (stremioEp != null) {
+                val s = stremioEp.groupValues[1].toIntOrNull() ?: 0
+                val e = stremioEp.groupValues[2].toIntOrNull() ?: 0
+                if (s > 0 && e > 0) return s to e
+            }
+            return null
+        }
+
+        fun isStreamMismatchForExpected(
+            labelText: String,
+            rawUrl: String,
+            expectedSeason: Int,
+            expectedEpisode: Int,
+            expectedYear: Int?,
+            isEpisodic: Boolean,
+        ): Boolean {
+            if (isEpisodic && expectedSeason > 0 && expectedEpisode > 0) {
+                val epMatches = STREAM_SEASON_EP_REGEX.findAll("$labelText $rawUrl")
+                    .mapNotNull { m ->
+                        val s = (m.groupValues[1].ifBlank { m.groupValues[3] }).toIntOrNull() ?: return@mapNotNull null
+                        val e = (m.groupValues[2].ifBlank { m.groupValues[4] }).toIntOrNull() ?: return@mapNotNull null
+                        s to e
+                    }
+                    .toList()
+                if (epMatches.isNotEmpty() && epMatches.none { (s, e) -> s == expectedSeason && e == expectedEpisode }) {
+                    return true
+                }
+            }
+            if (!isEpisodic && expectedYear != null && expectedYear in 1900..2100 && labelText.isNotBlank()) {
+                val explicitYears = STREAM_RELEASE_YEAR_REGEX.findAll(labelText)
+                    .mapNotNull { it.groupValues[1].toIntOrNull() }
+                    .filter { it in 1900..2035 }
+                    .toList()
+                if (explicitYears.isNotEmpty() && explicitYears.none { kotlin.math.abs(it - expectedYear) <= 1 }) {
+                    return true
+                }
+            }
+            return false
+        }
     }
 
     private val probeClient: OkHttpClient = httpClient.newBuilder()
@@ -380,9 +444,13 @@ class SourceResolver(
                 }
             }
 
+            val fastSources = sources.filterNot { isBackupFallbackSource(it) }
+            val backupSources = sources.filter { isBackupFallbackSource(it) }
+            val initialWave = if (fastSources.isNotEmpty()) fastSources else backupSources
+
             withTimeoutOrNull(timeoutMs) {
                 coroutineScope {
-                    sources.map { source ->
+                    initialWave.map { source ->
                         async {
                             resolveSingleWithTimeout(source, timeoutMs) { partial ->
                                 partial.forEach(bag::add)
@@ -391,6 +459,22 @@ class SourceResolver(
                             publishSnapshot(isFinal = false)
                         }
                     }.awaitAll()
+                }
+            }
+            // Only fall back to priority >= 90 / Torrentio sources if fast VIP & Nuvio servers yielded 0 playable links
+            if (fastSources.isNotEmpty() && backupSources.isNotEmpty() && bag.none { it.isReachable }) {
+                withTimeoutOrNull(timeoutMs) {
+                    coroutineScope {
+                        backupSources.map { source ->
+                            async {
+                                resolveSingleWithTimeout(source, timeoutMs) { partial ->
+                                    partial.forEach(bag::add)
+                                    publishSnapshot(isFinal = false)
+                                }.forEach(bag::add)
+                                publishSnapshot(isFinal = false)
+                            }
+                        }.awaitAll()
+                    }
                 }
             }
             watcherJob.cancel()
@@ -980,6 +1064,22 @@ class SourceResolver(
 
         // Skip archives, subtitles, and social/donation links that ExoPlayer cannot play
         if (isNonPlayableTarget(rawUrl, hintsFilename, combinedMeta)) return
+
+        // Strict zero-mismatch check against expected episode or release year when stream carries explicit tags
+        val expectedSeasonEp = extractExpectedSeasonEpisodeFromSourceUrl(baseSource.playUrl)
+        val isEpisodicRequest = expectedSeasonEp != null ||
+            baseSource.playUrl.contains("/stream/series/", ignoreCase = true)
+        if (isStreamMismatchForExpected(
+                labelText = "$hintsFilename $titleField $descField $nameField",
+                rawUrl = rawUrl,
+                expectedSeason = expectedSeasonEp?.first ?: 0,
+                expectedEpisode = expectedSeasonEp?.second ?: 0,
+                expectedYear = baseSource.expectedYear,
+                isEpisodic = isEpisodicRequest,
+            )
+        ) {
+            return
+        }
 
         val normalizedUrl = normalizeDirectHostUrl(rawUrl)
         val labelHint = buildString {

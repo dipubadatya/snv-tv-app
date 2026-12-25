@@ -30,6 +30,7 @@ data class MediaSource(
     val headers: Map<String, String> = emptyMap(),
     val qualityHint: String = "",
     val isDirectCdn: Boolean = false,
+    val expectedYear: Int? = null,
 )
 
 @Serializable
@@ -131,6 +132,7 @@ data class OttRepositorySpec(
     val type: String = "json",
     val headers: Map<String, String> = emptyMap(),
     val isPremium: Boolean = false,
+    val category: String = "",
 )
 
 @Serializable
@@ -241,6 +243,7 @@ data class OttStremioEndpointSpec(
     val baseUrl: String,
     val priority: Int,
     val headers: Map<String, String> = emptyMap(),
+    val category: String = "",
 )
 
 @Serializable
@@ -269,6 +272,8 @@ data class NuvioScraperSpec(
     val formats: List<String> = emptyList(),
     val contentLanguage: List<String> = emptyList(),
     val priority: Int = 0,
+    val sourceRepoCategory: String = "",
+    val repoId: String = "",
 )
 
 @Serializable
@@ -283,4 +288,5 @@ data class OttDiskCacheSnapshot(
     val nextSkipByCatalog: Map<String, Int> = emptyMap(),
     val nuvioScrapers: List<NuvioScraperSpec> = emptyList(),
     val providerLogos: Map<String, String> = emptyMap(),
+    val configFingerprint: String = "",
 )
