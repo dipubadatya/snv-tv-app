@@ -3,6 +3,7 @@ package com.snv.ottplayer.ott.ui
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -99,7 +100,9 @@ import com.snv.ottplayer.ott.model.CastMember
 import com.snv.ottplayer.ott.model.EpisodeItem
 import com.snv.ottplayer.ott.model.MediaType
 import com.snv.ottplayer.ott.model.UnifiedMedia
+import com.snv.ottplayer.presentation.theme.ScreenOrientationHelper
 import com.snv.ottplayer.presentation.theme.SnvOttTheme
+import com.snv.ottplayer.presentation.theme.TvRemoteFeedback
 import kotlinx.coroutines.delay
 
 class MovieDetailActivity : ComponentActivity() {
@@ -114,6 +117,7 @@ class MovieDetailActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        ScreenOrientationHelper.applyBrowseOrientation(this, viewModel.isTvDevice)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -129,6 +133,7 @@ class MovieDetailActivity : ComponentActivity() {
 
                 LaunchedEffect(state.readyToLaunchPayload) {
                     val payload = state.readyToLaunchPayload ?: return@LaunchedEffect
+                    OttCoilImageLoader.trimMemory(aggressive = false)
                     val intent = Intent(this@MovieDetailActivity, MoviePlayerActivity::class.java).apply {
                         putExtra(MoviePlayerActivity.EXTRA_MEDIA_ID, payload.mediaId)
                         putExtra(MoviePlayerActivity.EXTRA_EPISODE_ID, payload.episodeId)
@@ -170,6 +175,15 @@ class MovieDetailActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        TvRemoteFeedback.onActivityDispatchKeyEvent(
+            decorView = window?.decorView,
+            event = event,
+            isTextInputActive = TvRemoteFeedback.isSoftKeyboardLikelyOpen(this),
+        )
+        return super.dispatchKeyEvent(event)
     }
 
     override fun finish() {

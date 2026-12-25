@@ -267,28 +267,51 @@ object OttCoilImageLoader {
     fun get(context: Context): ImageLoader {
         instance?.let { return it }
         return synchronized(this) {
-            instance ?: ImageLoader.Builder(context.applicationContext)
-                .apply {
-                    sharedOkHttpClient?.let { okHttpClient(it) }
+            instance ?: run {
+                val profile = com.snv.ottplayer.player.config.DeviceCapabilityDetector.detect(context)
+                val memPercent = if (profile.isLowRam || profile.totalRamMb <= 2048L) 0.14 else 0.22
+                val diskBytes = if (profile.isLowRam || profile.totalRamMb <= 2048L) {
+                    120L * 1024L * 1024L
+                } else {
+                    250L * 1024L * 1024L
                 }
-                .crossfade(200)
-                .bitmapConfig(Bitmap.Config.RGB_565)
-                .allowHardware(true)
-                .memoryCachePolicy(CachePolicy.ENABLED)
-                .diskCachePolicy(CachePolicy.ENABLED)
-                .memoryCache {
-                    MemoryCache.Builder(context.applicationContext)
-                        .maxSizePercent(0.25)
-                        .build()
+                ImageLoader.Builder(context.applicationContext)
+                    .apply {
+                        sharedOkHttpClient?.let { okHttpClient(it) }
+                    }
+                    .crossfade(200)
+                    .bitmapConfig(Bitmap.Config.RGB_565)
+                    .allowHardware(true)
+                    .memoryCachePolicy(CachePolicy.ENABLED)
+                    .diskCachePolicy(CachePolicy.ENABLED)
+                    .memoryCache {
+                        MemoryCache.Builder(context.applicationContext)
+                            .maxSizePercent(memPercent)
+                            .build()
+                    }
+                    .diskCache {
+                        DiskCache.Builder()
+                            .directory(context.applicationContext.cacheDir.resolve("ott_image_cache"))
+                            .maxSizeBytes(diskBytes)
+                            .build()
+                    }
+                    .build()
+                    .also { instance = it }
+            }
+        }
+    }
+
+    fun trimMemory(aggressive: Boolean = false) {
+        val loader = instance ?: return
+        runCatching {
+            if (aggressive) {
+                loader.memoryCache?.clear()
+            } else {
+                val mem = loader.memoryCache ?: return@runCatching
+                if (mem.size > mem.maxSize / 2) {
+                    mem.trimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
                 }
-                .diskCache {
-                    DiskCache.Builder()
-                        .directory(context.applicationContext.cacheDir.resolve("ott_image_cache"))
-                        .maxSizeBytes(250L * 1024L * 1024L)
-                        .build()
-                }
-                .build()
-                .also { instance = it }
+            }
         }
     }
 

@@ -620,6 +620,7 @@ private fun DashboardLauncherTileSlot(
                     }
                     KeyEvent.KEYCODE_BACK,
                     KeyEvent.KEYCODE_ESCAPE,
+                    KeyEvent.KEYCODE_BUTTON_B,
                         -> {
                         onRequestExit()
                         true

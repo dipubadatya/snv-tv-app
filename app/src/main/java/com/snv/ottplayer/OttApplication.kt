@@ -123,10 +123,12 @@ class OttApplication : Application() {
         when {
             level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> {
                 ChannelLogoCache.trim(aggressive = true)
+                com.snv.ottplayer.ott.ui.OttCoilImageLoader.trimMemory(aggressive = true)
             }
             level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE ||
                 level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
                 ChannelLogoCache.trim(aggressive = false)
+                com.snv.ottplayer.ott.ui.OttCoilImageLoader.trimMemory(aggressive = level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
             }
         }
     }
@@ -134,5 +136,6 @@ class OttApplication : Application() {
     override fun onLowMemory() {
         super.onLowMemory()
         ChannelLogoCache.trim(aggressive = true)
+        com.snv.ottplayer.ott.ui.OttCoilImageLoader.trimMemory(aggressive = true)
     }
 }

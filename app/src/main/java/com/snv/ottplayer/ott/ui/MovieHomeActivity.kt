@@ -3,6 +3,7 @@ package com.snv.ottplayer.ott.ui
 import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -144,7 +145,9 @@ import com.snv.ottplayer.ott.model.MediaType
 import com.snv.ottplayer.ott.model.UnifiedMedia
 import com.snv.ottplayer.ott.model.UserWatchlist
 import com.snv.ottplayer.ott.model.VodWatchProgressItem
+import com.snv.ottplayer.presentation.theme.ScreenOrientationHelper
 import com.snv.ottplayer.presentation.theme.SnvOttTheme
+import com.snv.ottplayer.presentation.theme.TvRemoteFeedback
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 
@@ -155,6 +158,7 @@ class MovieHomeActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        ScreenOrientationHelper.applyBrowseOrientation(this, viewModel.isTvDevice)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -287,6 +291,7 @@ class MovieHomeActivity : ComponentActivity() {
             openDetail(media)
             return
         }
+        OttCoilImageLoader.trimMemory(aggressive = false)
         val subtitle = if (media.type == MediaType.LIVE_TV) {
             media.channelGroup.ifBlank { "Live TV" }
         } else {
@@ -306,6 +311,7 @@ class MovieHomeActivity : ComponentActivity() {
         forceFromBeginning: Boolean = false,
         openSourcesSheet: Boolean = false,
     ) {
+        OttCoilImageLoader.trimMemory(aggressive = false)
         val intent = Intent(this, MoviePlayerActivity::class.java).apply {
             putExtra(MoviePlayerActivity.EXTRA_MEDIA_ID, item.mediaId)
             putExtra(MoviePlayerActivity.EXTRA_EPISODE_ID, item.episodeId)
@@ -327,6 +333,15 @@ class MovieHomeActivity : ComponentActivity() {
         }
         startActivity(intent)
         applySmoothOpenTransition()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        TvRemoteFeedback.onActivityDispatchKeyEvent(
+            decorView = window?.decorView,
+            event = event,
+            isTextInputActive = TvRemoteFeedback.isSoftKeyboardLikelyOpen(this),
+        )
+        return super.dispatchKeyEvent(event)
     }
 
     override fun finish() {

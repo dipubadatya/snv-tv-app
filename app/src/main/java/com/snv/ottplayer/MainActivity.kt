@@ -6,6 +6,7 @@ import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -31,6 +32,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import android.content.Intent
 import com.snv.ottplayer.ott.ui.MovieHomeActivity
+import com.snv.ottplayer.ott.ui.OttCoilImageLoader
 import com.snv.ottplayer.ott.ui.applySmoothOpenTransition
 import com.snv.ottplayer.presentation.components.OtaUpdateDialog
 import com.snv.ottplayer.presentation.components.SnvIntroOverlay
@@ -44,7 +46,10 @@ import com.snv.ottplayer.presentation.player.NavTab
 import com.snv.ottplayer.presentation.player.OttPlayerViewModel
 import com.snv.ottplayer.presentation.player.PlayerScreen
 import com.snv.ottplayer.presentation.player.buildSnvQuickCategories
+import com.snv.ottplayer.presentation.theme.ScreenOrientationHelper
 import com.snv.ottplayer.presentation.theme.SnvOttTheme
+import com.snv.ottplayer.presentation.theme.TvRemoteFeedback
+import androidx.compose.runtime.DisposableEffect
 
 class MainActivity : ComponentActivity() {
     private val viewModel: OttPlayerViewModel by viewModels {
@@ -55,6 +60,7 @@ class MainActivity : ComponentActivity() {
     private var isInPipMode by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        ScreenOrientationHelper.applyBrowseOrientation(this, viewModel.deviceProfile.isTv)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -93,6 +99,53 @@ class MainActivity : ComponentActivity() {
 
                 val quickCategories = remember(homeState.availableLanguages, homeState.availableGenres) {
                     buildSnvQuickCategories(homeState.availableLanguages, homeState.availableGenres)
+                }
+                val isTv = viewModel.deviceProfile.isTv
+                val keepScreenAwake = !showIntro && activeChannel != null && (telemetry.isPlaying || telemetry.isBuffering || telemetry.isRetrying)
+                val orientationConfig = LocalConfiguration.current.orientation
+                var suppressAutoLandscapeUntilPortrait by remember { mutableStateOf(false) }
+
+                // Prevent TV/phone screen sleep & screensaver during active Live TV playback; release cleanly when stopped/idle
+                DisposableEffect(keepScreenAwake) {
+                    if (keepScreenAwake) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    onDispose { }
+                }
+
+                // TV stays permanently landscape; Mobile auto-rotates/enters fullscreen seamlessly
+                LaunchedEffect(isTv, homeState.isFullscreenPlayer, isInPipMode) {
+                    if (isTv) {
+                        ScreenOrientationHelper.applyBrowseOrientation(this@MainActivity, isTv = true)
+                    } else if (homeState.isFullscreenPlayer && !isInPipMode) {
+                        suppressAutoLandscapeUntilPortrait = false
+                        ScreenOrientationHelper.applyPlayerOrientation(this@MainActivity, isTv = false, fullscreenLandscape = true)
+                    } else if (!homeState.isFullscreenPlayer) {
+                        if (orientationConfig == Configuration.ORIENTATION_LANDSCAPE) {
+                            suppressAutoLandscapeUntilPortrait = true
+                            ScreenOrientationHelper.lockPortraitForMobileExit(this@MainActivity)
+                        } else {
+                            ScreenOrientationHelper.applyBrowseOrientation(this@MainActivity, isTv = false)
+                        }
+                    }
+                }
+
+                LaunchedEffect(orientationConfig, activeChannel?.id, currentScreen, isTv, isInPipMode, showIntro) {
+                    if (isTv || isInPipMode || showIntro) return@LaunchedEffect
+                    if (orientationConfig == Configuration.ORIENTATION_PORTRAIT) {
+                        suppressAutoLandscapeUntilPortrait = false
+                        ScreenOrientationHelper.applyBrowseOrientation(this@MainActivity, isTv = false)
+                    } else if (
+                        orientationConfig == Configuration.ORIENTATION_LANDSCAPE &&
+                        !homeState.isFullscreenPlayer &&
+                        activeChannel != null &&
+                        currentScreen == AppScreen.HOME_SHELL &&
+                        !suppressAutoLandscapeUntilPortrait
+                    ) {
+                        viewModel.setFullscreenPlayer(true)
+                    }
                 }
 
                 Box(
@@ -149,6 +202,9 @@ class MainActivity : ComponentActivity() {
                                 overlayModalOpen = dashboardSettingsOpen || availableAppUpdate != null,
                                 onNavigateToLiveTv = { viewModel.openLiveTv() },
                                 onNavigateToMovies = {
+                                    // Free Live TV ExoPlayer & MediaCodec hardware decoders cleanly before entering OTT
+                                    viewModel.releaseLivePlayerForNavigationOrBackground()
+                                    OttCoilImageLoader.trimMemory(aggressive = false)
                                     startActivity(Intent(this@MainActivity, MovieHomeActivity::class.java))
                                     applySmoothOpenTransition()
                                 },
@@ -283,6 +339,28 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        TvRemoteFeedback.onActivityDispatchKeyEvent(
+            decorView = window?.decorView,
+            event = event,
+            isTextInputActive = TvRemoteFeedback.isSoftKeyboardLikelyOpen(this),
+        )
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isInPipMode && !isChangingConfigurations) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            viewModel.releaseLivePlayerForNavigationOrBackground()
+        }
+    }
+
+    override fun onDestroy() {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

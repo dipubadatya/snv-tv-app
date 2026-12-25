@@ -1,56 +1,144 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="320dp"
     android:height="180dp"
     android:viewportWidth="320"
     android:viewportHeight="180">
 
-    <!-- Deep obsidian studio background -->
-    <path
-        android:fillColor="#08080A"
-        android:pathData="M0,0h320v180h-320z" />
+    <!-- Deep Obsidian Studio Canvas -->
+    <path android:pathData="M0,0h320v180h-320z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="320"
+                android:endY="180"
+                android:startX="0"
+                android:startY="0"
+                android:type="linear">
+                <item
+                    android:color="#06070B"
+                    android:offset="0.0" />
+                <item
+                    android:color="#0E111B"
+                    android:offset="0.52" />
+                <item
+                    android:color="#19080D"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
 
-    <!-- Subtle elevated studio frame -->
-    <path
-        android:fillColor="#121216"
-        android:pathData="M14,14h292v152h-292z" />
-    <path
-        android:pathData="M14,14h292v152h-292z"
-        android:strokeWidth="1.5"
-        android:strokeColor="#282830" />
+    <!-- Ambient Crimson Spotlight Halo -->
+    <path android:pathData="M0,0h320v180h-320z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="226"
+                android:centerY="84"
+                android:gradientRadius="165"
+                android:type="radial">
+                <item
+                    android:color="#4DE50914"
+                    android:offset="0.0" />
+                <item
+                    android:color="#1CE50914"
+                    android:offset="0.48" />
+                <item
+                    android:color="#00000000"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
 
-    <!-- Cinema accent underline strip -->
+    <!-- Top Subtle Studio Rim Light -->
     <path
-        android:fillColor="#E50914"
-        android:pathData="M56,126h52v4h-52z" />
+        android:fillColor="#22FFFFFF"
+        android:pathData="M24,14h272v1.2h-272z" />
 
-    <!-- Bold geometric "S" -->
+    <!-- Elevated Glass Cinema Plinth -->
     <path
-        android:fillColor="#FAFAFA"
-        android:pathData="M62,72h26v7h-18v8h16c4,0 6,2 6,6v13c0,4 -2,6 -6,6h-26v-7h18v-8h-16c-4,0 -6,-2 -6,-6v-13c0,-4 2,-6 6,-6z" />
-
-    <!-- Bold geometric "N" -->
+        android:fillColor="#D910131C"
+        android:pathData="M26,22L294,22Q304,22 304,32L304,148Q304,158 294,158L26,158Q16,158 16,148L16,32Q16,22 26,22Z" />
     <path
-        android:fillColor="#FAFAFA"
-        android:pathData="M100,72h8l16,25v-25h8v40h-8l-16,-25v25h-8z" />
+        android:pathData="M26,22L294,22Q304,22 304,32L304,148Q304,158 294,158L26,158Q16,158 16,148L16,32Q16,22 26,22Z"
+        android:strokeWidth="1.2"
+        android:strokeColor="#26FFFFFF" />
 
-    <!-- Bold geometric "V" -->
+    <!-- Geometric "S" -->
     <path
-        android:fillColor="#FAFAFA"
-        android:pathData="M142,72h9l9,28l9,-28h9l-14,40h-8z" />
+        android:fillColor="#F9FAFB"
+        android:pathData="M58,62h27v7.5h-18.5v8.5h16.5c4.5,0 7,2.4 7,6.5v13.5c0,4.2 -2.5,6.5 -7,6.5h-27v-7.5h18.5v-8.5h-16.5c-4.5,0 -7,-2.4 -7,-6.5v-13.5c0,-4.2 2.5,-6.5 7,-6.5z" />
 
-    <!-- Red Cinema Badge for "TV" -->
+    <!-- Geometric "N" -->
     <path
-        android:fillColor="#E50914"
-        android:pathData="M190,72h74v40h-74z" />
+        android:fillColor="#F9FAFB"
+        android:pathData="M99,62h8.5l16,26.5v-26.5h8.5v42.5h-8.5l-16,-26.5v26.5h-8.5z" />
 
-    <!-- "T" inside badge -->
+    <!-- Geometric "V" -->
+    <path
+        android:fillColor="#F9FAFB"
+        android:pathData="M142,62h9.5l9,30l9,-30h9.5l-14,42.5h-9z" />
+
+    <!-- Rounded Crimson Cinema Badge for "TV" -->
+    <path
+        android:pathData="M196,60L258,60Q266,60 266,68L266,98Q266,106 258,106L196,106Q188,106 188,98L188,68Q188,60 196,60Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="266"
+                android:endY="106"
+                android:startX="188"
+                android:startY="60"
+                android:type="linear">
+                <item
+                    android:color="#FF1E29"
+                    android:offset="0.0" />
+                <item
+                    android:color="#D60711"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Badge Top Specular Rim -->
+    <path
+        android:pathData="M196,60.8L258,60.8Q265.2,60.8 265.2,68L265.2,98Q265.2,105.2 258,105.2L196,105.2Q188.8,105.2 188.8,98L188.8,68Q188.8,60.8 196,60.8Z"
+        android:strokeWidth="1"
+        android:strokeColor="#38FFFFFF" />
+
+    <!-- "T" Inside Badge -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M200,80h22v7h-7.5v25h-7v-25h-7.5z" />
+        android:pathData="M199,68h22v7h-7.5v23h-7v-23h-7.5z" />
 
-    <!-- "V" inside badge -->
+    <!-- "V" Inside Badge -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M227,80h7.5l6.5,22l6.5,-22h7.5l-10.5,32h-7z" />
+        android:pathData="M227,68h7.5l6.5,21l6.5,-21h7.5l-10.5,30h-7z" />
+
+    <!-- Studio Accent Progress Bar + Metadata Dots -->
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M56,120h72v3.5h-72z" />
+    <path
+        android:fillColor="#2EFFFFFF"
+        android:pathData="M128,120h138v3.5h-138z" />
+
+    <!-- Subtle Status Pips (Live · Movies · Series) -->
+    <path
+        android:fillColor="#B3FFFFFF"
+        android:pathData="M60,136m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0" />
+    <path
+        android:fillColor="#80FFFFFF"
+        android:pathData="M70,134.5h36v3h-36z" />
+    <path
+        android:fillColor="#E50914"
+        android:pathData="M116,136m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0" />
+    <path
+        android:fillColor="#80FFFFFF"
+        android:pathData="M126,134.5h44v3h-44z" />
+    <path
+        android:fillColor="#B3FFFFFF"
+        android:pathData="M180,136m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0" />
+    <path
+        android:fillColor="#80FFFFFF"
+        android:pathData="M190,134.5h42v3h-42z" />
 </vector>
