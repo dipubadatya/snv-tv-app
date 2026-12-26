@@ -31,7 +31,10 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import android.content.Intent
+import com.snv.ottplayer.data.remote.DashboardCoverUrls
+import com.snv.ottplayer.data.remote.RemotePlaylistConfigLoader
 import com.snv.ottplayer.ott.ui.MovieHomeActivity
+import com.snv.ottplayer.ott.ui.OttHomeTab
 import com.snv.ottplayer.ott.ui.OttCoilImageLoader
 import com.snv.ottplayer.ott.ui.applySmoothOpenTransition
 import com.snv.ottplayer.presentation.components.OtaUpdateDialog
@@ -198,14 +201,48 @@ class MainActivity : ComponentActivity() {
                                 onExitFullscreen = { viewModel.setFullscreenPlayer(false) },
                             )
                         } else if (currentScreen == AppScreen.DASHBOARD) {
+                            val appContainer = (application as OttApplication).container
+                            val remoteCoverUrls = remember(homeState.providers.size) {
+                                RemotePlaylistConfigLoader(
+                                    context = this@MainActivity,
+                                    httpClient = appContainer.baseHttpClient,
+                                ).readCachedConfig()?.dashboardCovers ?: DashboardCoverUrls()
+                            }
                             MainTvDashboardScreen(
                                 overlayModalOpen = dashboardSettingsOpen || availableAppUpdate != null,
+                                coverOverrides = remoteCoverUrls,
+                                loadTrendingHero = {
+                                    val live = appContainer.ottCatalogRepository.tmdbClient.fetchTrendingCatalog(limit = 8)
+                                    live.ifEmpty {
+                                        appContainer.ottCatalogRepository.getCachedCatalog()
+                                            .filter { it.backdrop.isNotBlank() && !it.isAdult }
+                                            .take(8)
+                                    }
+                                },
                                 onNavigateToLiveTv = { viewModel.openLiveTv() },
                                 onNavigateToMovies = {
                                     // Free Live TV ExoPlayer & MediaCodec hardware decoders cleanly before entering OTT
                                     viewModel.releaseLivePlayerForNavigationOrBackground()
                                     OttCoilImageLoader.trimMemory(aggressive = false)
                                     startActivity(Intent(this@MainActivity, MovieHomeActivity::class.java))
+                                    applySmoothOpenTransition()
+                                },
+                                onNavigateToAnime = {
+                                    viewModel.releaseLivePlayerForNavigationOrBackground()
+                                    OttCoilImageLoader.trimMemory(aggressive = false)
+                                    startActivity(
+                                        Intent(this@MainActivity, MovieHomeActivity::class.java)
+                                            .putExtra(MovieHomeActivity.EXTRA_INITIAL_TAB, OttHomeTab.ANIME.name),
+                                    )
+                                    applySmoothOpenTransition()
+                                },
+                                onNavigateToKids = {
+                                    viewModel.releaseLivePlayerForNavigationOrBackground()
+                                    OttCoilImageLoader.trimMemory(aggressive = false)
+                                    startActivity(
+                                        Intent(this@MainActivity, MovieHomeActivity::class.java)
+                                            .putExtra(MovieHomeActivity.EXTRA_INITIAL_TAB, OttHomeTab.KIDS.name),
+                                    )
                                     applySmoothOpenTransition()
                                 },
                                 onNavigateToShows = { viewModel.openTvShows() },
