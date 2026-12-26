@@ -139,14 +139,34 @@ class DynamicCatalogService(
         manifestUrl: String,
         enrichItems: (List<UnifiedMedia>) -> List<UnifiedMedia>,
     ): List<DynamicCatalogRow> {
-        val httpUrl = manifestUrl.toHttpUrlOrNull() ?: return emptyList()
-        val manifestBody = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-            executeGetText(httpUrl.toString(), repo.headers)
-        } ?: return emptyList()
+        var resolvedManifestUrl: String? = null
+        var manifestBody: String? = null
+        for (candidate in RemotePlaylistConfigParser.toManifestFetchCandidates(manifestUrl)) {
+            if (candidate.toHttpUrlOrNull() == null) continue
+            val body = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                executeGetText(candidate, repo.headers)
+            }
+            if (!body.isNullOrBlank() && body.trimStart().startsWith("{")) {
+                resolvedManifestUrl = candidate
+                manifestBody = body
+                break
+            }
+        }
+        val bodyText = manifestBody ?: return emptyList()
 
-        val root = runCatching { JSONObject(manifestBody) }.getOrNull() ?: return emptyList()
+        val root = runCatching { JSONObject(bodyText) }.getOrNull() ?: return emptyList()
         val catalogsArr = root.optJSONArray("catalogs") ?: return emptyList()
-        val baseUrl = httpUrl.toString().substringBeforeLast("/manifest.json").trimEnd('/')
+        val (baseUrl, querySuffix) = RemotePlaylistConfigParser.splitStremioBaseAndQuery(
+            resolvedManifestUrl ?: manifestUrl,
+        )
+        val endpointBuilder = com.snv.ottplayer.ott.model.OttStremioEndpointSpec(
+            name = repo.name,
+            baseUrl = baseUrl,
+            priority = repo.priority,
+            headers = repo.headers,
+            category = repo.category,
+            querySuffix = querySuffix,
+        )
 
         val specs = mutableListOf<Triple<String, String, String>>() // (type, id, originalName)
         for (i in 0 until catalogsArr.length()) {
@@ -180,7 +200,7 @@ class DynamicCatalogService(
                 async {
                     val encodedType = OttFeedParser.encodeStremioPathSegment(catType)
                     val encodedId = OttFeedParser.encodeStremioPathSegment(catId)
-                    val catalogUrl = "$baseUrl/catalog/$encodedType/$encodedId.json"
+                    val catalogUrl = endpointBuilder.buildResourceUrl("catalog/$encodedType/$encodedId.json")
                     val body = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
                         executeGetText(catalogUrl, repo.headers)
                     } ?: return@async null
@@ -291,6 +311,14 @@ class DynamicCatalogService(
             }
         }
     }.getOrDefault(emptyList())
+
+    fun invalidateCache() {
+        memoryCache = null
+        runCatching {
+            val file = File(appContext.filesDir, CACHE_FILE_NAME)
+            if (file.exists()) file.delete()
+        }
+    }
 
     private fun readValidCache(manifestUrl: String, nowMs: Long): DynamicCatalogDiskCache? {
         val mem = memoryCache

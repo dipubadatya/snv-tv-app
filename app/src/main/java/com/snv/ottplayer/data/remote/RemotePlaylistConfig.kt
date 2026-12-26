@@ -66,12 +66,32 @@ data class RemoteFeaturesPayload(
 )
 
 @Serializable
+data class RemoteDashboardCoversPayload(
+    val live_tv: String = "",
+    val tv_guide: String = "",
+    val movies: String = "",
+    val anime: String = "",
+    val kids: String = "",
+    val settings: String = "",
+)
+
+data class DashboardCoverUrls(
+    val liveTvUrl: String = "",
+    val tvGuideUrl: String = "",
+    val moviesUrl: String = "",
+    val animeUrl: String = "",
+    val kidsUrl: String = "",
+    val settingsUrl: String = "",
+)
+
+@Serializable
 data class RemotePlaylistConfigPayload(
     val premium_code: String = "",
     val features: RemoteFeaturesPayload? = null,
     val app_update: RemoteAppUpdateEntry? = null,
     val playlists: List<RemotePlaylistEntry> = emptyList(),
     val ott: RemoteOttSectionPayload? = null,
+    val dashboard_covers: RemoteDashboardCoversPayload? = null,
 )
 
 @Serializable
@@ -106,6 +126,7 @@ data class ParsedRemoteConfig(
     val fastCloudResolver: Boolean = true,
     val autoReconnectLiveTv: Boolean = true,
     val configFingerprint: String = "",
+    val dashboardCovers: DashboardCoverUrls = DashboardCoverUrls(),
 )
 
 data class RemoteConfigLoadResult(
@@ -265,6 +286,15 @@ object RemotePlaylistConfigParser {
                     .append(r.type).append(':').append(r.category).append(':')
                     .append(r.priority).append(':').append(r.isPremium).append(';')
             }
+            playlists.forEach { p ->
+                append(p.id).append(':').append(p.url).append(':')
+                    .append(p.order).append(':').append(p.isPremium).append(';')
+            }
+            payload.dashboard_covers?.let { dc ->
+                append(dc.live_tv).append(':').append(dc.tv_guide).append(':')
+                    .append(dc.movies).append(':').append(dc.anime).append(':')
+                    .append(dc.kids).append(':').append(dc.settings).append('|')
+            }
         }
         val configFingerprint = MessageDigest.getInstance("SHA-256")
             .digest(fingerprintInput.toByteArray(Charsets.UTF_8))
@@ -281,6 +311,16 @@ object RemotePlaylistConfigParser {
             fastCloudResolver = fastCloudResolver,
             autoReconnectLiveTv = autoReconnectLiveTv,
             configFingerprint = configFingerprint,
+            dashboardCovers = payload.dashboard_covers?.let { dc ->
+                DashboardCoverUrls(
+                    liveTvUrl = dc.live_tv.trim(),
+                    tvGuideUrl = dc.tv_guide.trim(),
+                    moviesUrl = dc.movies.trim(),
+                    animeUrl = dc.anime.trim(),
+                    kidsUrl = dc.kids.trim(),
+                    settingsUrl = dc.settings.trim(),
+                )
+            } ?: DashboardCoverUrls(),
         )
     }
 
@@ -289,13 +329,63 @@ object RemotePlaylistConfigParser {
 
     fun normalizeOttUrl(rawUrl: String): String {
         val trimmed = rawUrl.trim()
-        return when {
+        val withScheme = when {
             trimmed.startsWith("cloudstreamrepo://", ignoreCase = true) ->
                 "https://" + trimmed.substring("cloudstreamrepo://".length).trimStart('/')
             trimmed.startsWith("stremio://", ignoreCase = true) ->
                 "https://" + trimmed.substring("stremio://".length).trimStart('/')
+            trimmed.startsWith("nuviorepo://", ignoreCase = true) ->
+                "https://" + trimmed.substring("nuviorepo://".length).trimStart('/')
+            trimmed.startsWith("nuvio://", ignoreCase = true) &&
+                !trimmed.startsWith("nuvio://resolve", ignoreCase = true) ->
+                "https://" + trimmed.substring("nuvio://".length).trimStart('/')
             else -> trimmed
         }
+        return rewriteGitHubBlobToRaw(withScheme)
+    }
+
+    fun splitStremioBaseAndQuery(rawUrl: String): Pair<String, String> {
+        val normalized = normalizeOttUrl(rawUrl)
+        val qIdx = normalized.indexOf('?')
+        val pathPart = if (qIdx >= 0) normalized.substring(0, qIdx) else normalized
+        val querySuffix = if (qIdx >= 0) normalized.substring(qIdx) else ""
+        val lower = pathPart.lowercase()
+        val stripped = if (lower.endsWith("/manifest.json")) {
+            pathPart.substring(0, pathPart.length - "/manifest.json".length)
+        } else {
+            pathPart
+        }
+        return stripped.trimEnd('/') to querySuffix
+    }
+
+    fun toManifestFetchCandidates(rawUrl: String): List<String> {
+        val normalized = normalizeOttUrl(rawUrl)
+        val qIdx = normalized.indexOf('?')
+        val pathPart = if (qIdx >= 0) normalized.substring(0, qIdx) else normalized
+        val querySuffix = if (qIdx >= 0) normalized.substring(qIdx) else ""
+        val lower = pathPart.lowercase()
+        if (lower.endsWith("/manifest.json") ||
+            lower.endsWith(".json") ||
+            lower.endsWith(".js") ||
+            lower.endsWith(".m3u") ||
+            lower.endsWith(".m3u8")
+        ) {
+            return listOf(normalized)
+        }
+        val manifestCandidate = "${pathPart.trimEnd('/')}/manifest.json$querySuffix"
+        return listOf(normalized, manifestCandidate).distinct()
+    }
+
+    private fun rewriteGitHubBlobToRaw(url: String): String {
+        val blobRegex = Regex(
+            "^https?://(?:www\\.)?github\\.com/([^/]+)/([^/]+)/(?:blob|raw)/(.+)$",
+            RegexOption.IGNORE_CASE,
+        )
+        val match = blobRegex.matchEntire(url.trim()) ?: return url
+        val owner = match.groupValues[1]
+        val repo = match.groupValues[2]
+        val branchAndPath = match.groupValues[3].trimStart('/')
+        return "https://raw.githubusercontent.com/$owner/$repo/$branchAndPath"
     }
 
     fun splitAndNormalizeOttUrls(rawUrls: String): List<String> =

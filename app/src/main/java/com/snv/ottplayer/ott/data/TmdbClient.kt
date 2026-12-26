@@ -36,6 +36,7 @@ object OttCollections {
     const val BOLLYWOOD_HINDI = "bollywood_hindi"
     const val SOUTH_INDIAN = "south_indian"
     const val INDIAN_TV_SHOWS = "indian_tv_shows"
+    const val KDRAMA = "kdrama"
     const val INDIAN_KIDS_CARTOONS = "indian_kids_cartoons"
     const val TOP_DRAMAS = "top_dramas"
     const val ACTION_MOVIES = "action_movies"
@@ -244,6 +245,7 @@ class TmdbClient(
             Triple("$API_BASE/discover/movie?sort_by=popularity.desc&with_original_language=hi&include_adult=false&page=1", "movie", OttCollections.BOLLYWOOD_HINDI),
             Triple("$API_BASE/discover/movie?sort_by=popularity.desc&with_original_language=ta|te|ml|kn&include_adult=false&page=1", "movie", OttCollections.SOUTH_INDIAN),
             Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_origin_country=IN&include_adult=false&page=1", "tv", OttCollections.INDIAN_TV_SHOWS),
+            Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_origin_country=KR&with_original_language=ko&include_adult=false&page=1", "tv", OttCollections.KDRAMA),
         )
         fetchDiscoverBatch(specs, perCallTimeoutMs = 3_500L, perFeedLimit = 18)
     }
@@ -266,6 +268,8 @@ class TmdbClient(
             Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_origin_country=IN&with_genres=35&include_adult=false&page=1", "tv", OttCollections.INDIAN_TV_SHOWS),
             Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_origin_country=IN&with_genres=80|9648&include_adult=false&page=1", "tv", OttCollections.INDIAN_TV_SHOWS),
             Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_genres=16&with_origin_country=IN&include_adult=false&page=1", "tv", OttCollections.INDIAN_KIDS_CARTOONS),
+            Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_origin_country=KR&with_original_language=ko&include_adult=false&page=2", "tv", OttCollections.KDRAMA),
+            Triple("$API_BASE/discover/tv?sort_by=vote_average.desc&vote_count.gte=100&with_origin_country=KR&with_original_language=ko&include_adult=false&page=1", "tv", OttCollections.KDRAMA),
             // Streaming Providers (watch_region=IN)
             Triple("$API_BASE/discover/movie?sort_by=popularity.desc&with_watch_providers=8&watch_region=IN&include_adult=false&page=1", "movie", OttCollections.PROV_NETFLIX),
             Triple("$API_BASE/discover/tv?sort_by=popularity.desc&with_watch_providers=8&watch_region=IN&include_adult=false&page=1", "tv", OttCollections.PROV_NETFLIX),
@@ -440,7 +444,7 @@ class TmdbClient(
         fun mapGenreId(kind: String): String {
             val gLower = normGenre.lowercase(Locale.US)
             return when {
-                gLower == "all" || gLower.isBlank() || gLower == "indian tv" -> ""
+                gLower == "all" || gLower.isBlank() || gLower == "indian tv" || gLower == "k-dramas" || gLower == "kdramas" -> ""
                 gLower.contains("action") -> if (kind == "tv") "10759" else "28"
                 gLower.contains("comedy") -> "35"
                 gLower.contains("crime") -> "80"
@@ -454,10 +458,16 @@ class TmdbClient(
             }
         }
 
-        suspend fun queryKind(kind: String, forcedGenres: String? = null, forcedOrigLang: String? = null): Pair<List<UnifiedMedia>, Int> {
+        suspend fun queryKind(
+            kind: String,
+            forcedGenres: String? = null,
+            forcedOrigLang: String? = null,
+            forcedCountry: String? = null,
+        ): Pair<List<UnifiedMedia>, Int> {
+            val effCountry = forcedCountry ?: normCountry
             val sortParams = buildSort(kind)
             val genrePart = forcedGenres ?: mapGenreId(kind)
-            val countryParam = if (normCountry.isNotEmpty()) "&with_origin_country=$normCountry" else ""
+            val countryParam = if (effCountry.isNotEmpty()) "&with_origin_country=$effCountry" else ""
             val genreParam = if (genrePart.isNotEmpty()) "&with_genres=$genrePart" else ""
             val langParam = if (!forcedOrigLang.isNullOrEmpty()) "&with_original_language=$forcedOrigLang" else ""
             val url = "$API_BASE/discover/$kind?$sortParams$countryParam$genreParam$langParam&include_adult=false&language=en-US&page=$page"
@@ -465,7 +475,8 @@ class TmdbClient(
             val totalPages = json.optInt("total_pages", 1).coerceAtLeast(1)
             val arr = json.optJSONArray("results") ?: return emptyList<UnifiedMedia>() to totalPages
             val extraTag = when {
-                normCountry == "IN" && kind == "tv" -> listOf(OttCollections.INDIAN_TV_SHOWS)
+                effCountry == "IN" && kind == "tv" -> listOf(OttCollections.INDIAN_TV_SHOWS)
+                effCountry == "KR" && kind == "tv" -> listOf(OttCollections.KDRAMA)
                 normGenre.equals("Animation", true) && kind == "tv" -> listOf(OttCollections.ANIMATION_SERIES)
                 normGenre.equals("Animation", true) && kind == "movie" -> listOf(OttCollections.ANIMATION_MOVIES)
                 else -> emptyList()
@@ -479,8 +490,8 @@ class TmdbClient(
                         isTrending = page == 1 && normSort == "popular",
                         collectionTags = extraTag,
                     )?.let { item ->
-                        val tagged = if (normCountry.isNotEmpty() && item.originCountry.isBlank()) {
-                            item.copy(originCountry = normCountry)
+                        val tagged = if (effCountry.isNotEmpty() && item.originCountry.isBlank()) {
+                            item.copy(originCountry = effCountry)
                         } else {
                             item
                         }
@@ -494,6 +505,7 @@ class TmdbClient(
         val (items, totalPages) = when (normCat) {
             "movie", "movies" -> queryKind("movie")
             "series" -> queryKind("tv")
+            "kdrama", "k-drama", "kdramas" -> queryKind("tv", forcedOrigLang = "ko", forcedCountry = "KR")
             "anime" -> {
                 val baseGenre = mapGenreId("tv").let { g -> if (g.isNotEmpty()) "16,$g" else "16" }
                 val lang = if (normCountry == "IN") "hi" else if (normCountry.isEmpty() || normCountry == "JP") "ja" else ""

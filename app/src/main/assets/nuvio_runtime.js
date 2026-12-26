@@ -818,10 +818,76 @@
     };
   })();
 
+  var axiosShim = (function () {
+    function buildAxiosUrl(url, params) {
+      if (!params || typeof params !== "object") return String(url || "");
+      var pairs = [];
+      Object.keys(params).forEach(function (k) {
+        if (params[k] !== undefined && params[k] !== null) {
+          pairs.push(encodeURIComponent(k) + "=" + encodeURIComponent(String(params[k])));
+        }
+      });
+      if (!pairs.length) return String(url || "");
+      var sep = String(url).indexOf("?") >= 0 ? "&" : "?";
+      return String(url) + sep + pairs.join("&");
+    }
+    function request(configOrUrl, maybeConfig) {
+      var cfg = (typeof configOrUrl === "string")
+        ? Object.assign({}, maybeConfig || {}, { url: configOrUrl })
+        : Object.assign({}, configOrUrl || {});
+      var fullUrl = buildAxiosUrl(cfg.baseURL ? (cfg.baseURL.replace(/\/+$/, "") + "/" + String(cfg.url || "").replace(/^\/+/, "")) : cfg.url, cfg.params);
+      var method = String(cfg.method || "GET").toUpperCase();
+      var body = cfg.data;
+      var headers = Object.assign({}, cfg.headers || {});
+      if (body && typeof body === "object") {
+        body = JSON.stringify(body);
+        if (!headers["Content-Type"] && !headers["content-type"]) headers["Content-Type"] = "application/json";
+      }
+      return globalScope.fetch(fullUrl, { method: method, headers: headers, body: body }).then(function (res) {
+        return res.text().then(function (raw) {
+          var parsedData = raw;
+          try { parsedData = JSON.parse(raw); } catch (e) {}
+          return { data: parsedData, status: res.status, headers: res.headers || {}, config: cfg };
+        });
+      });
+    }
+    request.get = function (u, c) { return request(Object.assign({}, c || {}, { url: u, method: "GET" })); };
+    request.post = function (u, data, c) { return request(Object.assign({}, c || {}, { url: u, method: "POST", data: data })); };
+    request.head = function (u, c) { return request(Object.assign({}, c || {}, { url: u, method: "HEAD" })); };
+    request.create = function (defaults) {
+      return function (cfg) { return request(Object.assign({}, defaults || {}, cfg || {})); };
+    };
+    request.default = request;
+    return request;
+  })();
+
   globalScope.require = function (moduleName) {
     var name = String(moduleName || "").toLowerCase();
     if (name === "cheerio" || name === "cheerio-without-node-native") return cheerioShim;
     if (name === "crypto-js" || name.indexOf("crypto-js/") === 0) return CryptoJSShim;
+    if (name === "axios") return axiosShim;
+    if (name === "node-fetch" || name === "cross-fetch" || name === "isomorphic-fetch") return globalScope.fetch;
+    if (name === "url") return { URL: globalScope.URL };
+    if (name === "querystring") {
+      return {
+        stringify: function (obj) {
+          return Object.keys(obj || {}).map(function (k) {
+            return encodeURIComponent(k) + "=" + encodeURIComponent(String(obj[k]));
+          }).join("&");
+        },
+        parse: function (qs) {
+          var out = {};
+          String(qs || "").replace(/^\?/, "").split("&").forEach(function (pair) {
+            if (!pair) return;
+            var idx = pair.indexOf("=");
+            var k = idx >= 0 ? decodeURIComponent(pair.slice(0, idx)) : decodeURIComponent(pair);
+            var v = idx >= 0 ? decodeURIComponent(pair.slice(idx + 1).replace(/\+/g, " ")) : "";
+            out[k] = v;
+          });
+          return out;
+        }
+      };
+    }
     return {};
   };
 
@@ -831,23 +897,35 @@
       var mod = { exports: {} };
       var fn = new Function("module", "exports", "require", "global", codeStr);
       fn(mod, mod.exports, globalScope.require, globalScope);
-      var exporter = (mod.exports && typeof mod.exports.getStreams === "function")
-        ? mod.exports
-        : globalScope;
-      if (typeof exporter.getStreams !== "function") {
+      var candidate = mod.exports;
+      var runFn = null;
+      if (candidate && typeof candidate.getStreams === "function") {
+        runFn = function (id, type, s, e) { return candidate.getStreams(id, type, s, e); };
+      } else if (candidate && candidate.default && typeof candidate.default.getStreams === "function") {
+        runFn = function (id, type, s, e) { return candidate.default.getStreams(id, type, s, e); };
+      } else if (typeof candidate === "function") {
+        runFn = candidate;
+      } else if (candidate && typeof candidate.default === "function") {
+        runFn = candidate.default;
+      } else if (typeof globalScope.getStreams === "function") {
+        runFn = globalScope.getStreams;
+      }
+      if (typeof runFn !== "function") {
         throw new Error("Provider does not export getStreams()");
       }
       var sArg = season > 0 ? season : undefined;
       var eArg = episode > 0 ? episode : undefined;
       var timeoutPromise = new Promise(function (_, reject) {
-        setTimeout(function () { reject(new Error("Provider timed out")); }, 7500);
+        setTimeout(function () { reject(new Error("Provider timed out")); }, 8200);
       });
       return Promise.race([
-        Promise.resolve(exporter.getStreams(String(tmdbId || ""), String(mediaType || "movie"), sArg, eArg)),
+        Promise.resolve(runFn(String(tmdbId || ""), String(mediaType || "movie"), sArg, eArg)),
         timeoutPromise
       ]);
     }).then(function (streams) {
-      var safeList = Array.isArray(streams) ? streams : [];
+      var safeList = Array.isArray(streams)
+        ? streams
+        : (streams && Array.isArray(streams.streams) ? streams.streams : []);
       globalScope.__nuvioBridge.onExecResult(execId, JSON.stringify(safeList), null);
     }).catch(function (err) {
       var msg = (err && err.message) ? err.message : String(err || "Unknown JS error");

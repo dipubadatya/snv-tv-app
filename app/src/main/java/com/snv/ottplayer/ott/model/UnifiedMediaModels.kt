@@ -244,7 +244,43 @@ data class OttStremioEndpointSpec(
     val priority: Int,
     val headers: Map<String, String> = emptyMap(),
     val category: String = "",
-)
+    val querySuffix: String = "",
+    val supportedTypes: List<String> = emptyList(),
+    val idPrefixes: List<String> = emptyList(),
+) {
+    fun buildResourceUrl(resourcePath: String): String {
+        val cleanBase = baseUrl.trimEnd('/')
+        val cleanPath = resourcePath.trimStart('/')
+        return if (querySuffix.isBlank()) {
+            "$cleanBase/$cleanPath"
+        } else {
+            val separator = if (cleanPath.contains('?')) "&" else "?"
+            "$cleanBase/$cleanPath$separator${querySuffix.trimStart('?', '&')}"
+        }
+    }
+
+    fun matchesQuery(stremioType: String, lookupId: String): Boolean {
+        val normalizedType = stremioType.trim().lowercase()
+        if (supportedTypes.isNotEmpty()) {
+            val matchedType = supportedTypes.any { t ->
+                val clean = t.trim().lowercase()
+                clean == normalizedType ||
+                    ((clean == "tv" || clean == "anime") && normalizedType == "series") ||
+                    (clean == "series" && (normalizedType == "tv" || normalizedType == "anime"))
+            }
+            if (!matchedType) return false
+        }
+        val cleanId = lookupId.trim()
+        if (idPrefixes.isNotEmpty() && cleanId.isNotEmpty()) {
+            val matchedPrefix = idPrefixes.any { prefix ->
+                val p = prefix.trim()
+                p.isEmpty() || cleanId.startsWith(p, ignoreCase = true)
+            }
+            if (!matchedPrefix) return false
+        }
+        return true
+    }
+}
 
 @Serializable
 data class OttCatalogFetchSpec(
@@ -282,6 +318,7 @@ data class OttDiskCacheSnapshot(
     val items: List<UnifiedMedia>,
     val streamBases: List<OttStremioEndpointSpec> = emptyList(),
     val metaBases: List<OttStremioEndpointSpec> = emptyList(),
+    val subtitleBases: List<OttStremioEndpointSpec> = emptyList(),
     val searchableCatalogs: List<OttCatalogFetchSpec> = emptyList(),
     val paginatableCatalogs: List<OttCatalogFetchSpec> = emptyList(),
     val activeRepos: List<OttRepositorySpec> = emptyList(),

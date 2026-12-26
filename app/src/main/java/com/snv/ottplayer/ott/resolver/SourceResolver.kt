@@ -1,5 +1,6 @@
 package com.snv.ottplayer.ott.resolver
 
+import com.snv.ottplayer.ott.model.ExternalSubtitleSpec
 import com.snv.ottplayer.ott.model.MediaSource
 import com.snv.ottplayer.ott.model.ResolvedMediaStream
 import com.snv.ottplayer.ott.model.StreamFormat
@@ -26,6 +27,7 @@ data class SourceProbeResult(
     val latencyMs: Long,
     val httpCode: Int = 0,
     val expandedStreams: List<ResolvedMediaStream> = emptyList(),
+    val effectiveHeaders: Map<String, String> = emptyMap(),
 )
 
 fun interface SourceProber {
@@ -45,9 +47,52 @@ class SourceResolver(
 ) {
     companion object {
         const val VOD_USER_AGENT = "plaYtv/7.1.3 (Linux; Android 11) ExoPlayerLib/2.18.7"
-        const val DEFAULT_RESOLVE_TIMEOUT_MS = 10_000L
-        const val PER_SOURCE_PROBE_TIMEOUT_MS = 6_500L
-        const val NUVIO_PROBE_TIMEOUT_MS = 9_500L
+        const val CHROME_BROWSER_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        const val DEFAULT_RESOLVE_TIMEOUT_MS = 14_000L
+        const val PER_SOURCE_PROBE_TIMEOUT_MS = 8_000L
+        const val NUVIO_PROBE_TIMEOUT_MS = 13_000L
+
+        fun buildBrowserRetryHeaders(url: String, existingHeaders: Map<String, String> = emptyMap()): Map<String, String> {
+            val out = LinkedHashMap<String, String>()
+            existingHeaders.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank() && !k.equals("User-Agent", ignoreCase = true)) {
+                    out[k] = v
+                }
+            }
+            out["User-Agent"] = CHROME_BROWSER_USER_AGENT
+            val parsedHost = runCatching { java.net.URI(url) }.getOrNull()
+            val scheme = parsedHost?.scheme?.takeIf { it.isNotBlank() } ?: "https"
+            val host = parsedHost?.host?.takeIf { it.isNotBlank() }
+            if (host != null) {
+                val origin = "$scheme://$host/"
+                if (out.keys.none { it.equals("Referer", ignoreCase = true) }) {
+                    out["Referer"] = origin
+                }
+                if (out.keys.none { it.equals("Origin", ignoreCase = true) }) {
+                    out["Origin"] = origin.trimEnd('/')
+                }
+            }
+            return out
+        }
+
+        fun sortRankedStreams(
+            items: Collection<ResolvedMediaStream>,
+            preferredLanguage: String? = null,
+        ): List<ResolvedMediaStream> {
+            val sortLanguage = preferredLanguage?.takeIf { it.isNotBlank() }
+            return items
+                .asSequence()
+                .filter { it.isReachable }
+                .distinctBy { it.resolvedUrl.trim() }
+                .sortedWith(
+                    compareByDescending<ResolvedMediaStream> { it.score + preferredLanguageBonus(it, sortLanguage) }
+                        .thenByDescending { it.qualityScore }
+                        .thenBy { it.source.priority }
+                        .thenBy { it.latencyMs },
+                )
+                .toList()
+        }
 
         fun streamMatchesPreferredLanguage(stream: ResolvedMediaStream, preferredLanguage: String?): Boolean {
             val cleanPref = preferredLanguage?.trim().orEmpty()
@@ -156,18 +201,18 @@ class SourceResolver(
             val lower = rawText.lowercase(Locale.US)
             val found = mutableListOf<String>()
             val checks = listOf(
-                "Hindi" to Regex("""\b(hindi|hin|हिंदी)\b"""),
-                "English" to Regex("""\b(english|eng)\b"""),
-                "Tamil" to Regex("""\b(tamil|tam|தமிழ்)\b"""),
-                "Telugu" to Regex("""\b(telugu|tel|తెలుగు)\b"""),
-                "Malayalam" to Regex("""\b(malayalam|mal)\b"""),
-                "Kannada" to Regex("""\b(kannada|kan)\b"""),
-                "Bengali" to Regex("""\b(bengali|ben|bangla)\b"""),
-                "Punjabi" to Regex("""\b(punjabi|pun)\b"""),
-                "Marathi" to Regex("""\b(marathi|mar)\b"""),
-                "Japanese" to Regex("""\b(japanese|jpn|jap)\b"""),
-                "Korean" to Regex("""\b(korean|kor)\b"""),
-                "Dual Audio" to Regex("""\b(dual[\s._-]?audio|multi[\s._-]?(?:audio)?)\b"""),
+                "Hindi" to Regex("""hindi|hindub|हिंदी|\b(hi|hin|hi-in|hin-in)\b"""),
+                "English" to Regex("""english|\b(en|eng)\b"""),
+                "Tamil" to Regex("""tamil|தமிழ்|\b(tam)\b"""),
+                "Telugu" to Regex("""telugu|తెలుగు|\b(tel)\b"""),
+                "Malayalam" to Regex("""malayalam|\b(mal)\b"""),
+                "Kannada" to Regex("""kannada|\b(kan)\b"""),
+                "Bengali" to Regex("""bengali|bangla|\b(ben)\b"""),
+                "Punjabi" to Regex("""punjabi|\b(pun)\b"""),
+                "Marathi" to Regex("""marathi|\b(mar)\b"""),
+                "Japanese" to Regex("""japanese|\b(jpn|jap)\b"""),
+                "Korean" to Regex("""korean|\b(kor)\b"""),
+                "Dual Audio" to Regex("""dual[\s._-]?audio|multi[\s._-]?(?:audio)?|hin[\s._+/&-]+eng|eng[\s._+/&-]+hin"""),
             )
             checks.forEach { (label, pattern) ->
                 if (pattern.containsMatchIn(lower)) found.add(label)
@@ -367,6 +412,16 @@ class SourceResolver(
         .followSslRedirects(true)
         .build()
 
+    // Ultra-fast non-retrying client for verifying expanded candidate video URLs in parallel
+    private val quickVerifyClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(2_500L, TimeUnit.MILLISECONDS)
+        .readTimeout(3_200L, TimeUnit.MILLISECONDS)
+        .writeTimeout(2_500L, TimeUnit.MILLISECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .retryOnConnectionFailure(false)
+        .build()
+
     data class SourceResolutionReport(
         val playableStreams: List<ResolvedMediaStream>,
         val failureReasons: List<String>,
@@ -380,7 +435,7 @@ class SourceResolver(
      */
     suspend fun resolveProgressive(
         sources: List<MediaSource>,
-        earlyStartGraceMs: Long = 450L,
+        earlyStartGraceMs: Long = 1_150L,
         timeoutMs: Long = DEFAULT_RESOLVE_TIMEOUT_MS,
         preferredLanguage: String? = null,
         onInitialPlayable: suspend (List<ResolvedMediaStream>) -> Unit,
@@ -395,16 +450,8 @@ class SourceResolver(
         val emitMutex = kotlinx.coroutines.sync.Mutex()
         val sortLanguage = preferredLanguage?.takeIf { it.isNotBlank() }
 
-        fun rankSnapshot(items: Collection<ResolvedMediaStream>): List<ResolvedMediaStream> = items
-            .asSequence()
-            .filter { it.isReachable }
-            .distinctBy { it.resolvedUrl.trim() }
-            .sortedWith(
-                compareByDescending<ResolvedMediaStream> { it.score + preferredLanguageBonus(it, sortLanguage) }
-                    .thenBy { it.source.priority }
-                    .thenBy { it.latencyMs },
-            )
-            .toList()
+        fun rankSnapshot(items: Collection<ResolvedMediaStream>): List<ResolvedMediaStream> =
+            sortRankedStreams(items, sortLanguage)
 
         suspend fun publishSnapshot(isFinal: Boolean) {
             val snapshot = rankSnapshot(bag)
@@ -519,14 +566,7 @@ class SourceResolver(
         }
         val resolved = bag.toList()
 
-        val reachable = resolved
-            .filter { it.isReachable }
-            .distinctBy { it.resolvedUrl.trim() }
-            .sortedWith(
-                compareByDescending<ResolvedMediaStream> { it.score }
-                    .thenBy { it.source.priority }
-                    .thenBy { it.latencyMs },
-            )
+        val reachable = sortRankedStreams(resolved)
 
         val failures = resolved
             .filterNot { it.isReachable }
@@ -572,14 +612,22 @@ class SourceResolver(
             val nuvioStreams = withTimeoutOrNull(timeoutMs.coerceAtMost(NUVIO_PROBE_TIMEOUT_MS)) {
                 if (onPartialStreams != null) {
                     nuvioResolver?.resolveNuvioUriProgressive(parsed.cleanUrl) { partial ->
-                        onPartialStreams(partial)
+                        val verifiedPartial = if (customProber == null) verifyCandidateStreamsFast(partial, maxToCheck = 8) else partial
+                        if (verifiedPartial.isNotEmpty()) {
+                            onPartialStreams(verifiedPartial)
+                        }
                     }.orEmpty()
                 } else {
                     nuvioResolver?.resolveNuvioUri(parsed.cleanUrl).orEmpty()
                 }
             }.orEmpty()
-            if (nuvioStreams.isNotEmpty()) {
-                return nuvioStreams
+            val verifiedNuvio = if (customProber == null && nuvioStreams.isNotEmpty()) {
+                verifyCandidateStreamsFast(nuvioStreams, maxToCheck = 12)
+            } else {
+                nuvioStreams
+            }
+            if (verifiedNuvio.isNotEmpty()) {
+                return verifiedNuvio
             }
             return listOf(
                 ResolvedMediaStream(
@@ -592,7 +640,7 @@ class SourceResolver(
                     latencyMs = 0L,
                     score = -500,
                     isReachable = false,
-                    statusNote = "Nuvio plugins returned 0 playable links for this title",
+                    statusNote = "Nuvio plugins returned 0 working playable links for this title",
                 ),
             )
         }
@@ -619,32 +667,42 @@ class SourceResolver(
         )
 
         if (probeResult.expandedStreams.isNotEmpty()) {
-            return probeResult.expandedStreams
+            return if (customProber == null) {
+                verifyCandidateStreamsFast(probeResult.expandedStreams, maxToCheck = 12)
+            } else {
+                probeResult.expandedStreams
+            }
         }
 
         val finalUrl = probeResult.resolvedUrl.ifBlank { parsed.cleanUrl }
+        val resolvedHeaders = probeResult.effectiveHeaders.ifEmpty { effectiveHeaders }
         val format = detectFormat(finalUrl, probeResult.contentType)
         val (qualityLabel, qualityScore) = detectQuality(finalUrl, source.qualityHint)
+        val langs = extractLanguagesFromMeta(source.qualityHint)
+        val isDirect = probeResult.isDirectMedia || source.isDirectCdn || looksLikeDirectMediaUrl(finalUrl)
         val totalScore = scoreStream(
             format = format,
             qualityScore = qualityScore,
-            isDirectCdn = probeResult.isDirectMedia || source.isDirectCdn,
+            isDirectCdn = isDirect,
             isReachable = probeResult.reachable,
             latencyMs = probeResult.latencyMs,
             priority = source.priority,
+            languageBonus = languagePriorityBonus(langs, source.qualityHint),
+            cdnBonus = cdnPriorityBonus(finalUrl, source.providerName, isDirect),
         )
 
         return listOf(
             ResolvedMediaStream(
                 source = source,
                 resolvedUrl = finalUrl,
-                headers = effectiveHeaders,
+                headers = resolvedHeaders,
                 streamFormat = format,
                 qualityScore = qualityScore,
                 qualityLabel = qualityLabel,
                 latencyMs = probeResult.latencyMs,
                 score = totalScore,
                 isReachable = probeResult.reachable,
+                languages = langs,
                 statusNote = buildStatusNote(probeResult, format, qualityLabel),
             ),
         )
@@ -684,6 +742,17 @@ class SourceResolver(
             )
         }
         val firstAttempt = executeSingleProbeAttempt(normalizedInput, headers, source)
+        if (!firstAttempt.reachable && firstAttempt.httpCode in listOf(401, 403, 458)) {
+            val browserHeaders = buildBrowserRetryHeaders(normalizedInput, headers)
+            val browserAttempt = executeSingleProbeAttempt(normalizedInput, browserHeaders, source)
+            if (browserAttempt.reachable) {
+                return if (browserAttempt.effectiveHeaders.isNotEmpty()) {
+                    browserAttempt
+                } else {
+                    browserAttempt.copy(effectiveHeaders = browserHeaders)
+                }
+            }
+        }
         val shouldRetryTransient = !firstAttempt.reachable &&
             (firstAttempt.httpCode == 429 || firstAttempt.httpCode in 500..599)
         if (!shouldRetryTransient) {
@@ -854,6 +923,7 @@ class SourceResolver(
                     isDirectMedia = direct,
                     latencyMs = elapsedMs,
                     httpCode = resp.code,
+                    effectiveHeaders = headers,
                 )
             }
         }.getOrElse {
@@ -867,6 +937,151 @@ class SourceResolver(
                 httpCode = -1,
             )
         }
+    }
+
+    /**
+     * Pre-validates top expanded candidate video URLs in parallel (under ~3.4s bounded timeout)
+     * so dead links (404/410/5xx/unbypassable 403/HTML error pages) are eliminated BEFORE
+     * ExoPlayer ever touches them, preventing endless "Connecting..." loops.
+     */
+    private suspend fun verifyCandidateStreamsFast(
+        candidates: List<ResolvedMediaStream>,
+        maxToCheck: Int = 12,
+    ): List<ResolvedMediaStream> {
+        if (candidates.isEmpty()) return emptyList()
+        val toVerify = candidates.take(maxToCheck)
+        val remainder = candidates.drop(maxToCheck)
+
+        val verifiedResults = withTimeoutOrNull(3_400L) {
+            coroutineScope {
+                toVerify.map { stream ->
+                    async {
+                        verifySingleMediaCandidate(stream)
+                    }
+                }.awaitAll()
+            }
+        }
+        if (verifiedResults == null) {
+            return candidates
+        }
+        val aliveVerified = verifiedResults.filter { it.isReachable }
+        if (aliveVerified.isNotEmpty()) {
+            return (aliveVerified + remainder).distinctBy { it.resolvedUrl.trim() }
+        }
+        // Only fall back to candidates that timed out (httpCode == -1), never confirmed 404/403/5xx/HTML dead links
+        return verifiedResults.filter { it.statusNote != "DEAD_CONFIRMED" }
+    }
+
+    private fun verifySingleMediaCandidate(stream: ResolvedMediaStream): ResolvedMediaStream {
+        val rawUrl = stream.resolvedUrl.trim()
+        if (!rawUrl.startsWith("http://", ignoreCase = true) &&
+            !rawUrl.startsWith("https://", ignoreCase = true)
+        ) {
+            return stream
+        }
+        if (isHtmlLandingPageUrl(rawUrl)) return stream
+
+        fun probeOnce(targetHeaders: Map<String, String>): Pair<Int, ResolvedMediaStream> {
+            val started = System.nanoTime()
+            val req = Request.Builder()
+                .url(rawUrl)
+                .header("Range", "bytes=0-1023")
+                .apply {
+                    targetHeaders.forEach { (k, v) ->
+                        if (k.isNotBlank() && v.isNotBlank()) header(k, v)
+                    }
+                }
+                .get()
+                .build()
+            return runCatching {
+                quickVerifyClient.newCall(req).execute().use { resp ->
+                    val elapsedMs = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L)
+                    val code = resp.code
+                    val finalUrl = resp.request.url.toString()
+                    val ct = resp.header("Content-Type")?.lowercase(Locale.US).orEmpty()
+
+                    if (resp.isSuccessful || code == 206) {
+                        val isTextOrHtml = ct.contains("text/html") ||
+                            ct.contains("application/xhtml") ||
+                            (ct.contains("text/plain") && !looksLikeDirectMediaUrl(finalUrl))
+                        if (isTextOrHtml) {
+                            val snippet = runCatching {
+                                resp.body?.byteStream()?.use { ins ->
+                                    val buf = ByteArray(1024)
+                                    val n = ins.read(buf)
+                                    if (n > 0) String(buf, 0, n, Charsets.UTF_8).lowercase(Locale.US) else ""
+                                }
+                            }.getOrNull().orEmpty()
+                            val isPlaylist = snippet.contains("#extm3u") || snippet.contains("<mpd")
+                            val looksDeadHtml = !isPlaylist && (
+                                snippet.contains("<!doctype html") ||
+                                    snippet.contains("<html") ||
+                                    snippet.contains("not found") ||
+                                    snippet.contains("403 forbidden") ||
+                                    snippet.contains("expired") ||
+                                    snippet.contains("cloudflare")
+                                )
+                            if (looksDeadHtml) {
+                                return@use code to stream.copy(
+                                    isReachable = false,
+                                    score = -800,
+                                    statusNote = "DEAD_CONFIRMED",
+                                )
+                            }
+                        }
+                        val updatedFormat = detectFormat(finalUrl, ct).takeIf { it != StreamFormat.UNKNOWN }
+                            ?: stream.streamFormat
+                        val speedDelta = when {
+                            elapsedMs <= 250L -> 190
+                            elapsedMs <= 700L -> 140
+                            elapsedMs <= 1_600L -> 90
+                            else -> 40
+                        }
+                        return@use code to stream.copy(
+                            resolvedUrl = finalUrl,
+                            headers = targetHeaders,
+                            streamFormat = updatedFormat,
+                            latencyMs = elapsedMs,
+                            score = stream.score + speedDelta,
+                            isReachable = true,
+                        )
+                    }
+
+                    if ((code == 405 || code == 416) && looksLikeDirectMediaUrl(finalUrl)) {
+                        return@use code to stream.copy(
+                            resolvedUrl = finalUrl,
+                            headers = targetHeaders,
+                            latencyMs = elapsedMs,
+                            score = stream.score + 80,
+                            isReachable = true,
+                        )
+                    }
+
+                    code to stream.copy(
+                        isReachable = false,
+                        score = -700,
+                        statusNote = "DEAD_CONFIRMED",
+                    )
+                }
+            }.getOrElse {
+                // Network timeout / transient handshake: mark soft-unreachable (-1) without confirming dead
+                -1 to stream.copy(
+                    isReachable = false,
+                    latencyMs = 3_200L,
+                    score = stream.score - 220,
+                )
+            }
+        }
+
+        val (firstCode, firstOutcome) = probeOnce(stream.headers)
+        if (firstOutcome.isReachable) return firstOutcome
+        if (firstCode in listOf(401, 403, 458)) {
+            val browserHeaders = buildBrowserRetryHeaders(rawUrl, stream.headers)
+            val (_, retryOutcome) = probeOnce(browserHeaders)
+            if (retryOutcome.isReachable) return retryOutcome
+            return retryOutcome.copy(isReachable = false, statusNote = "DEAD_CONFIRMED")
+        }
+        return firstOutcome
     }
 
     internal fun extractCandidateStreamsFromPayload(
@@ -901,7 +1116,7 @@ class SourceResolver(
         return collected
             .distinctBy { it.resolvedUrl }
             .sortedByDescending { it.score }
-            .take(16)
+            .take(24)
     }
 
     private fun collectInlineTextAndHtmlStreams(
@@ -1120,6 +1335,52 @@ class SourceResolver(
         val cleanDesc = (hintsFilename.ifBlank { titleField.ifBlank { descField } })
             .replace('\n', ' ')
             .trim()
+        val externalSubtitles = mutableListOf<ExternalSubtitleSpec>()
+        obj.optJSONArray("subtitles")?.let { subsArr ->
+            for (i in 0 until subsArr.length()) {
+                val subObj = subsArr.optJSONObject(i) ?: continue
+                val subUrl = listOf("url", "uri")
+                    .firstNotNullOfOrNull { k -> subObj.optString(k, "").trim().takeIf { it.isNotBlank() } }
+                    .orEmpty()
+                if (!subUrl.startsWith("http://", ignoreCase = true) &&
+                    !subUrl.startsWith("https://", ignoreCase = true)
+                ) {
+                    continue
+                }
+                val rawLang = listOf("lang", "language", "iso639")
+                    .firstNotNullOfOrNull { k -> subObj.optString(k, "").trim().takeIf { it.isNotBlank() } }
+                    .orEmpty()
+                val normalizedLang = when (rawLang.lowercase(Locale.US)) {
+                    "hin", "hi", "hindi" -> "hi"
+                    "eng", "en", "english" -> "en"
+                    else -> rawLang.lowercase(Locale.US).ifBlank { "en" }
+                }
+                val subName = listOf("label", "name", "title")
+                    .firstNotNullOfOrNull { k -> subObj.optString(k, "").trim().takeIf { it.isNotBlank() } }
+                    ?: when (normalizedLang) {
+                        "hi" -> "Hindi"
+                        "en" -> "English"
+                        else -> rawLang.uppercase(Locale.US).ifBlank { "Subtitle" }
+                    }
+                val subHeaders = LinkedHashMap<String, String>()
+                subObj.optJSONObject("headers")?.let { sh ->
+                    val sk = sh.keys()
+                    while (sk.hasNext()) {
+                        val k = sk.next()
+                        val v = sh.optString(k, "").trim()
+                        if (k.isNotBlank() && v.isNotBlank()) subHeaders[k] = v
+                    }
+                }
+                externalSubtitles.add(
+                    ExternalSubtitleSpec(
+                        url = subUrl,
+                        language = normalizedLang,
+                        name = subName,
+                        headers = subHeaders,
+                    ),
+                )
+            }
+        }
         val isDirectHost = looksLikeDirectCdnHost(normalizedUrl) || looksLikeDirectMediaUrl(normalizedUrl)
         val isRemux = combinedMeta.contains("remux")
         val derivedSource = baseSource.copy(
@@ -1136,6 +1397,7 @@ class SourceResolver(
                 videoSizeBytes = videoSizeBytes,
                 isRemux = isRemux,
                 description = cleanDesc,
+                subtitles = externalSubtitles,
             ),
         )
     }
@@ -1283,6 +1545,7 @@ class SourceResolver(
         videoSizeBytes: Long = 0L,
         isRemux: Boolean = false,
         description: String = "",
+        subtitles: List<ExternalSubtitleSpec> = emptyList(),
     ): ResolvedMediaStream {
         val parsed = StreamHeaderParser.parse(resolvedUrl, headers)
         val clean = parsed.cleanUrl.ifBlank { resolvedUrl }
@@ -1333,6 +1596,7 @@ class SourceResolver(
             description = description,
             languages = langs,
             codecTags = codecs,
+            subtitles = subtitles,
         )
     }
 

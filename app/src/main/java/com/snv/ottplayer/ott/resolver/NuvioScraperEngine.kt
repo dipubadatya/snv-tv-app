@@ -61,8 +61,8 @@ class NuvioScraperEngine(
     companion object {
         private const val NUVIO_CACHE_DIR = "nuvio_js_cache"
         private const val SCRIPT_CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
-        private const val PER_PROVIDER_TIMEOUT_MS = 6_500L
-        private const val BATCH_RACE_TIMEOUT_MS = 9_500L
+        private const val PER_PROVIDER_TIMEOUT_MS = 8_500L
+        private const val BATCH_RACE_TIMEOUT_MS = 12_500L
         private const val MAX_CONCURRENT_SCRAPERS = 12
 
         // Providers requiring raw BitTorrent or Node core net/http2 modules are skipped cleanly
@@ -106,6 +106,236 @@ class NuvioScraperEngine(
             "animekai",
             "reanime",
         )
+
+        internal fun selectScrapersForQuery(
+            scrapers: List<NuvioScraperSpec>,
+            nuvioType: String,
+            isAnime: Boolean,
+        ): List<NuvioScraperSpec> {
+            val baseEligible = scrapers.filter { spec ->
+                val cleanId = spec.id.lowercase(Locale.US)
+                cleanId !in SKIPPED_PROVIDER_IDS &&
+                    (spec.supportedTypes.isEmpty() || spec.supportedTypes.any { t ->
+                        t.equals(nuvioType, ignoreCase = true) ||
+                            ((t.equals("series", true) || t.equals("tv", true) || t.equals("anime", true)) &&
+                                (nuvioType.equals("tv", true) || nuvioType.equals("series", true)))
+                    })
+            }
+            val filtered = if (!isAnime) {
+                val nonAnime = baseEligible.filterNot { spec ->
+                    val cat = spec.sourceRepoCategory.lowercase(Locale.US)
+                    val cleanId = spec.id.lowercase(Locale.US)
+                    cat.contains("anime") || cat.contains("cartoon") || cleanId in ANIME_ONLY_PROVIDER_IDS
+                }
+                nonAnime.ifEmpty { baseEligible }
+            } else {
+                baseEligible
+            }
+            val orderList = if (isAnime) PRIORITY_ORDER_ANIME else PRIORITY_ORDER_VOD
+            return filtered
+                .sortedWith(
+                    compareBy<NuvioScraperSpec> { spec ->
+                        val cat = spec.sourceRepoCategory.lowercase(Locale.US)
+                        val cleanId = spec.id.lowercase(Locale.US)
+                        if (isAnime) {
+                            when {
+                                cat.contains("anime") || cat.contains("cartoon") || cat.contains("kids") || cleanId in ANIME_ONLY_PROVIDER_IDS -> 0
+                                else -> 1
+                            }
+                        } else {
+                            when {
+                                cat.contains("vip") || cat.contains("bollywood") || cat.contains("hindi") || cat.contains("serial") -> 0
+                                else -> 1
+                            }
+                        }
+                    }.thenBy { spec ->
+                        val idx = orderList.indexOfFirst { it.equals(spec.id, ignoreCase = true) }
+                        if (idx >= 0) idx else 1_000
+                    }.thenBy { spec ->
+                        if (spec.formats.any { it.equals("m3u8", ignoreCase = true) }) 0 else 1
+                    }.thenBy { it.priority },
+                )
+                .take(MAX_CONCURRENT_SCRAPERS)
+        }
+
+        internal fun parseNuvioOutput(
+            rawJson: String,
+            scraper: NuvioScraperSpec,
+            latencyMs: Long,
+            expectedSeason: Int = 0,
+            expectedEpisode: Int = 0,
+            expectedYear: Int? = null,
+            isEpisodicQuery: Boolean = expectedSeason > 0 && expectedEpisode > 0,
+        ): List<ResolvedMediaStream> {
+            val trimmed = rawJson.trim()
+            val arr = when {
+                trimmed.startsWith("[") -> runCatching { JSONArray(trimmed) }.getOrNull()
+                trimmed.startsWith("{") -> runCatching {
+                    val root = JSONObject(trimmed)
+                    root.optJSONArray("streams") ?: root.optJSONArray("sources")
+                }.getOrNull()
+                else -> null
+            } ?: return emptyList()
+            val out = mutableListOf<ResolvedMediaStream>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.has("infoHash")) continue
+                val rawUrl = listOf("url", "streamUrl", "file", "hls", "directUrl", "link")
+                    .firstNotNullOfOrNull { key ->
+                        obj.optString(key, "").trim().takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                    }
+                    .orEmpty()
+                if (rawUrl.isBlank() || SourceResolver.isP2pOrBlockedUrl(rawUrl)) continue
+                val lowerUrl = rawUrl.lowercase(Locale.US)
+                if (!lowerUrl.startsWith("http://") &&
+                    !lowerUrl.startsWith("https://") &&
+                    !lowerUrl.startsWith("rtsp://")
+                ) {
+                    continue
+                }
+                if (lowerUrl.endsWith(".zip") || lowerUrl.endsWith(".rar") || lowerUrl.endsWith(".7z") || lowerUrl.endsWith(".torrent")) continue
+
+                val parsedUrl = StreamHeaderParser.parse(rawUrl, emptyMap())
+                val cleanUrl = parsedUrl.cleanUrl.ifBlank { rawUrl }
+                val headers = LinkedHashMap<String, String>(parsedUrl.headers)
+                obj.optJSONObject("behaviorHints")
+                    ?.optJSONObject("proxyHeaders")
+                    ?.optJSONObject("request")
+                    ?.let { reqHeaders ->
+                        val keys = reqHeaders.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val v = reqHeaders.optString(k, "").trim()
+                            if (k.isNotBlank() && v.isNotBlank()) headers[k] = v
+                        }
+                    }
+                obj.optJSONObject("headers")?.let { hdr ->
+                    val keys = hdr.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = hdr.optString(k, "").trim()
+                        if (k.isNotBlank() && v.isNotBlank()) headers[k] = v
+                    }
+                }
+                if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+                    headers["User-Agent"] = SourceResolver.VOD_USER_AGENT
+                }
+
+                val streamName = obj.optString("name", "").trim()
+                val titleMeta = obj.optString("title", "").trim()
+                val descMeta = obj.optString("description", "").trim()
+                val qualityRaw = obj.optString("quality", "").trim()
+                val rawSizeField = obj.optString("size", "").trim()
+                val combinedHint = "$streamName $titleMeta $descMeta $qualityRaw $rawSizeField".trim()
+                if (SourceResolver.isStreamMismatchForExpected(
+                        labelText = "$streamName $titleMeta $descMeta",
+                        rawUrl = cleanUrl,
+                        expectedSeason = expectedSeason,
+                        expectedEpisode = expectedEpisode,
+                        expectedYear = expectedYear,
+                        isEpisodic = isEpisodicQuery,
+                    )
+                ) {
+                    continue
+                }
+
+                val langs = SourceResolver.extractLanguagesFromMeta(combinedHint)
+                val format = SourceResolver.detectFormat("$cleanUrl $combinedHint", null)
+                val (qualityLabel, qualityScore) = SourceResolver.detectQuality(cleanUrl, combinedHint)
+                val isRemux = combinedHint.lowercase(Locale.US).contains("remux")
+                val score = SourceResolver.scoreStream(
+                    format = format,
+                    qualityScore = qualityScore,
+                    isDirectCdn = true,
+                    isReachable = true,
+                    latencyMs = latencyMs,
+                    priority = scraper.priority,
+                    isRemux = isRemux,
+                    languageBonus = SourceResolver.languagePriorityBonus(langs, combinedHint),
+                    cdnBonus = SourceResolver.cdnPriorityBonus(cleanUrl, scraper.name, true),
+                )
+
+                val subtitles = mutableListOf<ExternalSubtitleSpec>()
+                obj.optJSONArray("subtitles")?.let { subsArr ->
+                    for (s in 0 until subsArr.length()) {
+                        val subObj = subsArr.optJSONObject(s) ?: continue
+                        val subUrl = subObj.optString("url", "").trim()
+                        if (!subUrl.startsWith("http", ignoreCase = true)) continue
+                        val subHeaders = LinkedHashMap<String, String>()
+                        subObj.optJSONObject("headers")?.let { sh ->
+                            val sk = sh.keys()
+                            while (sk.hasNext()) {
+                                val k = sk.next()
+                                val v = sh.optString(k, "").trim()
+                                if (k.isNotBlank() && v.isNotBlank()) subHeaders[k] = v
+                            }
+                        }
+                        subtitles.add(
+                            ExternalSubtitleSpec(
+                                url = subUrl,
+                                language = subObj.optString("language", "en").ifBlank { "en" },
+                                name = subObj.optString("name", "").ifBlank {
+                                    subObj.optString("language", "Subtitle").uppercase(Locale.US)
+                                },
+                                headers = subHeaders,
+                            ),
+                        )
+                    }
+                }
+
+                val primaryLabel = streamName.ifBlank { titleMeta }
+                val displayProvider = buildString {
+                    append(scraper.name)
+                    if (primaryLabel.isNotBlank() && !primaryLabel.equals(scraper.name, ignoreCase = true)) {
+                        append(" · ")
+                        append(primaryLabel)
+                    }
+                }
+
+                val sizeBadge = rawSizeField.ifBlank { SourceResolver.extractSizeLabelFromMeta(combinedHint) }
+                val codecs = SourceResolver.extractCodecTagsFromMeta(combinedHint, format)
+                val fullDescription = (descMeta.ifBlank { titleMeta })
+                    .replace('\n', ' ')
+                    .trim()
+                    .takeIf { !it.equals(primaryLabel, ignoreCase = true) }
+                    .orEmpty()
+
+                val note = buildList {
+                    add(qualityLabel)
+                    if (sizeBadge.isNotBlank()) add(sizeBadge)
+                    if (langs.isNotEmpty()) add(langs.first())
+                    add("${latencyMs}ms")
+                }.joinToString(" · ")
+
+                out.add(
+                    ResolvedMediaStream(
+                        source = MediaSource(
+                            providerName = displayProvider,
+                            playUrl = cleanUrl,
+                            priority = scraper.priority,
+                            headers = headers,
+                            qualityHint = combinedHint,
+                            isDirectCdn = true,
+                        ),
+                        resolvedUrl = cleanUrl,
+                        headers = headers,
+                        streamFormat = format,
+                        qualityScore = qualityScore,
+                        qualityLabel = qualityLabel,
+                        latencyMs = latencyMs,
+                        score = score,
+                        isReachable = true,
+                        statusNote = note,
+                        sizeLabel = sizeBadge,
+                        description = fullDescription,
+                        languages = langs,
+                        codecTags = codecs,
+                        subtitles = subtitles,
+                    ),
+                )
+            }
+            return out
+        }
     }
 
     private val appContext = context.applicationContext
@@ -123,9 +353,9 @@ class NuvioScraperEngine(
     private var runtimeLoaded: Boolean = false
 
     private val bridgeHttpClient: OkHttpClient = baseHttpClient.newBuilder()
-        .connectTimeout(4_500L, TimeUnit.MILLISECONDS)
-        .readTimeout(6_500L, TimeUnit.MILLISECONDS)
-        .writeTimeout(4_500L, TimeUnit.MILLISECONDS)
+        .connectTimeout(5_500L, TimeUnit.MILLISECONDS)
+        .readTimeout(9_000L, TimeUnit.MILLISECONDS)
+        .writeTimeout(5_000L, TimeUnit.MILLISECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -137,17 +367,25 @@ class NuvioScraperEngine(
      * so the very first Play click resolves instantaneously instead of failing a cold boot timeout.
      */
     fun warmUpInBackground() {
+        if (runtimeLoaded && memoryScriptCache.isNotEmpty()) return
         if (!warmUpStarted.compareAndSet(false, true)) return
         engineScope.launch {
-            val runtimeJob = async { runCatching { ensureRuntimeReady() } }
-            val topVod = selectScrapersForQuery(scraperSupplier(), "movie", isAnime = false)
-            val topAnime = selectScrapersForQuery(scraperSupplier(), "tv", isAnime = true)
-            (topVod + topAnime)
-                .distinctBy { it.id }
-                .take(14)
-                .map { spec -> async { runCatching { loadScraperScript(spec) } } }
-                .awaitAll()
-            runtimeJob.await()
+            try {
+                val runtimeJob = async { runCatching { ensureRuntimeReady() }.getOrDefault(false) }
+                val topVod = selectScrapersForQuery(scraperSupplier(), "movie", isAnime = false)
+                val topAnime = selectScrapersForQuery(scraperSupplier(), "tv", isAnime = true)
+                (topVod + topAnime)
+                    .distinctBy { it.id }
+                    .take(14)
+                    .map { spec -> async { runCatching { loadScraperScript(spec) } } }
+                    .awaitAll()
+                val ok = runtimeJob.await()
+                if (!ok) {
+                    warmUpStarted.set(false)
+                }
+            } catch (_: Throwable) {
+                warmUpStarted.set(false)
+            }
         }
     }
 
@@ -197,7 +435,7 @@ class NuvioScraperEngine(
             withTimeoutOrNull(BATCH_RACE_TIMEOUT_MS) {
                 selected.map { scraper ->
                     async(Dispatchers.IO) {
-                        val scriptText = withTimeoutOrNull(3_000L) { loadScraperScript(scraper) } ?: return@async
+                        val scriptText = withTimeoutOrNull(5_000L) { loadScraperScript(scraper) } ?: return@async
                         if (!runtimeReadyDeferred.await()) return@async
                         val started = System.nanoTime()
                         val rawJson = withTimeoutOrNull(PER_PROVIDER_TIMEOUT_MS) {
@@ -242,211 +480,6 @@ class NuvioScraperEngine(
             .distinctBy { it.resolvedUrl.trim() }
             .sortedByDescending { it.score }
             .take(24)
-    }
-
-    internal fun selectScrapersForQuery(
-        scrapers: List<NuvioScraperSpec>,
-        nuvioType: String,
-        isAnime: Boolean,
-    ): List<NuvioScraperSpec> {
-        val baseEligible = scrapers.filter { spec ->
-            val cleanId = spec.id.lowercase(Locale.US)
-            cleanId !in SKIPPED_PROVIDER_IDS &&
-                (spec.supportedTypes.isEmpty() || spec.supportedTypes.any { it.equals(nuvioType, ignoreCase = true) })
-        }
-        val filtered = if (!isAnime) {
-            val nonAnime = baseEligible.filterNot { spec ->
-                val cat = spec.sourceRepoCategory.lowercase(Locale.US)
-                val cleanId = spec.id.lowercase(Locale.US)
-                cat.contains("anime") || cat.contains("cartoon") || cleanId in ANIME_ONLY_PROVIDER_IDS
-            }
-            nonAnime.ifEmpty { baseEligible }
-        } else {
-            baseEligible
-        }
-        val orderList = if (isAnime) PRIORITY_ORDER_ANIME else PRIORITY_ORDER_VOD
-        return filtered
-            .sortedWith(
-                compareBy<NuvioScraperSpec> { spec ->
-                    val cat = spec.sourceRepoCategory.lowercase(Locale.US)
-                    val cleanId = spec.id.lowercase(Locale.US)
-                    if (isAnime) {
-                        when {
-                            cat.contains("anime") || cat.contains("cartoon") || cat.contains("kids") || cleanId in ANIME_ONLY_PROVIDER_IDS -> 0
-                            else -> 1
-                        }
-                    } else {
-                        when {
-                            cat.contains("vip") || cat.contains("bollywood") || cat.contains("hindi") || cat.contains("serial") -> 0
-                            else -> 1
-                        }
-                    }
-                }.thenBy { spec ->
-                    val idx = orderList.indexOfFirst { it.equals(spec.id, ignoreCase = true) }
-                    if (idx >= 0) idx else 1_000
-                }.thenBy { spec ->
-                    if (spec.formats.any { it.equals("m3u8", ignoreCase = true) }) 0 else 1
-                }.thenBy { it.priority },
-            )
-            .take(MAX_CONCURRENT_SCRAPERS)
-    }
-
-    internal fun parseNuvioOutput(
-        rawJson: String,
-        scraper: NuvioScraperSpec,
-        latencyMs: Long,
-        expectedSeason: Int = 0,
-        expectedEpisode: Int = 0,
-        expectedYear: Int? = null,
-        isEpisodicQuery: Boolean = expectedSeason > 0 && expectedEpisode > 0,
-    ): List<ResolvedMediaStream> {
-        val trimmed = rawJson.trim()
-        if (!trimmed.startsWith("[")) return emptyList()
-        val arr = runCatching { JSONArray(trimmed) }.getOrNull() ?: return emptyList()
-        val out = mutableListOf<ResolvedMediaStream>()
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            if (obj.has("infoHash")) continue
-            val rawUrl = obj.optString("url", "").trim()
-            if (rawUrl.isBlank() || SourceResolver.isP2pOrBlockedUrl(rawUrl)) continue
-            val lowerUrl = rawUrl.lowercase(Locale.US)
-            if (!lowerUrl.startsWith("http://") &&
-                !lowerUrl.startsWith("https://") &&
-                !lowerUrl.startsWith("rtsp://")
-            ) {
-                continue
-            }
-            if (lowerUrl.endsWith(".zip") || lowerUrl.endsWith(".rar") || lowerUrl.endsWith(".7z") || lowerUrl.endsWith(".torrent")) continue
-
-            val parsedUrl = StreamHeaderParser.parse(rawUrl, emptyMap())
-            val cleanUrl = parsedUrl.cleanUrl.ifBlank { rawUrl }
-            val headers = LinkedHashMap<String, String>(parsedUrl.headers)
-            obj.optJSONObject("headers")?.let { hdr ->
-                val keys = hdr.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    val v = hdr.optString(k, "").trim()
-                    if (k.isNotBlank() && v.isNotBlank()) headers[k] = v
-                }
-            }
-            if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
-                headers["User-Agent"] = SourceResolver.VOD_USER_AGENT
-            }
-
-            val streamName = obj.optString("name", "").trim()
-            val titleMeta = obj.optString("title", "").trim()
-            val descMeta = obj.optString("description", "").trim()
-            val qualityRaw = obj.optString("quality", "").trim()
-            val rawSizeField = obj.optString("size", "").trim()
-            val combinedHint = "$streamName $titleMeta $descMeta $qualityRaw $rawSizeField".trim()
-            if (SourceResolver.isStreamMismatchForExpected(
-                    labelText = "$streamName $titleMeta $descMeta",
-                    rawUrl = cleanUrl,
-                    expectedSeason = expectedSeason,
-                    expectedEpisode = expectedEpisode,
-                    expectedYear = expectedYear,
-                    isEpisodic = isEpisodicQuery,
-                )
-            ) {
-                continue
-            }
-
-            val langs = SourceResolver.extractLanguagesFromMeta(combinedHint)
-            val format = SourceResolver.detectFormat("$cleanUrl $combinedHint", null)
-            val (qualityLabel, qualityScore) = SourceResolver.detectQuality(cleanUrl, combinedHint)
-            val isRemux = combinedHint.lowercase(Locale.US).contains("remux")
-            val score = SourceResolver.scoreStream(
-                format = format,
-                qualityScore = qualityScore,
-                isDirectCdn = true,
-                isReachable = true,
-                latencyMs = latencyMs,
-                priority = scraper.priority,
-                isRemux = isRemux,
-                languageBonus = SourceResolver.languagePriorityBonus(langs, combinedHint),
-                cdnBonus = SourceResolver.cdnPriorityBonus(cleanUrl, scraper.name, true),
-            )
-
-            val subtitles = mutableListOf<ExternalSubtitleSpec>()
-            obj.optJSONArray("subtitles")?.let { subsArr ->
-                for (s in 0 until subsArr.length()) {
-                    val subObj = subsArr.optJSONObject(s) ?: continue
-                    val subUrl = subObj.optString("url", "").trim()
-                    if (!subUrl.startsWith("http", ignoreCase = true)) continue
-                    val subHeaders = LinkedHashMap<String, String>()
-                    subObj.optJSONObject("headers")?.let { sh ->
-                        val sk = sh.keys()
-                        while (sk.hasNext()) {
-                            val k = sk.next()
-                            val v = sh.optString(k, "").trim()
-                            if (k.isNotBlank() && v.isNotBlank()) subHeaders[k] = v
-                        }
-                    }
-                    subtitles.add(
-                        ExternalSubtitleSpec(
-                            url = subUrl,
-                            language = subObj.optString("language", "en").ifBlank { "en" },
-                            name = subObj.optString("name", "").ifBlank {
-                                subObj.optString("language", "Subtitle").uppercase(Locale.US)
-                            },
-                            headers = subHeaders,
-                        ),
-                    )
-                }
-            }
-
-            val primaryLabel = streamName.ifBlank { titleMeta }
-            val displayProvider = buildString {
-                append(scraper.name)
-                if (primaryLabel.isNotBlank() && !primaryLabel.equals(scraper.name, ignoreCase = true)) {
-                    append(" · ")
-                    append(primaryLabel)
-                }
-            }
-
-            val sizeBadge = rawSizeField.ifBlank { SourceResolver.extractSizeLabelFromMeta(combinedHint) }
-            val codecs = SourceResolver.extractCodecTagsFromMeta(combinedHint, format)
-            val fullDescription = (descMeta.ifBlank { titleMeta })
-                .replace('\n', ' ')
-                .trim()
-                .takeIf { !it.equals(primaryLabel, ignoreCase = true) }
-                .orEmpty()
-
-            val note = buildList {
-                add(qualityLabel)
-                if (sizeBadge.isNotBlank()) add(sizeBadge)
-                if (langs.isNotEmpty()) add(langs.first())
-                add("${latencyMs}ms")
-            }.joinToString(" · ")
-
-            out.add(
-                ResolvedMediaStream(
-                    source = MediaSource(
-                        providerName = displayProvider,
-                        playUrl = cleanUrl,
-                        priority = scraper.priority,
-                        headers = headers,
-                        qualityHint = combinedHint,
-                        isDirectCdn = true,
-                    ),
-                    resolvedUrl = cleanUrl,
-                    headers = headers,
-                    streamFormat = format,
-                    qualityScore = qualityScore,
-                    qualityLabel = qualityLabel,
-                    latencyMs = latencyMs,
-                    score = score,
-                    isReachable = true,
-                    statusNote = note,
-                    sizeLabel = sizeBadge,
-                    description = fullDescription,
-                    languages = langs,
-                    codecTags = codecs,
-                    subtitles = subtitles,
-                ),
-            )
-        }
-        return out
     }
 
     private suspend fun resolveTmdbFromImdb(imdbId: String, rawType: String): String? {
@@ -579,15 +612,34 @@ class NuvioScraperEngine(
                         }
                     }
                     created.loadDataWithBaseURL("https://localhost/", "<html><body></body></html>", "text/html", "UTF-8", null)
-                    withTimeoutOrNull(3_000L) { pageReady.await() }
-                    val injected = CompletableDeferred<Unit>()
+                    withTimeoutOrNull(6_000L) { pageReady.await() }
+                    val injected = CompletableDeferred<Boolean>()
                     created.evaluateJavascript(runtimeJs) {
-                        injected.complete(Unit)
+                        created.evaluateJavascript("typeof window.__nuvioRunProvider === 'function'") { probeRes ->
+                            injected.complete(probeRes?.contains("true") == true)
+                        }
                     }
-                    withTimeoutOrNull(2_000L) { injected.await() }
-                    webView = created
-                    runtimeLoaded = true
-                }.isSuccess
+                    var isReady = withTimeoutOrNull(3_000L) { injected.await() } == true
+                    if (!isReady) {
+                        val retryInject = CompletableDeferred<Boolean>()
+                        created.evaluateJavascript(runtimeJs) {
+                            created.evaluateJavascript("typeof window.__nuvioRunProvider === 'function'") { probeRes ->
+                                retryInject.complete(probeRes?.contains("true") == true)
+                            }
+                        }
+                        isReady = withTimeoutOrNull(2_500L) { retryInject.await() } == true
+                    }
+                    if (isReady) {
+                        webView = created
+                        runtimeLoaded = true
+                        true
+                    } else {
+                        runCatching { created.destroy() }
+                        webView = null
+                        runtimeLoaded = false
+                        false
+                    }
+                }.getOrDefault(false)
             }
         }
     }
@@ -645,7 +697,7 @@ class NuvioScraperEngine(
                 }
             }
             if (!hasUa) {
-                reqBuilder.header("User-Agent", SourceResolver.VOD_USER_AGENT)
+                reqBuilder.header("User-Agent", SourceResolver.CHROME_BROWSER_USER_AGENT)
             }
             when (method.uppercase(Locale.US)) {
                 "POST", "PUT", "PATCH" -> {
