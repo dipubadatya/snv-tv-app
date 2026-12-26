@@ -233,7 +233,12 @@ private fun MovieDetailScreenContent(
             .background(OttStudioPalette.Background),
     ) {
         val isWide = isTv || maxWidth >= 680.dp
-        val backdropH = if (isWide) 390.dp else 340.dp
+        val isCompactLandscape = maxWidth > maxHeight && maxHeight < 560.dp
+        val backdropH = when {
+            isCompactLandscape -> (maxHeight * 0.56f).coerceIn(190.dp, 240.dp)
+            isWide -> 370.dp
+            else -> 340.dp
+        }
 
         if (media == null) {
             Box(

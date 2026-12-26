@@ -29,6 +29,7 @@ enum class OttHomeTab(val label: String) {
     HOME("Home"),
     MOVIES("Movies"),
     SERIES("TV Series"),
+    KDRAMA("K-Dramas"),
     ANIME("Anime"),
     KIDS("Kids"),
     LIVE_TV("Live TV"),
@@ -40,6 +41,7 @@ enum class OttHomeCategoryFilter(val label: String, val apiKey: String) {
     ALL("All", "all"),
     MOVIES("Movies", "movie"),
     SERIES("Series", "series"),
+    KDRAMA("K-Dramas", "kdrama"),
     ANIME("Anime", "anime"),
     KIDS("Kids", "kids"),
 }
@@ -96,6 +98,22 @@ data class ProviderBrowseState(
     val isLoadingMore: Boolean = false,
 )
 
+data class SectionBrowseState(
+    val rowKey: String,
+    val title: String,
+    val items: List<UnifiedMedia> = emptyList(),
+    val discoverCategory: String? = null,
+    val discoverCountry: String = "ALL",
+    val discoverGenre: String = "All",
+    val discoverSort: String = "popular",
+    val loadMoreTypes: Set<MediaType>? = null,
+    val currentPage: Int = 1,
+    val totalPages: Int = 10,
+    val isLoading: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val canLoadMore: Boolean = true,
+)
+
 data class MovieHomeUiState(
     val isLoading: Boolean = true,
     val isRefreshing: Boolean = false,
@@ -122,6 +140,7 @@ data class MovieHomeUiState(
     val featuredMoviesRow: List<UnifiedMedia> = emptyList(),
     val featuredSeriesRow: List<UnifiedMedia> = emptyList(),
     val indianTvRow: List<UnifiedMedia> = emptyList(),
+    val kdramasRow: List<UnifiedMedia> = emptyList(),
     val popularMoviesRow: List<UnifiedMedia> = emptyList(),
     val popularSeriesRow: List<UnifiedMedia> = emptyList(),
     val newMovies2026Row: List<UnifiedMedia> = emptyList(),
@@ -139,7 +158,17 @@ data class MovieHomeUiState(
     val indianKidsCartoonsRow: List<UnifiedMedia> = emptyList(),
     val moviesRow: List<UnifiedMedia> = emptyList(),
     val seriesRow: List<UnifiedMedia> = emptyList(),
+    val kdramaTabRow: List<UnifiedMedia> = emptyList(),
     val animeRow: List<UnifiedMedia> = emptyList(),
+    val animeTrendingRow: List<UnifiedMedia> = emptyList(),
+    val animeHindiDubRow: List<UnifiedMedia> = emptyList(),
+    val animePopularRow: List<UnifiedMedia> = emptyList(),
+    val animeTopRatedRow: List<UnifiedMedia> = emptyList(),
+    val animeNewRow: List<UnifiedMedia> = emptyList(),
+    val animeActionRow: List<UnifiedMedia> = emptyList(),
+    val animeFantasyRow: List<UnifiedMedia> = emptyList(),
+    val animeComedyRow: List<UnifiedMedia> = emptyList(),
+    val animeMoviesRow: List<UnifiedMedia> = emptyList(),
     val kidsRow: List<UnifiedMedia> = emptyList(),
     val liveTvChannels: List<UnifiedMedia> = emptyList(),
     val filteredLiveTvChannels: List<UnifiedMedia> = emptyList(),
@@ -181,6 +210,8 @@ class MovieHomeViewModel(
     private val watchlistFilterFlow = MutableStateFlow(WatchlistFilterMode.ALL)
     private val _providerBrowseState = MutableStateFlow<ProviderBrowseState?>(null)
     val providerBrowseState: StateFlow<ProviderBrowseState?> = _providerBrowseState
+    private val _sectionBrowseState = MutableStateFlow<SectionBrowseState?>(null)
+    val sectionBrowseState: StateFlow<SectionBrowseState?> = _sectionBrowseState
     private val discoverLiveFlow = MutableStateFlow(DiscoverLiveSnapshot())
     private val metaFlow = MutableStateFlow(
         MetaSnapshot(isLoading = container.ottCatalogRepository.getCachedCatalog().isEmpty()),
@@ -188,7 +219,10 @@ class MovieHomeViewModel(
     private var remoteSearchJob: Job? = null
     private var discoverFetchJob: Job? = null
     private var providerLoadJob: Job? = null
+    private var sectionLoadJob: Job? = null
     private var catalogRefreshJob: Job? = null
+    private var kdramaNextPage: Int = 3
+    private var kdramaTotalPages: Int = 20
 
     private data class DiscoverLiveSnapshot(
         val key: String = "",
@@ -321,6 +355,7 @@ class MovieHomeViewModel(
         val discoverGenres = listOf(
             "All",
             "Indian TV",
+            "K-Dramas",
             "Animation",
             "Comedy",
             "Crime",
@@ -340,6 +375,11 @@ class MovieHomeViewModel(
             OttHomeCategoryFilter.ALL -> vodOnly
             OttHomeCategoryFilter.MOVIES -> moviesStrict
             OttHomeCategoryFilter.SERIES -> seriesStrict + animeStrict.filter { it.genres.any { g -> g.contains("Animation", true) } }
+            OttHomeCategoryFilter.KDRAMA -> seriesStrict.filter {
+                OttCollections.KDRAMA in it.collections ||
+                    it.originCountry.contains("KR", true) ||
+                    it.originalLanguage.equals("KO", true)
+            }
             OttHomeCategoryFilter.ANIME -> animeStrict
             OttHomeCategoryFilter.KIDS -> kidsStrict + vodOnly.filter { it.genres.any { g -> g.contains("Animation", true) || g.contains("Kids", true) } }
         }.distinctBy { it.id }
@@ -366,6 +406,11 @@ class MovieHomeViewModel(
                 OttCollections.INDIAN_TV_SHOWS in media.collections ||
                     media.originCountry.contains("IN", true) ||
                     media.originalLanguage.equals("HI", true)
+            }
+            filters.genre.equals("K-Dramas", ignoreCase = true) -> countryFiltered.filter { media ->
+                OttCollections.KDRAMA in media.collections ||
+                    media.originCountry.contains("KR", true) ||
+                    media.originalLanguage.equals("KO", true)
             }
             filters.genre.equals("Horror", ignoreCase = true) -> countryFiltered.filter { media ->
                 media.genres.any { it.contains("Horror", true) || it.contains("Mystery", true) }
@@ -395,7 +440,8 @@ class MovieHomeViewModel(
 
         val subFiltersForActiveTab = when (filters.tab) {
             OttHomeTab.MOVIES -> listOf("All", "Bollywood Hindi", "South Indian", "Action", "Comedy", "Animation", "Sci-Fi", "Horror")
-            OttHomeTab.SERIES -> listOf("All", "Indian TV", "Comedy", "Crime & Mystery", "Drama", "Action", "Animation", "Sci-Fi", "2026 New")
+            OttHomeTab.SERIES -> listOf("All", "K-Dramas", "Indian TV", "Comedy", "Crime & Mystery", "Drama", "Action", "Animation", "Sci-Fi", "2026 New")
+            OttHomeTab.KDRAMA -> listOf("All", "Popular", "Top Rated", "2026 New", "Romance & Drama", "Comedy", "Action", "Crime & Mystery")
             OttHomeTab.ANIME -> listOf("All", "Popular", "Action", "Comedy", "Fantasy", "Sci-Fi", "Hindi & Kids")
             OttHomeTab.KIDS -> listOf("All", "Indian Cartoons", "Animation Movies", "Animation Series", "Family")
             else -> emptyList()
@@ -406,6 +452,11 @@ class MovieHomeViewModel(
             val f = filter.trim()
             if (f.equals("All", true) || f.isBlank()) return list
             return when (f) {
+                "K-Dramas" -> (list + extraPool).distinctBy { it.id }.filter {
+                    it.type == MediaType.SERIES && (OttCollections.KDRAMA in it.collections ||
+                        it.originCountry.contains("KR", true) ||
+                        it.originalLanguage.equals("KO", true))
+                }
                 "Indian TV" -> (list + extraPool).distinctBy { it.id }.filter {
                     it.type == MediaType.SERIES && (OttCollections.INDIAN_TV_SHOWS in it.collections ||
                         it.originCountry.contains("IN", true) ||
@@ -441,12 +492,25 @@ class MovieHomeViewModel(
                 }
                 "2026 New" -> list.filter { (it.year ?: 0) >= 2025 }.sortedByDescending { it.year ?: 0 }
                 "Popular" -> list.sortedByDescending { it.voteCount ?: 0 }
+                "Top Rated" -> list.sortedByDescending { it.rating }
+                "Romance & Drama" -> list.filter {
+                    it.genres.any { g -> g.contains("Drama", true) || g.contains("Romance", true) }
+                }
                 else -> list.filter { it.genres.any { g -> g.contains(f, true) } }
             }
         }
 
+        val kdramaStrict = seriesStrict
+            .filter {
+                OttCollections.KDRAMA in it.collections ||
+                    it.originCountry.contains("KR", true) ||
+                    it.originalLanguage.equals("KO", true)
+            }
+            .distinctBy { it.id }
+
         val filteredMoviesTab = applySubFilter(moviesStrict, filters.tabSubFilters[OttHomeTab.MOVIES] ?: "All", vodOnly)
         val filteredSeriesTab = applySubFilter(seriesStrict, filters.tabSubFilters[OttHomeTab.SERIES] ?: "All", vodOnly)
+        val filteredKdramaTab = applySubFilter(kdramaStrict, filters.tabSubFilters[OttHomeTab.KDRAMA] ?: "All", vodOnly)
         val filteredAnimeTab = applySubFilter(animeStrict, filters.tabSubFilters[OttHomeTab.ANIME] ?: "All", kidsStrict)
         val filteredKidsTab = applySubFilter(kidsStrict, filters.tabSubFilters[OttHomeTab.KIDS] ?: "All", vodOnly)
 
@@ -464,14 +528,20 @@ class MovieHomeViewModel(
         val heroPool = when (filters.tab) {
             OttHomeTab.MOVIES -> moviesStrict
             OttHomeTab.SERIES -> seriesStrict
+            OttHomeTab.KDRAMA -> kdramaStrict
             OttHomeTab.ANIME -> animeStrict
             OttHomeTab.KIDS -> kidsStrict
             else -> trendingStrict.ifEmpty { vodOnly }
         }
         val hero = heroPool
             .filter { it.backdrop.isNotBlank() || it.poster.isNotBlank() }
-            .sortedWith(compareByDescending<UnifiedMedia> { it.isTrending }.thenByDescending { it.rating })
-            .take(6)
+            .sortedWith(
+                compareByDescending<UnifiedMedia> { it.logoUrl.isNotBlank() }
+                    .thenByDescending { it.isTrending }
+                    .thenByDescending { it.backdrop.isNotBlank() }
+                    .thenByDescending { it.rating },
+            )
+            .take(7)
 
         fun byCollection(tag: String, fallback: () -> List<UnifiedMedia>): List<UnifiedMedia> =
             vodOnly.filter { tag in it.collections && it.poster.isNotBlank() }
@@ -538,6 +608,11 @@ class MovieHomeViewModel(
                     it.originCountry.contains("IN", true) || it.originalLanguage.equals("HI", true)
                 }.take(20)
             },
+            kdramasRow = byCollection(OttCollections.KDRAMA) {
+                seriesStrict.filter {
+                    it.originCountry.contains("KR", true) || it.originalLanguage.equals("KO", true)
+                }.take(20)
+            },
             popularMoviesRow = byCollection(OttCollections.POPULAR_MOVIES) {
                 moviesStrict.take(20)
             },
@@ -599,7 +674,57 @@ class MovieHomeViewModel(
             },
             moviesRow = filteredMoviesTab,
             seriesRow = filteredSeriesTab,
+            kdramaTabRow = filteredKdramaTab,
             animeRow = filteredAnimeTab,
+            animeTrendingRow = animeStrict
+                .filter { it.poster.isNotBlank() }
+                .sortedWith(compareByDescending<UnifiedMedia> { it.isTrending }.thenByDescending { it.rating })
+                .take(20),
+            animeHindiDubRow = (animeStrict + kidsStrict)
+                .filter {
+                    it.poster.isNotBlank() && (
+                        it.originalLanguage.equals("HI", true) ||
+                            it.originCountry.contains("IN", true) ||
+                            OttCollections.INDIAN_KIDS_CARTOONS in it.collections ||
+                            it.sources.any { s ->
+                                s.providerName.contains("hindi", true) ||
+                                    s.providerName.contains("cncverse", true) ||
+                                    s.providerName.contains("animesalt", true) ||
+                                    s.providerName.contains("animedekho", true)
+                            }
+                        )
+                }
+                .distinctBy { it.id }
+                .take(20),
+            animePopularRow = animeStrict
+                .filter { it.poster.isNotBlank() }
+                .sortedByDescending { it.voteCount ?: 0 }
+                .take(20),
+            animeTopRatedRow = animeStrict
+                .filter { it.poster.isNotBlank() && it.rating >= 6.8 }
+                .sortedByDescending { it.rating }
+                .take(20),
+            animeNewRow = animeStrict
+                .filter { it.poster.isNotBlank() && (it.year ?: 0) >= 2024 }
+                .sortedByDescending { it.year ?: 0 }
+                .take(20),
+            animeActionRow = animeStrict
+                .filter { it.poster.isNotBlank() && it.genres.any { g -> g.contains("Action", true) || g.contains("Adventure", true) } }
+                .take(20),
+            animeFantasyRow = animeStrict
+                .filter { it.poster.isNotBlank() && it.genres.any { g -> g.contains("Fantasy", true) || g.contains("Sci-Fi", true) || g.contains("Supernatural", true) } }
+                .take(20),
+            animeComedyRow = animeStrict
+                .filter { it.poster.isNotBlank() && it.genres.any { g -> g.contains("Comedy", true) || g.contains("Drama", true) } }
+                .take(20),
+            animeMoviesRow = vodOnly
+                .filter {
+                    it.poster.isNotBlank() &&
+                        it.type == MediaType.MOVIE &&
+                        it.originalLanguage.equals("JA", true) &&
+                        it.genres.any { g -> g.contains("Animation", true) }
+                }
+                .take(20),
             kidsRow = filteredKidsTab,
             liveTvChannels = liveOnly,
             filteredLiveTvChannels = filteredLive,
@@ -631,8 +756,31 @@ class MovieHomeViewModel(
         viewModelScope.launch {
             container.ottCatalogRepository.catalogUpdates.collect { updated ->
                 if (updated.isNotEmpty() && updated != rawItemsFlow.value) {
-                    rawItemsFlow.value = updated
+                    val dynItems = metaFlow.value.dynamicRows.flatMap { it.items }
+                    rawItemsFlow.value = if (dynItems.isNotEmpty()) {
+                        (updated + dynItems).distinctBy { it.id }
+                    } else {
+                        updated
+                    }
                     metaFlow.update { it.copy(isLoading = false, errorMessage = null) }
+                }
+            }
+        }
+        viewModelScope.launch {
+            container.ottCatalogRepository.configVersion.collect { ver ->
+                if (ver > 0L) {
+                    val freshDyn = runCatching {
+                        container.ottCatalogRepository.loadDynamicHomeRows(forceRefresh = true)
+                    }.getOrNull().orEmpty()
+                    val manifestOnly = freshDyn.filter { it.rowId.startsWith("dyn_") }
+                    metaFlow.update { it.copy(dynamicRows = manifestOnly) }
+                    if (manifestOnly.isNotEmpty()) {
+                        val existingIds = rawItemsFlow.value.map { it.id }.toSet()
+                        val newDynItems = manifestOnly.flatMap { it.items }.filter { it.id !in existingIds }
+                        if (newDynItems.isNotEmpty()) {
+                            rawItemsFlow.value = (rawItemsFlow.value + newDynItems).distinctBy { it.id }
+                        }
+                    }
                 }
             }
         }
@@ -643,6 +791,12 @@ class MovieHomeViewModel(
         activeTabFlow.value = tab
         if (tab == OttHomeTab.DISCOVER && discoverLiveFlow.value.items.isEmpty()) {
             triggerDiscoverFetch(page = 1, append = false)
+        } else if (tab == OttHomeTab.ANIME) {
+            viewModelScope.launch {
+                container.ottCatalogRepository.enrichAnimeHeroLogos()
+            }
+        } else if (tab == OttHomeTab.KDRAMA && uiState.value.kdramaTabRow.size < 25) {
+            loadMoreForTab(OttHomeTab.KDRAMA)
         }
     }
 
@@ -658,6 +812,11 @@ class MovieHomeViewModel(
                 categoryFilterFlow.value = OttHomeCategoryFilter.SERIES
             }
             discoverCountryFlow.value = DiscoverCountryOption.INDIA
+        } else if (genre.equals("K-Dramas", ignoreCase = true)) {
+            if (categoryFilterFlow.value == OttHomeCategoryFilter.ALL) {
+                categoryFilterFlow.value = OttHomeCategoryFilter.SERIES
+            }
+            discoverCountryFlow.value = DiscoverCountryOption.KOREA
         }
         triggerDiscoverFetch(page = 1, append = false)
     }
@@ -812,6 +971,299 @@ class MovieHomeViewModel(
         val nextPage = current.currentPage + 1
         _providerBrowseState.value = current.copy(isLoadingMore = true)
         fetchProviderPage(page = nextPage, append = true)
+    }
+
+    private data class SectionFetchParams(
+        val collectionTag: String? = null,
+        val discoverCategory: String? = null,
+        val discoverCountry: String = "ALL",
+        val discoverGenre: String = "All",
+        val discoverSort: String = "popular",
+        val loadMoreTypes: Set<MediaType>? = null,
+    )
+
+    private fun resolveSectionParams(rowKey: String): SectionFetchParams = when (rowKey) {
+        "row_trending" -> SectionFetchParams(
+            discoverCategory = "all",
+            discoverSort = "popular",
+        )
+        "row_featured_movies" -> SectionFetchParams(
+            collectionTag = OttCollections.FEATURED_MOVIES,
+            discoverCategory = "movie",
+            discoverSort = "top_rated",
+        )
+        "row_featured_series" -> SectionFetchParams(
+            collectionTag = OttCollections.FEATURED_SERIES,
+            discoverCategory = "series",
+            discoverSort = "top_rated",
+        )
+        "row_indian_tv" -> SectionFetchParams(
+            collectionTag = OttCollections.INDIAN_TV_SHOWS,
+            discoverCategory = "series",
+            discoverCountry = "IN",
+            discoverSort = "popular",
+        )
+        "row_kdramas" -> SectionFetchParams(
+            collectionTag = OttCollections.KDRAMA,
+            discoverCategory = "series",
+            discoverCountry = "KR",
+            discoverSort = "popular",
+            loadMoreTypes = setOf(MediaType.SERIES),
+        )
+        "row_popular_movies" -> SectionFetchParams(
+            collectionTag = OttCollections.POPULAR_MOVIES,
+            discoverCategory = "movie",
+            discoverSort = "popular",
+        )
+        "row_popular_series" -> SectionFetchParams(
+            collectionTag = OttCollections.POPULAR_SERIES,
+            discoverCategory = "series",
+            discoverSort = "popular",
+        )
+        "row_new_movies_2026" -> SectionFetchParams(
+            collectionTag = OttCollections.NEW_MOVIES_2026,
+            discoverCategory = "movie",
+            discoverSort = "newest",
+        )
+        "row_new_series_2026" -> SectionFetchParams(
+            collectionTag = OttCollections.NEW_SERIES_2026,
+            discoverCategory = "series",
+            discoverSort = "newest",
+        )
+        "row_bollywood_hindi" -> SectionFetchParams(
+            collectionTag = OttCollections.BOLLYWOOD_HINDI,
+            discoverCategory = "movie",
+            discoverCountry = "IN",
+            discoverSort = "popular",
+        )
+        "row_south_indian" -> SectionFetchParams(
+            collectionTag = OttCollections.SOUTH_INDIAN,
+            discoverCategory = "movie",
+            discoverCountry = "IN",
+            discoverSort = "top_rated",
+        )
+        "row_top_dramas" -> SectionFetchParams(
+            collectionTag = OttCollections.TOP_DRAMAS,
+            discoverCategory = "series",
+            discoverGenre = "Drama",
+            discoverSort = "top_rated",
+        )
+        "row_action_movies" -> SectionFetchParams(
+            collectionTag = OttCollections.ACTION_MOVIES,
+            discoverCategory = "movie",
+            discoverGenre = "Action",
+            discoverSort = "popular",
+        )
+        "row_action_series" -> SectionFetchParams(
+            collectionTag = OttCollections.ACTION_SERIES,
+            discoverCategory = "series",
+            discoverGenre = "Action",
+            discoverSort = "popular",
+        )
+        "row_comedy_series" -> SectionFetchParams(
+            collectionTag = OttCollections.COMEDY_SERIES,
+            discoverCategory = "series",
+            discoverGenre = "Comedy",
+            discoverSort = "popular",
+        )
+        "row_horror_series" -> SectionFetchParams(
+            collectionTag = OttCollections.HORROR_SERIES,
+            discoverCategory = "series",
+            discoverGenre = "Horror",
+            discoverSort = "popular",
+        )
+        "row_scifi_movies" -> SectionFetchParams(
+            collectionTag = OttCollections.SCIFI_MOVIES,
+            discoverCategory = "movie",
+            discoverGenre = "Sci-Fi",
+            discoverSort = "popular",
+        )
+        "row_animation_movies" -> SectionFetchParams(
+            collectionTag = OttCollections.ANIMATION_MOVIES,
+            discoverCategory = "movie",
+            discoverGenre = "Animation",
+            discoverSort = "popular",
+        )
+        "row_animation_series" -> SectionFetchParams(
+            collectionTag = OttCollections.ANIMATION_SERIES,
+            discoverCategory = "series",
+            discoverGenre = "Animation",
+            discoverSort = "popular",
+        )
+        "row_indian_kids_cartoons" -> SectionFetchParams(
+            collectionTag = OttCollections.INDIAN_KIDS_CARTOONS,
+            discoverCategory = "kids",
+            discoverCountry = "IN",
+            discoverSort = "popular",
+            loadMoreTypes = setOf(MediaType.KIDS, MediaType.ANIME),
+        )
+        "row_anime", "row_anime_trending", "row_anime_popular" -> SectionFetchParams(
+            discoverCategory = "anime",
+            discoverSort = "popular",
+            loadMoreTypes = setOf(MediaType.ANIME),
+        )
+        "row_anime_hindi" -> SectionFetchParams(
+            discoverCategory = "anime",
+            discoverCountry = "IN",
+            discoverSort = "popular",
+            loadMoreTypes = setOf(MediaType.ANIME, MediaType.KIDS),
+        )
+        "row_anime_top_rated" -> SectionFetchParams(
+            discoverCategory = "anime",
+            discoverSort = "top_rated",
+            loadMoreTypes = setOf(MediaType.ANIME),
+        )
+        "row_anime_new" -> SectionFetchParams(
+            discoverCategory = "anime",
+            discoverSort = "newest",
+            loadMoreTypes = setOf(MediaType.ANIME),
+        )
+        "row_anime_action" -> SectionFetchParams(
+            discoverCategory = "anime",
+            discoverGenre = "Action",
+            discoverSort = "popular",
+            loadMoreTypes = setOf(MediaType.ANIME),
+        )
+        "row_anime_fantasy" -> SectionFetchParams(
+            discoverCategory = "anime",
+            discoverGenre = "Sci-Fi",
+            discoverSort = "popular",
+            loadMoreTypes = setOf(MediaType.ANIME),
+        )
+        "row_anime_comedy" -> SectionFetchParams(
+            discoverCategory = "anime",
+            discoverGenre = "Comedy",
+            discoverSort = "popular",
+            loadMoreTypes = setOf(MediaType.ANIME),
+        )
+        "row_anime_movies" -> SectionFetchParams(
+            discoverCategory = "movie",
+            discoverCountry = "JP",
+            discoverGenre = "Animation",
+            discoverSort = "popular",
+        )
+        "row_kids" -> SectionFetchParams(
+            discoverCategory = "kids",
+            discoverSort = "popular",
+            loadMoreTypes = setOf(MediaType.KIDS),
+        )
+        else -> SectionFetchParams(
+            loadMoreTypes = setOf(MediaType.MOVIE, MediaType.SERIES, MediaType.ANIME),
+        )
+    }
+
+    fun openSectionScreen(
+        rowKey: String,
+        title: String,
+        initialItems: List<UnifiedMedia>,
+    ) {
+        val params = resolveSectionParams(rowKey)
+        val extraMatches = params.collectionTag?.let { tag ->
+            rawItemsFlow.value.filter { it.type != MediaType.LIVE_TV && tag in it.collections }
+        }.orEmpty()
+        val seedItems = (initialItems + extraMatches)
+            .filter { it.type != MediaType.LIVE_TV && it.poster.isNotBlank() }
+            .distinctBy { it.id }
+
+        _sectionBrowseState.value = SectionBrowseState(
+            rowKey = rowKey,
+            title = title,
+            items = seedItems,
+            discoverCategory = params.discoverCategory,
+            discoverCountry = params.discoverCountry,
+            discoverGenre = params.discoverGenre,
+            discoverSort = params.discoverSort,
+            loadMoreTypes = params.loadMoreTypes,
+            currentPage = 1,
+            totalPages = if (params.discoverCategory != null) 12 else 1,
+            isLoading = params.discoverCategory != null && seedItems.size < 30,
+            isLoadingMore = false,
+            canLoadMore = params.discoverCategory != null || params.loadMoreTypes != null,
+        )
+        if (params.discoverCategory != null) {
+            fetchSectionDiscoverPage(rowKey = rowKey, page = 1, append = true)
+        }
+    }
+
+    fun closeSectionScreen() {
+        sectionLoadJob?.cancel()
+        _sectionBrowseState.value = null
+    }
+
+    fun refreshSectionScreen() {
+        val current = _sectionBrowseState.value ?: return
+        if (current.isLoading) return
+        if (current.discoverCategory != null) {
+            _sectionBrowseState.value = current.copy(isLoading = true, isLoadingMore = false)
+            fetchSectionDiscoverPage(rowKey = current.rowKey, page = 1, append = true)
+        } else {
+            refreshCatalog(forceRefresh = true)
+        }
+    }
+
+    fun loadMoreSection() {
+        val current = _sectionBrowseState.value ?: return
+        if (current.isLoading || current.isLoadingMore || !current.canLoadMore) return
+        if (current.discoverCategory != null && current.currentPage < current.totalPages) {
+            val nextPage = current.currentPage + 1
+            _sectionBrowseState.value = current.copy(isLoadingMore = true)
+            fetchSectionDiscoverPage(rowKey = current.rowKey, page = nextPage, append = true)
+            return
+        }
+        val extraTypes = current.loadMoreTypes
+        if (extraTypes != null) {
+            _sectionBrowseState.value = current.copy(isLoadingMore = true)
+            sectionLoadJob?.cancel()
+            sectionLoadJob = viewModelScope.launch {
+                val prevCount = _sectionBrowseState.value?.items?.size ?: 0
+                val expanded = container.ottCatalogRepository.loadMoreCatalogForTypes(extraTypes)
+                if (expanded.isNotEmpty()) {
+                    rawItemsFlow.value = expanded
+                }
+                val newMatches = expanded.filter { it.type in extraTypes && it.poster.isNotBlank() }
+                _sectionBrowseState.update { cur ->
+                    if (cur == null || cur.rowKey != current.rowKey) return@update cur
+                    val combined = (cur.items + newMatches).distinctBy { it.id }
+                    cur.copy(
+                        items = combined,
+                        isLoading = false,
+                        isLoadingMore = false,
+                        canLoadMore = combined.size > prevCount,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun fetchSectionDiscoverPage(rowKey: String, page: Int, append: Boolean) {
+        val snapshot = _sectionBrowseState.value ?: return
+        val category = snapshot.discoverCategory ?: return
+        sectionLoadJob?.cancel()
+        sectionLoadJob = viewModelScope.launch {
+            val res = container.ottCatalogRepository.discoverCatalogPage(
+                category = category,
+                countryCode = snapshot.discoverCountry,
+                genreName = snapshot.discoverGenre,
+                sortKey = snapshot.discoverSort,
+                page = page,
+            )
+            _sectionBrowseState.update { cur ->
+                if (cur == null || cur.rowKey != rowKey) return@update cur
+                val combined = if (append) {
+                    (cur.items + res.items).distinctBy { it.id }
+                } else {
+                    res.items
+                }
+                cur.copy(
+                    items = combined,
+                    currentPage = page,
+                    totalPages = res.totalPages.coerceAtLeast(page),
+                    isLoading = false,
+                    isLoadingMore = false,
+                    canLoadMore = page < res.totalPages || (cur.loadMoreTypes != null && res.items.isNotEmpty()),
+                )
+            }
+        }
     }
 
     private fun fetchProviderPage(page: Int, append: Boolean) {
@@ -1026,6 +1478,39 @@ class MovieHomeViewModel(
 
     fun loadMoreForTab(tab: OttHomeTab) {
         if (metaFlow.value.isLoadingMore || tab in metaFlow.value.exhaustedTabs) return
+        if (tab == OttHomeTab.KDRAMA) {
+            if (kdramaNextPage > kdramaTotalPages) {
+                metaFlow.update { it.copy(exhaustedTabs = it.exhaustedTabs + OttHomeTab.KDRAMA) }
+                return
+            }
+            metaFlow.update { it.copy(isLoadingMore = true) }
+            viewModelScope.launch {
+                val res = container.ottCatalogRepository.discoverCatalogPage(
+                    category = "kdrama",
+                    countryCode = "KR",
+                    genreName = "All",
+                    sortKey = "popular",
+                    page = kdramaNextPage,
+                )
+                kdramaTotalPages = res.totalPages.coerceAtLeast(1)
+                if (res.items.isNotEmpty()) {
+                    kdramaNextPage++
+                    val merged = com.snv.ottplayer.ott.dedup.DeduplicationMerger.merge(rawItemsFlow.value + res.items)
+                    rawItemsFlow.value = merged
+                }
+                metaFlow.update { current ->
+                    current.copy(
+                        isLoadingMore = false,
+                        exhaustedTabs = if (res.items.isEmpty() || kdramaNextPage > kdramaTotalPages) {
+                            current.exhaustedTabs + OttHomeTab.KDRAMA
+                        } else {
+                            current.exhaustedTabs
+                        },
+                    )
+                }
+            }
+            return
+        }
         val targetTypes = when (tab) {
             OttHomeTab.MOVIES -> setOf(MediaType.MOVIE)
             OttHomeTab.SERIES -> setOf(MediaType.SERIES)

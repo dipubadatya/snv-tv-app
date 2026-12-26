@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CheckCircle
@@ -82,6 +83,8 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -111,18 +114,18 @@ import java.util.Locale
 
 internal object OttStudioPalette {
     val Background = Color(0xFF07080C)
-    val CardSurface = Color(0xFF13161E)
-    val CardElevated = Color(0xFF1D212D)
-    val NavBarGlass = Color(0xEB151822)
+    val CardSurface = Color(0xFF121520)
+    val CardElevated = Color(0xFF1B2030)
+    val NavBarGlass = Color(0xEC111524)
 
-    val GlassTop = Color(0xDE222634)
-    val GlassBottom = Color(0xEB11131B)
+    val GlassTop = Color(0xE01F2437)
+    val GlassBottom = Color(0xEC0E111C)
     val GlassFillBrush = Brush.verticalGradient(listOf(GlassTop, GlassBottom))
     val SpecularRimBrush = Brush.verticalGradient(
-        listOf(Color.White.copy(alpha = 0.28f), Color.White.copy(alpha = 0.07f)),
+        listOf(Color(0x528B95FF), Color(0x2838BDF8), Color.White.copy(alpha = 0.08f)),
     )
     val SpecularRimSubtleBrush = Brush.verticalGradient(
-        listOf(Color.White.copy(alpha = 0.20f), Color.White.copy(alpha = 0.05f)),
+        listOf(Color(0x3D8B95FF), Color.White.copy(alpha = 0.06f)),
     )
 
     val StarkWhite = Color(0xFFFFFFFF)
@@ -408,6 +411,7 @@ internal fun OttPrimaryButton(
             .clip(CircleShape)
             .background(bg)
             .border(if (isFocused) 2.dp else 1.dp, border, CircleShape)
+            .pointerHoverIcon(PointerIcon.Hand)
             .focusable(interactionSource = interaction)
             .clickable(
                 interactionSource = interaction,
@@ -439,16 +443,45 @@ internal fun OttPrimaryButton(
 internal fun OttSectionHeader(
     title: String,
     trailingCount: String? = null,
+    onSeeAllClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    val isFocused by interaction.collectIsFocusedAsState()
+    val headerModifier = if (onSeeAllClick != null) {
+        modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .then(
+                if (isFocused) {
+                    Modifier
+                        .background(Color(0xFF16181F))
+                        .border(1.5.dp, Color.White.copy(alpha = 0.75f), RoundedCornerShape(10.dp))
+                } else {
+                    Modifier
+                },
+            )
+            .pointerHoverIcon(PointerIcon.Hand)
+            .focusable(interactionSource = interaction)
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onSeeAllClick,
+            )
+            .padding(vertical = 2.dp)
+    } else {
+        modifier.fillMaxWidth()
+    }
+
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
-        modifier = modifier.fillMaxWidth(),
+        modifier = headerModifier,
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f),
         ) {
             Box(
                 modifier = Modifier
@@ -463,14 +496,42 @@ internal fun OttSectionHeader(
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold,
                 letterSpacing = (-0.02).em,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
-        if (!trailingCount.isNullOrBlank()) {
-            Text(
-                text = trailingCount,
-                color = OttStudioPalette.TextMuted,
-                fontSize = 12.sp,
-            )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (!trailingCount.isNullOrBlank()) {
+                Text(
+                    text = trailingCount,
+                    color = OttStudioPalette.TextMuted,
+                    fontSize = 12.sp,
+                )
+            }
+            if (onSeeAllClick != null) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(if (isFocused) OttStudioPalette.StarkWhite else Color(0xFF191C24))
+                        .border(
+                            width = 1.dp,
+                            color = if (isFocused) Color.White else Color.White.copy(alpha = 0.14f),
+                            shape = CircleShape,
+                        ),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                        contentDescription = "See all $title",
+                        tint = if (isFocused) OttStudioPalette.DarkInk else OttStudioPalette.TextPrimary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -561,6 +622,7 @@ internal fun OttPosterCard(
                 scaleX = scale
                 scaleY = scale
             }
+            .pointerHoverIcon(PointerIcon.Hand)
             .focusable(interactionSource = interaction)
             .combinedClickable(
                 interactionSource = interaction,
@@ -749,6 +811,7 @@ internal fun OttLiveChannelCard(
                 color = borderColor,
                 shape = RoundedCornerShape(12.dp),
             )
+            .pointerHoverIcon(PointerIcon.Hand)
             .focusable(interactionSource = interaction)
             .clickable(
                 interactionSource = interaction,
@@ -887,6 +950,7 @@ internal fun OttContinueWatchingCard(
                 scaleX = scale
                 scaleY = scale
             }
+            .pointerHoverIcon(PointerIcon.Hand)
             .focusable(interactionSource = interaction)
             .combinedClickable(
                 interactionSource = interaction,
