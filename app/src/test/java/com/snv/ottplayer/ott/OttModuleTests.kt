@@ -1757,4 +1757,238 @@ class OttModuleTests {
         assertTrue(OttFeedParser.isEpisodicMedia(motuPatlu))
         assertFalse(OttFeedParser.isEpisodicMedia(insideOut))
     }
+
+    @Test
+    fun stremioAndNuvioUrlNormalizationHandlesSchemesGitHubAndQueryTokens() {
+        assertEquals(
+            "https://torrentio.strem.fun/manifest.json",
+            RemotePlaylistConfigParser.normalizeOttUrl("stremio://torrentio.strem.fun/manifest.json"),
+        )
+        assertEquals(
+            "https://raw.githubusercontent.com/user/repo/main/manifest.json",
+            RemotePlaylistConfigParser.normalizeOttUrl("nuvio://raw.githubusercontent.com/user/repo/main/manifest.json"),
+        )
+        assertEquals(
+            "nuvio://resolve?tmdb=123",
+            RemotePlaylistConfigParser.normalizeOttUrl("nuvio://resolve?tmdb=123"),
+        )
+        assertEquals(
+            "https://raw.githubusercontent.com/owner/repo/main/scrapers/manifest.json",
+            RemotePlaylistConfigParser.normalizeOttUrl("nuviorepo://github.com/owner/repo/blob/main/scrapers/manifest.json"),
+        )
+        assertEquals(
+            listOf("https://addon.example", "https://addon.example/manifest.json"),
+            RemotePlaylistConfigParser.toManifestFetchCandidates("https://addon.example"),
+        )
+        assertEquals(
+            listOf("https://addon.example?token=abc", "https://addon.example/manifest.json?token=abc"),
+            RemotePlaylistConfigParser.toManifestFetchCandidates("https://addon.example?token=abc"),
+        )
+        val (base, query) = RemotePlaylistConfigParser.splitStremioBaseAndQuery(
+            "https://addon.example/u/xyz/manifest.json?token=abc",
+        )
+        assertEquals("https://addon.example/u/xyz", base)
+        assertEquals("?token=abc", query)
+    }
+
+    @Test
+    fun stremioEndpointSpecMatchesTypesPrefixesAndPreservesQueryParams() {
+        val ep = com.snv.ottplayer.ott.model.OttStremioEndpointSpec(
+            name = "AnimeTokenAddon",
+            baseUrl = "https://addon.example/u/1",
+            priority = 2,
+            querySuffix = "?token=abc",
+            supportedTypes = listOf("anime", "movie"),
+            idPrefixes = listOf("kitsu:", "tt"),
+        )
+        assertEquals(
+            "https://addon.example/u/1/stream/series/kitsu%3A12%3A1.json?token=abc",
+            ep.buildResourceUrl("stream/series/kitsu%3A12%3A1.json"),
+        )
+        assertTrue(ep.matchesQuery("series", "kitsu:12"))
+        assertTrue(ep.matchesQuery("movie", "tt0388629"))
+        assertFalse(ep.matchesQuery("series", "tmdb:99999"))
+    }
+
+    @Test
+    fun stremioStreamAndSubtitlesResponsesAttachHindiAndEnglishSubtitles() {
+        val resolver = SourceResolver(OkHttpClient())
+        val payload = """
+            {
+              "streams": [
+                {
+                  "name": "VIP Stream",
+                  "title": "Movie.2024.1080p",
+                  "url": "https://cdn.example/video.m3u8",
+                  "subtitles": [
+                    { "url": "https://subs.example/en.vtt", "lang": "eng" },
+                    { "url": "https://subs.example/hi.srt", "lang": "hin", "label": "Hindi Official" }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val streams = resolver.extractCandidateStreamsFromPayload(
+            body = payload,
+            baseSource = MediaSource("Stremio", "https://addon.example/stream/movie/tt1234.json"),
+        )
+        assertEquals(1, streams.size)
+        val subs = streams.first().subtitles
+        assertEquals(2, subs.size)
+        assertEquals("en", subs[0].language)
+        assertEquals("English", subs[0].name)
+        assertEquals("hi", subs[1].language)
+        assertEquals("Hindi Official", subs[1].name)
+
+        val openSubsPayload = """
+            {
+              "subtitles": [
+                { "url": "https://opensubs.example/1.srt", "lang": "hin" }
+              ]
+            }
+        """.trimIndent()
+        val parsedOpenSubs = OttFeedParser.parseStremioSubtitlesResponse(openSubsPayload)
+        assertEquals(1, parsedOpenSubs.size)
+        assertEquals("hi", parsedOpenSubs.first().language)
+        assertEquals("Hindi", parsedOpenSubs.first().name)
+    }
+
+    @Test
+    fun nuvioOutputParserSupportsWrappedObjectsProxyHeadersAndSeriesAlias() {
+        val scraper = com.snv.ottplayer.ott.model.NuvioScraperSpec(
+            id = "custom_js",
+            name = "Custom JS",
+            scriptUrl = "https://raw.githubusercontent.com/u/r/main/p.js",
+            supportedTypes = listOf("series"),
+        )
+        val selected = com.snv.ottplayer.ott.resolver.NuvioScraperEngine.selectScrapersForQuery(
+            scrapers = listOf(scraper),
+            nuvioType = "tv",
+            isAnime = false,
+        )
+        assertEquals(1, selected.size)
+
+        val wrappedOutput = """
+            {
+              "streams": [
+                {
+                  "name": "Direct 1080p",
+                  "streamUrl": "https://cdn.example/s01e01.mp4",
+                  "behaviorHints": {
+                    "proxyHeaders": {
+                      "request": {
+                        "Referer": "https://referer.example/"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = com.snv.ottplayer.ott.resolver.NuvioScraperEngine.parseNuvioOutput(
+            rawJson = wrappedOutput,
+            scraper = scraper,
+            latencyMs = 120L,
+        )
+        assertEquals(1, parsed.size)
+        assertEquals("https://cdn.example/s01e01.mp4", parsed.first().resolvedUrl)
+        assertEquals("https://referer.example/", parsed.first().headers["Referer"])
+    }
+
+    @Test
+    fun sortRankedStreamsOrdersByLanguageScoreAndBrowserRetryBuildsHeaders() {
+        val retryHdrs = SourceResolver.buildBrowserRetryHeaders(
+            url = "https://fsl.cdn.example/video/1080p.mp4",
+            existingHeaders = mapOf("X-Custom" to "1", "User-Agent" to SourceResolver.VOD_USER_AGENT),
+        )
+        assertEquals(SourceResolver.CHROME_BROWSER_USER_AGENT, retryHdrs["User-Agent"])
+        assertEquals("https://fsl.cdn.example/", retryHdrs["Referer"])
+        assertEquals("https://fsl.cdn.example", retryHdrs["Origin"])
+        assertEquals("1", retryHdrs["X-Custom"])
+
+        val eng4k = ResolvedMediaStream(
+            source = MediaSource("Torrentio", "https://cdn.example/eng4k.m3u8", priority = 5),
+            resolvedUrl = "https://cdn.example/eng4k.m3u8",
+            qualityScore = 220,
+            qualityLabel = "4K",
+            score = 820,
+            isReachable = true,
+            languages = listOf("English"),
+        )
+        val hindi1080 = ResolvedMediaStream(
+            source = MediaSource("Pengu VIP", "https://pengu.uk/hindi1080.m3u8", priority = 1, isDirectCdn = true),
+            resolvedUrl = "https://pengu.uk/hindi1080.m3u8",
+            qualityScore = 180,
+            qualityLabel = "1080p",
+            score = 780,
+            isReachable = true,
+            languages = listOf("Hindi"),
+        )
+        val broken = eng4k.copy(resolvedUrl = "https://cdn.example/dead.m3u8", isReachable = false)
+
+        val sorted = SourceResolver.sortRankedStreams(
+            items = listOf(broken, eng4k, hindi1080, hindi1080),
+            preferredLanguage = "Hindi",
+        )
+        assertEquals(2, sorted.size)
+        assertEquals("https://pengu.uk/hindi1080.m3u8", sorted[0].resolvedUrl)
+        assertEquals("https://cdn.example/eng4k.m3u8", sorted[1].resolvedUrl)
+    }
+
+    @Test
+    fun preferredAudioSelectsHindiFirstElseOfficialOriginalLanguage() {
+        val tracksWithHindi = listOf(
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.Companion.AudioTrackCandidate(0, 0, "en", "English", 2, true),
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.Companion.AudioTrackCandidate(0, 1, "ja", "Japanese", 2, false),
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.Companion.AudioTrackCandidate(0, 2, "hi", "HinDub", 2, false),
+        )
+        val pickedHindi = com.snv.ottplayer.ott.player.OttVodPlayerManager.pickPreferredAudioCandidate(
+            candidates = tracksWithHindi,
+            preferredLanguage = "Hindi",
+            originalLanguage = "ja",
+        )
+        assertEquals("hi", pickedHindi?.language)
+
+        val tracksWithoutHindi = listOf(
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.Companion.AudioTrackCandidate(0, 0, "en", "English", 2, true),
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.Companion.AudioTrackCandidate(0, 1, "ja", "Japanese", 2, false),
+            com.snv.ottplayer.ott.player.OttVodPlayerManager.Companion.AudioTrackCandidate(0, 2, "es", "Spanish", 2, false),
+        )
+        val pickedOfficial = com.snv.ottplayer.ott.player.OttVodPlayerManager.pickPreferredAudioCandidate(
+            candidates = tracksWithoutHindi,
+            preferredLanguage = "Hindi",
+            originalLanguage = "ja",
+        )
+        assertEquals("ja", pickedOfficial?.language)
+
+        val extracted = SourceResolver.extractLanguagesFromMeta("Doraemon.HinDub.1080p.Hin-Eng.WEB-DL")
+        assertTrue("Hindi" in extracted)
+        assertTrue("Dual Audio" in extracted)
+    }
+
+    @Test
+    fun remoteConfigFingerprintDetectsVercelPlaylistAndRepoUpdates() {
+        val baseJson = """
+            {
+              "premium_code": "SNVULTRA05",
+              "features": { "use_dynamic_catalog": true },
+              "ott": {
+                "tmdb_api_key": "abc",
+                "repositories": [
+                  { "id": "cnc_stream", "name": "CNC VOD", "url": "https://cnc.example/manifest.json", "type": "stream", "enabled": true, "priority": 5 },
+                  { "id": "cnc_tv", "name": "CNC TV", "url": "https://cnc.example/manifest.json", "type": "tv", "enabled": true, "priority": 9 }
+                ]
+              },
+              "playlists": [
+                { "id": "s1", "name": "Server 1", "url": "https://live.example/s1.m3u", "type": "premium", "enabled": true, "order": 1 }
+              ]
+            }
+        """.trimIndent()
+        val updatedPlaylistJson = baseJson.replace("s1.m3u", "s1_new.m3u")
+        val p1 = com.snv.ottplayer.data.remote.RemotePlaylistConfigParser.parseConfig(baseJson)
+        val p2 = com.snv.ottplayer.data.remote.RemotePlaylistConfigParser.parseConfig(updatedPlaylistJson)
+        assertEquals(2, p1.ottRepositories.size)
+        assertTrue(p1.configFingerprint.isNotBlank())
+        assertTrue(p1.configFingerprint != p2.configFingerprint)
+    }
 }
