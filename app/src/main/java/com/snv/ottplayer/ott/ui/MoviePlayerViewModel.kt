@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.ui.PlayerView
 import com.snv.ottplayer.AppContainer
 import com.snv.ottplayer.ott.model.MediaType
@@ -57,7 +58,7 @@ class MoviePlayerViewModel(
 ) : AndroidViewModel(application) {
 
     companion object {
-        const val MAX_AUTO_FALLBACK_ATTEMPTS = 3
+        const val MAX_AUTO_FALLBACK_ATTEMPTS = 10
 
         private val QUALITY_NOISE_REGEX = Regex(
             """\s*[·|]\s*(?:2160p|4k|1080p|720p|480p|360p|auto|uhd|fhd|hd|sd|web-?dl|hevc|h\.?264|x264|x265)\b.*$""",
@@ -95,13 +96,18 @@ class MoviePlayerViewModel(
     private var initializedOnce = false
     private var activeRawSources: List<com.snv.ottplayer.ott.model.MediaSource> = emptyList()
     private var activePreferredLanguage: String = container.ottWatchProgressStore.getPreferredAudioLanguage()
+    private var activeOriginalLanguage: String = ""
     private var activePreferredProvider: String = ""
     private var userManuallySelectedSource: Boolean = false
+
+    @Volatile
+    private var activeExternalSubtitles: List<com.snv.ottplayer.ott.model.ExternalSubtitleSpec> = emptyList()
 
     @Volatile
     private var isWaitingForNetworkReconnect: Boolean = false
     private var pendingReconnectJob: Job? = null
     private val runtimeFailureLog = mutableListOf<String>()
+    private val browserUaRetriedUrls = HashSet<String>()
 
     init {
         playerManager.setCallbacks(
@@ -130,6 +136,7 @@ class MoviePlayerViewModel(
                         active,
                         resumePositionMs = playerManager.lastSavedPositionMs,
                         preferredAudioLanguage = activePreferredLanguage,
+                        originalLanguage = activeOriginalLanguage,
                     )
                 } else {
                     refreshSources()
@@ -161,12 +168,15 @@ class MoviePlayerViewModel(
                 activeStream,
                 resumePositionMs = playerManager.lastSavedPositionMs,
                 preferredAudioLanguage = activePreferredLanguage,
+                originalLanguage = activeOriginalLanguage,
             )
             return
         }
 
         initializedOnce = true
         userManuallySelectedSource = false
+        browserUaRetriedUrls.clear()
+        runtimeFailureLog.clear()
         val cacheKey = MovieDetailViewModel.buildStreamCacheKey(mediaId, episodeId)
         currentStreamCacheKey = cacheKey
         playedFromCache = false
@@ -174,6 +184,28 @@ class MoviePlayerViewModel(
         val cachedRanked = container.ottCatalogRepository.getCachedResolvedStreams(cacheKey)
         val media = container.ottCatalogRepository.findMediaByIdOrTitle(mediaId, fallbackTitle)
         val (epSeason, epNumber) = com.snv.ottplayer.ott.data.OttWatchProgressStore.extractSeasonEpisode(episodeId)
+        activeExternalSubtitles = emptyList()
+        viewModelScope.launch {
+            val resolvedType = media?.type ?: if (!episodeId.isNullOrBlank()) MediaType.SERIES else MediaType.MOVIE
+            val fetchedSubs = container.ottCatalogRepository.fetchExternalSubtitlesForMedia(
+                mediaId = media?.id ?: mediaId,
+                mediaType = resolvedType,
+                imdbId = media?.imdbId,
+                season = epSeason.takeIf { it > 0 },
+                episode = epNumber.takeIf { it > 0 },
+            )
+            if (fetchedSubs.isNotEmpty()) {
+                activeExternalSubtitles = fetchedSubs
+                _uiState.update { cur ->
+                    cur.copy(
+                        rankedStreams = cur.rankedStreams.map { stream ->
+                            val mergedSubs = (stream.subtitles + fetchedSubs).distinctBy { it.url.trim() }
+                            if (mergedSubs.size == stream.subtitles.size) stream else stream.copy(subtitles = mergedSubs)
+                        },
+                    )
+                }
+            }
+        }
         val progressEntry = container.ottWatchProgressStore.getProgressItem(
             mediaId = mediaId,
             episodeId = episodeId,
@@ -186,6 +218,7 @@ class MoviePlayerViewModel(
         activePreferredLanguage = progressEntry?.preferredAudioLanguage
             ?.takeIf { it.isNotBlank() }
             ?: container.ottWatchProgressStore.getPreferredAudioLanguage()
+        activeOriginalLanguage = media?.originalLanguage?.trim().orEmpty()
         activePreferredProvider = progressEntry?.preferredProviderHint?.takeIf { it.isNotBlank() }.orEmpty()
         val storedResume = when {
             startFromBeginning -> 0L
@@ -253,7 +286,34 @@ class MoviePlayerViewModel(
                 cachedRanked[preferredIdx],
                 resumePositionMs = storedResume,
                 preferredAudioLanguage = activePreferredLanguage,
+                originalLanguage = activeOriginalLanguage,
             )
+            if (cachedRanked.size < 4) {
+                viewModelScope.launch {
+                    val existingUrls = cachedRanked.map { it.resolvedUrl.trim() }.toHashSet()
+                    val recovered = container.ottCatalogRepository.recoverSourcesForPlayback(
+                        mediaId = mediaId,
+                        episodeId = episodeId,
+                        title = resolvedTitle,
+                        imdbId = progressEntry?.imdbId ?: media?.imdbId,
+                        tmdbId = progressEntry?.tmdbId ?: media?.tmdbId,
+                        mediaType = progressEntry?.mediaType ?: media?.type ?: MediaType.UNKNOWN,
+                        storedSources = immediateSources + progressEntry?.fallbackSources.orEmpty(),
+                    )
+                    if (recovered.isNotEmpty()) {
+                        activeRawSources = (immediateSources + recovered).distinctBy { it.playUrl.trim() }
+                        val extraReport = container.ottSourceResolver.resolveWithReport(recovered)
+                        val newPlayable = extraReport.playableStreams.filter { it.resolvedUrl.trim() !in existingUrls }
+                        if (newPlayable.isNotEmpty()) {
+                            mergeStreamsIntoStatePreservingActive(newPlayable, finishResolving = true)
+                            container.ottCatalogRepository.cacheResolvedStreams(
+                                cacheKey,
+                                _uiState.value.rankedStreams,
+                            )
+                        }
+                    }
+                }
+            }
             return
         }
 
@@ -319,6 +379,9 @@ class MoviePlayerViewModel(
                             }
                         }
                     }
+                    if (activeMedia.originalLanguage.isNotBlank()) {
+                        activeOriginalLanguage = activeMedia.originalLanguage.trim()
+                    }
                     resolvedEpId = activeEpisodeId
                     val updatedSeasons = buildSeasonList(activeMedia)
                     _uiState.update { cur ->
@@ -344,15 +407,47 @@ class MoviePlayerViewModel(
                 _uiState.update {
                     it.copy(searchingSourceLabel = "Searching ${compactProviderName(immediateSources.first().providerName)}")
                 }
-                val immediateReport = resolveProgressiveWithRetry(immediateSources, resumeAtMs = storedResume)
+                val immediateReport = resolveProgressiveWithRetry(
+                    rawSources = immediateSources,
+                    resumeAtMs = storedResume,
+                    retryOnEmpty = false,
+                )
                 if (immediateReport.playableStreams.isNotEmpty()) {
                     container.ottCatalogRepository.cacheResolvedStreams(currentStreamCacheKey, immediateReport.playableStreams)
                     mergeStreamsIntoStatePreservingActive(immediateReport.playableStreams, finishResolving = true)
+                    // Also discover any post-enrichment sources (e.g. Cinemeta/TMDB IMDb ID or Stremio endpoints)
+                    // so the Sources list always includes ALL providers, never just a partial subset.
+                    enrichJob.join()
+                    val existingUrls = immediateSources.map { it.playUrl.trim() }.toHashSet()
+                    val expandedRawSources = (resolvedEnrichedMedia?.sourcesForEpisode(resolvedEpId).orEmpty() +
+                        container.ottCatalogRepository.recoverSourcesForPlayback(
+                            mediaId = mediaId,
+                            episodeId = resolvedEpId,
+                            title = resolvedTitle,
+                            imdbId = progressEntry?.imdbId ?: resolvedEnrichedMedia?.imdbId,
+                            tmdbId = progressEntry?.tmdbId ?: resolvedEnrichedMedia?.tmdbId,
+                            mediaType = progressEntry?.mediaType ?: resolvedEnrichedMedia?.type ?: MediaType.UNKNOWN,
+                            storedSources = progressEntry?.fallbackSources.orEmpty(),
+                        ))
+                        .distinctBy { it.playUrl.trim() }
+                    val extraNewSources = expandedRawSources.filter { it.playUrl.trim() !in existingUrls }
+                    if (extraNewSources.isNotEmpty()) {
+                        activeRawSources = (immediateSources + extraNewSources).distinctBy { it.playUrl.trim() }
+                        val extraReport = container.ottSourceResolver.resolveWithReport(extraNewSources)
+                        if (extraReport.playableStreams.isNotEmpty()) {
+                            val combined = com.snv.ottplayer.ott.resolver.SourceResolver.sortRankedStreams(
+                                attachExternalSubtitles(immediateReport.playableStreams + extraReport.playableStreams),
+                                activePreferredLanguage,
+                            )
+                            container.ottCatalogRepository.cacheResolvedStreams(currentStreamCacheKey, combined)
+                            mergeStreamsIntoStatePreservingActive(combined, finishResolving = true)
+                        }
+                    }
                     return@launch
                 }
-                // Fallback if immediate sources returned 0 playable streams while enrichment discovered richer IDs/sources
+                // Immediate sources returned 0 playable links: join enrichment & gather full sources (including Nuvio + Stremio + DesiFlix) before retrying!
                 enrichJob.join()
-                val fallbackSources = (resolvedEnrichedMedia?.sourcesForEpisode(resolvedEpId).orEmpty() +
+                val recoveredAll = (resolvedEnrichedMedia?.sourcesForEpisode(resolvedEpId).orEmpty() +
                     container.ottCatalogRepository.recoverSourcesForPlayback(
                         mediaId = mediaId,
                         episodeId = resolvedEpId,
@@ -360,13 +455,19 @@ class MoviePlayerViewModel(
                         imdbId = progressEntry?.imdbId ?: resolvedEnrichedMedia?.imdbId,
                         tmdbId = progressEntry?.tmdbId ?: resolvedEnrichedMedia?.tmdbId,
                         mediaType = progressEntry?.mediaType ?: resolvedEnrichedMedia?.type ?: MediaType.UNKNOWN,
-                        storedSources = progressEntry?.fallbackSources.orEmpty(),
+                        storedSources = progressEntry?.fallbackSources.orEmpty() + immediateSources,
                     ))
-                    .distinctBy { "${it.providerName}|${it.playUrl}" }
-                    .filter { src -> immediateSources.none { it.playUrl == src.playUrl } }
+                    .distinctBy { it.playUrl.trim() }
+                val fallbackSources = recoveredAll
+                    .filter { src -> immediateSources.none { it.playUrl.trim() == src.playUrl.trim() } }
+                    .ifEmpty { immediateSources }
                 if (fallbackSources.isNotEmpty()) {
-                    activeRawSources = (immediateSources + fallbackSources).distinctBy { it.playUrl }
-                    val fallbackReport = resolveProgressiveWithRetry(fallbackSources, resumeAtMs = storedResume)
+                    activeRawSources = (immediateSources + fallbackSources).distinctBy { it.playUrl.trim() }
+                    val fallbackReport = resolveProgressiveWithRetry(
+                        rawSources = fallbackSources,
+                        resumeAtMs = storedResume,
+                        retryOnEmpty = true,
+                    )
                     if (fallbackReport.playableStreams.isNotEmpty()) {
                         container.ottCatalogRepository.cacheResolvedStreams(currentStreamCacheKey, fallbackReport.playableStreams)
                         mergeStreamsIntoStatePreservingActive(fallbackReport.playableStreams, finishResolving = true)
@@ -403,17 +504,18 @@ class MoviePlayerViewModel(
             val postEnrichSources = resolvedEnrichedMedia?.sourcesForEpisode(resolvedEpId).orEmpty()
                 .ifEmpty { immediateSources }
 
-            val rawSources = postEnrichSources.ifEmpty {
-                container.ottCatalogRepository.recoverSourcesForPlayback(
-                    mediaId = mediaId,
-                    episodeId = resolvedEpId,
-                    title = resolvedTitle,
-                    imdbId = progressEntry?.imdbId ?: resolvedEnrichedMedia?.imdbId,
-                    tmdbId = progressEntry?.tmdbId ?: resolvedEnrichedMedia?.tmdbId,
-                    mediaType = progressEntry?.mediaType ?: resolvedEnrichedMedia?.type ?: MediaType.UNKNOWN,
-                    storedSources = progressEntry?.fallbackSources.orEmpty(),
-                )
-            }
+            val recovered = container.ottCatalogRepository.recoverSourcesForPlayback(
+                mediaId = mediaId,
+                episodeId = resolvedEpId,
+                title = resolvedTitle,
+                imdbId = progressEntry?.imdbId ?: resolvedEnrichedMedia?.imdbId,
+                tmdbId = progressEntry?.tmdbId ?: resolvedEnrichedMedia?.tmdbId,
+                mediaType = progressEntry?.mediaType ?: resolvedEnrichedMedia?.type ?: MediaType.UNKNOWN,
+                storedSources = postEnrichSources + progressEntry?.fallbackSources.orEmpty(),
+            )
+            val rawSources = (postEnrichSources + recovered)
+                .distinctBy { it.playUrl.trim() }
+                .sortedBy { it.priority }
             if (rawSources.isEmpty()) {
                 _uiState.update {
                     it.copy(
@@ -542,6 +644,7 @@ class MoviePlayerViewModel(
     private suspend fun resolveProgressiveWithRetry(
         rawSources: List<com.snv.ottplayer.ott.model.MediaSource>,
         resumeAtMs: Long,
+        retryOnEmpty: Boolean = true,
     ): com.snv.ottplayer.ott.resolver.SourceResolver.SourceResolutionReport {
         val playbackStarted = java.util.concurrent.atomic.AtomicBoolean(false)
         val prefLang = activePreferredLanguage
@@ -551,12 +654,13 @@ class MoviePlayerViewModel(
             preferredLanguage = prefLang,
             onInitialPlayable = { initialBatch ->
                 if (initialBatch.isNotEmpty() && playbackStarted.compareAndSet(false, true)) {
-                    val chosenIdx = selectStreamIndexForPreference(initialBatch, prefLang, prefProvider)
+                    val enrichedBatch = attachExternalSubtitles(initialBatch)
+                    val chosenIdx = selectStreamIndexForPreference(enrichedBatch, prefLang, prefProvider)
                     withContext(Dispatchers.Main) {
                         _uiState.update {
                             it.copy(
                                 isResolvingSources = false,
-                                rankedStreams = initialBatch,
+                                rankedStreams = enrichedBatch,
                                 activeSourceIndex = chosenIdx,
                                 fallbackAttemptCount = 0,
                                 statusBanner = null,
@@ -565,28 +669,31 @@ class MoviePlayerViewModel(
                             )
                         }
                         playerManager.playStream(
-                            initialBatch[chosenIdx],
+                            enrichedBatch[chosenIdx],
                             resumePositionMs = resumeAtMs,
                             preferredAudioLanguage = prefLang,
+                            originalLanguage = activeOriginalLanguage,
                         )
                     }
                 }
             },
             onStreamsUpdated = { updatedBatch ->
+                val enrichedBatch = attachExternalSubtitles(updatedBatch)
                 withContext(Dispatchers.Main) {
-                    mergeStreamsIntoStatePreservingActive(updatedBatch, finishResolving = false)
+                    mergeStreamsIntoStatePreservingActive(enrichedBatch, finishResolving = false)
                 }
             },
         )
         if (first.playableStreams.isNotEmpty()) {
-            container.ottCatalogRepository.cacheResolvedStreams(currentStreamCacheKey, first.playableStreams)
+            val enrichedPlayable = attachExternalSubtitles(first.playableStreams)
+            container.ottCatalogRepository.cacheResolvedStreams(currentStreamCacheKey, enrichedPlayable)
             if (playbackStarted.compareAndSet(false, true)) {
-                val chosenIdx = selectStreamIndexForPreference(first.playableStreams, prefLang, prefProvider)
+                val chosenIdx = selectStreamIndexForPreference(enrichedPlayable, prefLang, prefProvider)
                 withContext(Dispatchers.Main) {
                     _uiState.update {
                         it.copy(
                             isResolvingSources = false,
-                            rankedStreams = first.playableStreams,
+                            rankedStreams = enrichedPlayable,
                             activeSourceIndex = chosenIdx,
                             fallbackAttemptCount = 0,
                             statusBanner = null,
@@ -595,24 +702,32 @@ class MoviePlayerViewModel(
                         )
                     }
                     playerManager.playStream(
-                        first.playableStreams[chosenIdx],
+                        enrichedPlayable[chosenIdx],
                         resumePositionMs = resumeAtMs,
                         preferredAudioLanguage = prefLang,
+                        originalLanguage = activeOriginalLanguage,
                     )
                 }
             }
+            return first.copy(playableStreams = enrichedPlayable)
+        }
+        if (!retryOnEmpty) {
             return first
         }
         kotlinx.coroutines.delay(250L)
         _uiState.update { it.copy(statusBanner = "Retrying stream servers...") }
         val retry = container.ottSourceResolver.resolveWithReport(rawSources)
-        if (retry.playableStreams.isNotEmpty() && playbackStarted.compareAndSet(false, true)) {
-            val chosenIdx = selectStreamIndexForPreference(retry.playableStreams, prefLang, prefProvider)
+        val enrichedRetry = com.snv.ottplayer.ott.resolver.SourceResolver.sortRankedStreams(
+            attachExternalSubtitles(retry.playableStreams),
+            prefLang,
+        )
+        if (enrichedRetry.isNotEmpty() && playbackStarted.compareAndSet(false, true)) {
+            val chosenIdx = selectStreamIndexForPreference(enrichedRetry, prefLang, prefProvider)
             withContext(Dispatchers.Main) {
                 _uiState.update {
                     it.copy(
                         isResolvingSources = false,
-                        rankedStreams = retry.playableStreams,
+                        rankedStreams = enrichedRetry,
                         activeSourceIndex = chosenIdx,
                         fallbackAttemptCount = 0,
                         statusBanner = null,
@@ -621,13 +736,23 @@ class MoviePlayerViewModel(
                     )
                 }
                 playerManager.playStream(
-                    retry.playableStreams[chosenIdx],
+                    enrichedRetry[chosenIdx],
                     resumePositionMs = resumeAtMs,
                     preferredAudioLanguage = prefLang,
+                    originalLanguage = activeOriginalLanguage,
                 )
             }
         }
-        return retry
+        return retry.copy(playableStreams = enrichedRetry)
+    }
+
+    private fun attachExternalSubtitles(streams: List<ResolvedMediaStream>): List<ResolvedMediaStream> {
+        val ext = activeExternalSubtitles
+        if (ext.isEmpty()) return streams
+        return streams.map { stream ->
+            val merged = (stream.subtitles + ext).distinctBy { it.url.trim() }
+            if (merged.size == stream.subtitles.size) stream else stream.copy(subtitles = merged)
+        }
     }
 
     private fun mergeStreamsIntoStatePreservingActive(
@@ -645,10 +770,16 @@ class MoviePlayerViewModel(
         _uiState.update { cur ->
             val currentActive = cur.activeStream
             val currentActiveUrl = currentActive?.resolvedUrl
-            val finalList = if (currentActiveUrl != null && updated.none { it.resolvedUrl == currentActiveUrl }) {
-                (listOfNotNull(currentActive) + updated).distinctBy { it.resolvedUrl.trim() }
+            val unionRaw = (cur.rankedStreams + updated)
+                .distinctBy { it.resolvedUrl.trim() }
+            val sortedStreams = com.snv.ottplayer.ott.resolver.SourceResolver.sortRankedStreams(
+                items = attachExternalSubtitles(unionRaw),
+                preferredLanguage = prefLang,
+            )
+            val finalList = if (currentActiveUrl != null && sortedStreams.none { it.resolvedUrl == currentActiveUrl }) {
+                listOfNotNull(currentActive) + sortedStreams
             } else {
-                updated
+                sortedStreams
             }
             val shouldUpgradeToPref = canSafelyUpgradeLanguage &&
                 currentActive != null &&
@@ -675,27 +806,17 @@ class MoviePlayerViewModel(
                 upgraded,
                 resumePositionMs = playerManager.lastSavedPositionMs,
                 preferredAudioLanguage = prefLang,
+                originalLanguage = activeOriginalLanguage,
             )
         }
     }
 
     fun refreshSources() {
         container.ottCatalogRepository.invalidateResolvedStreams(currentStreamCacheKey)
-        val raw = container.ottCatalogRepository.findMediaByIdOrTitle(currentMediaId, _uiState.value.title)
-            ?.sourcesForEpisode(currentEpisodeId)
-            ?.ifEmpty { activeRawSources }
-            ?: activeRawSources
-        if (raw.isEmpty()) {
-            _uiState.update {
-                it.copy(
-                    isResolvingSources = false,
-                    fatalError = "No playable sources found.",
-                    errorDetails = listOf("This title has 0 configured video URLs."),
-                )
-            }
-            return
-        }
-        val resumeAt = playerManager.lastSavedPositionMs
+        browserUaRetriedUrls.clear()
+        runtimeFailureLog.clear()
+        val media = container.ottCatalogRepository.findMediaByIdOrTitle(currentMediaId, _uiState.value.title)
+        val storedSources = media?.sourcesForEpisode(currentEpisodeId).orEmpty()
         _uiState.update {
             it.copy(
                 isResolvingSources = true,
@@ -704,7 +825,29 @@ class MoviePlayerViewModel(
                 statusBanner = "Refreshing streams...",
             )
         }
+        val resumeAt = playerManager.lastSavedPositionMs
         viewModelScope.launch {
+            val recovered = container.ottCatalogRepository.recoverSourcesForPlayback(
+                mediaId = currentMediaId,
+                episodeId = currentEpisodeId,
+                title = _uiState.value.title,
+                imdbId = media?.imdbId,
+                tmdbId = media?.tmdbId,
+                mediaType = media?.type ?: MediaType.UNKNOWN,
+                storedSources = activeRawSources,
+            )
+            val raw = (storedSources + recovered + activeRawSources).distinctBy { it.playUrl.trim() }
+            if (raw.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        isResolvingSources = false,
+                        fatalError = "No playable sources found.",
+                        errorDetails = listOf("This title has 0 configured video URLs."),
+                    )
+                }
+                return@launch
+            }
+            activeRawSources = raw
             val report = resolveProgressiveWithRetry(raw, resumeAtMs = resumeAt)
             val fresh = report.playableStreams
             if (fresh.isEmpty()) {
@@ -750,6 +893,7 @@ class MoviePlayerViewModel(
             chosen,
             resumePositionMs = resumeAt,
             preferredAudioLanguage = activePreferredLanguage,
+            originalLanguage = activeOriginalLanguage,
         )
         saveWatchCheckpoint(resumeAt, playerManager.telemetry.value.durationMs)
     }
@@ -815,7 +959,12 @@ class MoviePlayerViewModel(
                 statusBanner = "Reconnecting...",
             )
         }
-        playerManager.playStream(active, resumePositionMs = playerManager.lastSavedPositionMs)
+        playerManager.playStream(
+            active,
+            resumePositionMs = playerManager.lastSavedPositionMs,
+            preferredAudioLanguage = activePreferredLanguage,
+            originalLanguage = activeOriginalLanguage,
+        )
     }
 
     fun clearStatusBanner() {
@@ -872,6 +1021,7 @@ class MoviePlayerViewModel(
                         activeStream,
                         resumePositionMs = playerManager.lastSavedPositionMs,
                         preferredAudioLanguage = activePreferredLanguage,
+                        originalLanguage = activeOriginalLanguage,
                     )
                 }
             }
@@ -880,7 +1030,43 @@ class MoviePlayerViewModel(
 
         isWaitingForNetworkReconnect = false
         val failedSourceName = activeStream?.source?.providerName ?: "Source"
-        runtimeFailureLog.add("$failedSourceName: $reason")
+        val logEntry = "$failedSourceName: $reason"
+        if (logEntry !in runtimeFailureLog) {
+            runtimeFailureLog.add(logEntry)
+        }
+
+        val httpError = generateSequence<Throwable>(error) { it.cause }
+            .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+            .firstOrNull()
+        val isAuthOrForbidden = httpError?.responseCode in listOf(401, 403, 410, 458) ||
+            reason.contains("403", ignoreCase = true) ||
+            reason.contains("401", ignoreCase = true)
+
+        if (isAuthOrForbidden && activeStream != null && browserUaRetriedUrls.add(activeStream.resolvedUrl.trim())) {
+            val browserHeaders = com.snv.ottplayer.ott.resolver.SourceResolver.buildBrowserRetryHeaders(
+                url = activeStream.resolvedUrl,
+                existingHeaders = activeStream.headers,
+            )
+            val updatedStream = activeStream.copy(headers = browserHeaders)
+            _uiState.update { cur ->
+                val list = cur.rankedStreams.toMutableList()
+                if (cur.activeSourceIndex in list.indices) {
+                    list[cur.activeSourceIndex] = updatedStream
+                }
+                cur.copy(
+                    rankedStreams = list,
+                    statusBanner = "Bypassing CDN block · Retrying...",
+                    fatalError = null,
+                )
+            }
+            playerManager.playStream(
+                updatedStream,
+                resumePositionMs = playerManager.lastSavedPositionMs,
+                preferredAudioLanguage = activePreferredLanguage,
+                originalLanguage = activeOriginalLanguage,
+            )
+            return
+        }
 
         val nextIndex = current.activeSourceIndex + 1
         val nextAttemptCount = current.fallbackAttemptCount + 1
@@ -891,32 +1077,49 @@ class MoviePlayerViewModel(
                 it.copy(
                     activeSourceIndex = nextIndex,
                     fallbackAttemptCount = nextAttemptCount,
-                    statusBanner = "Auto-switched to ${backup.source.providerName} (${backup.qualityLabel})",
+                    statusBanner = "Auto-switched to ${compactProviderName(backup.source.providerName)} (${backup.qualityLabel})",
                     fatalError = null,
                     errorDetails = runtimeFailureLog.toList(),
                 )
             }
-            playerManager.playStream(backup, resumePositionMs = playerManager.lastSavedPositionMs)
-        } else if (playedFromCache && !hasAttemptedLiveReResolve) {
-            // Cached presigned CDN links can expire; silently evict and fetch fresh stream URLs once
+            playerManager.playStream(
+                backup,
+                resumePositionMs = playerManager.lastSavedPositionMs,
+                preferredAudioLanguage = activePreferredLanguage,
+                originalLanguage = activeOriginalLanguage,
+            )
+        } else if ((playedFromCache || isAuthOrForbidden) && !hasAttemptedLiveReResolve) {
+            // Cached or short-lived CDN tokens (403/410) can expire; evict cache and fetch fresh stream URLs once
             hasAttemptedLiveReResolve = true
             playedFromCache = false
+            browserUaRetriedUrls.clear()
             container.ottCatalogRepository.invalidateResolvedStreams(currentStreamCacheKey)
-            val rawSources = container.ottCatalogRepository.findMediaByIdOrTitle(currentMediaId, _uiState.value.title)
-                ?.sourcesForEpisode(currentEpisodeId)
-                ?.ifEmpty { activeRawSources }
-                ?: activeRawSources
+            val mediaObj = container.ottCatalogRepository.findMediaByIdOrTitle(currentMediaId, _uiState.value.title)
+            val rawSources = (mediaObj?.sourcesForEpisode(currentEpisodeId).orEmpty() + activeRawSources)
+                .distinctBy { it.playUrl.trim() }
             if (rawSources.isNotEmpty()) {
                 _uiState.update {
                     it.copy(
                         isResolvingSources = true,
-                        statusBanner = "Refreshing stream links...",
+                        statusBanner = "Refreshing expired stream tokens...",
                         fatalError = null,
                     )
                 }
                 viewModelScope.launch {
-                    val report = container.ottSourceResolver.resolveWithReport(rawSources)
-                    val freshRanked = report.playableStreams
+                    val freshSources = (rawSources + container.ottCatalogRepository.recoverSourcesForPlayback(
+                        mediaId = currentMediaId,
+                        episodeId = currentEpisodeId,
+                        title = _uiState.value.title,
+                        imdbId = mediaObj?.imdbId,
+                        tmdbId = mediaObj?.tmdbId,
+                        mediaType = mediaObj?.type ?: MediaType.UNKNOWN,
+                        storedSources = rawSources,
+                    )).distinctBy { it.playUrl.trim() }
+                    val report = container.ottSourceResolver.resolveWithReport(freshSources)
+                    val freshRanked = com.snv.ottplayer.ott.resolver.SourceResolver.sortRankedStreams(
+                        attachExternalSubtitles(report.playableStreams),
+                        activePreferredLanguage,
+                    )
                     if (freshRanked.isNotEmpty()) {
                         container.ottCatalogRepository.cacheResolvedStreams(currentStreamCacheKey, freshRanked)
                         _uiState.update {
@@ -930,7 +1133,12 @@ class MoviePlayerViewModel(
                                 errorDetails = emptyList(),
                             )
                         }
-                        playerManager.playStream(freshRanked.first(), resumePositionMs = playerManager.lastSavedPositionMs)
+                        playerManager.playStream(
+                            freshRanked.first(),
+                            resumePositionMs = playerManager.lastSavedPositionMs,
+                            preferredAudioLanguage = activePreferredLanguage,
+                            originalLanguage = activeOriginalLanguage,
+                        )
                     } else {
                         _uiState.update {
                             it.copy(

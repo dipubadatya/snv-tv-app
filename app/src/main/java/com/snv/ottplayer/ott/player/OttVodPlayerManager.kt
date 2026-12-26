@@ -110,42 +110,72 @@ class OttVodPlayerManager(
             val isSelected: Boolean,
         )
 
-        private val HINDI_TRACK_REGEX = Regex("""\b(hi|hin|hindi|हिंदी|hin-in|hi-in)\b""", RegexOption.IGNORE_CASE)
-        private val ENGLISH_TRACK_REGEX = Regex("""\b(en|eng|english)\b""", RegexOption.IGNORE_CASE)
+        private val HINDI_TRACK_REGEX = Regex("""hindi|hindub|हिंदी|\b(hi|hin|hin-in|hi-in)\b""", RegexOption.IGNORE_CASE)
+        private val ENGLISH_TRACK_REGEX = Regex("""english|\b(en|eng)\b""", RegexOption.IGNORE_CASE)
         private val COMMENTARY_REGEX = Regex("""\b(commentary|description|descriptive)\b""", RegexOption.IGNORE_CASE)
 
-        internal fun preferredAudioCodesForLanguage(preferredLanguage: String): Array<String> {
-            return when (preferredLanguage.trim().lowercase(Locale.US)) {
-                "english", "en", "eng" -> arrayOf("en", "eng", "hi", "hin")
-                "tamil", "ta", "tam" -> arrayOf("ta", "tam", "hi", "hin", "en", "eng")
-                "telugu", "te", "tel" -> arrayOf("te", "tel", "hi", "hin", "en", "eng")
-                "malayalam", "ml", "mal" -> arrayOf("ml", "mal", "hi", "hin", "en", "eng")
-                "kannada", "kn", "kan" -> arrayOf("kn", "kan", "hi", "hin", "en", "eng")
-                "bengali", "bn", "ben" -> arrayOf("bn", "ben", "hi", "hin", "en", "eng")
-                "marathi", "mr", "mar" -> arrayOf("mr", "mar", "hi", "hin", "en", "eng")
-                "punjabi", "pa", "pan" -> arrayOf("pa", "pan", "hi", "hin", "en", "eng")
-                "japanese", "ja", "jpn" -> arrayOf("ja", "jpn", "hi", "hin", "en", "eng")
-                "korean", "ko", "kor" -> arrayOf("ko", "kor", "hi", "hin", "en", "eng")
-                else -> arrayOf("hi", "hin", "en", "eng")
+        internal fun expandOfficialLanguageCodes(rawOriginalLang: String): List<String> {
+            val clean = rawOriginalLang.trim().lowercase(Locale.US)
+            if (clean.isEmpty() || clean == "und") return emptyList()
+            return when (clean) {
+                "hi", "hin", "hindi" -> listOf("hi", "hin", "hindi")
+                "en", "eng", "english" -> listOf("en", "eng", "english")
+                "ja", "jpn", "japanese" -> listOf("ja", "jpn", "japanese")
+                "ko", "kor", "korean" -> listOf("ko", "kor", "korean")
+                "ta", "tam", "tamil" -> listOf("ta", "tam", "tamil")
+                "te", "tel", "telugu" -> listOf("te", "tel", "telugu")
+                "ml", "mal", "malayalam" -> listOf("ml", "mal", "malayalam")
+                "kn", "kan", "kannada" -> listOf("kn", "kan", "kannada")
+                "bn", "ben", "bengali" -> listOf("bn", "ben", "bengali")
+                "mr", "mar", "marathi" -> listOf("mr", "mar", "marathi")
+                "pa", "pan", "punjabi" -> listOf("pa", "pan", "punjabi")
+                else -> listOf(clean)
             }
+        }
+
+        internal fun preferredAudioCodesForLanguage(
+            preferredLanguage: String,
+            originalLanguage: String = "",
+        ): Array<String> {
+            val base = when (preferredLanguage.trim().lowercase(Locale.US)) {
+                "english", "en", "eng" -> listOf("en", "eng", "hi", "hin")
+                "tamil", "ta", "tam" -> listOf("ta", "tam", "hi", "hin", "en", "eng")
+                "telugu", "te", "tel" -> listOf("te", "tel", "hi", "hin", "en", "eng")
+                "malayalam", "ml", "mal" -> listOf("ml", "mal", "hi", "hin", "en", "eng")
+                "kannada", "kn", "kan" -> listOf("kn", "kan", "hi", "hin", "en", "eng")
+                "bengali", "bn", "ben" -> listOf("bn", "ben", "hi", "hin", "en", "eng")
+                "marathi", "mr", "mar" -> listOf("mr", "mar", "hi", "hin", "en", "eng")
+                "punjabi", "pa", "pan" -> listOf("pa", "pan", "hi", "hin", "en", "eng")
+                "japanese", "ja", "jpn" -> listOf("ja", "jpn", "hi", "hin", "en", "eng")
+                "korean", "ko", "kor" -> listOf("ko", "kor", "hi", "hin", "en", "eng")
+                else -> listOf("hi", "hin") + expandOfficialLanguageCodes(originalLanguage).take(2) + listOf("en", "eng")
+            }
+            return base.distinct().toTypedArray()
         }
 
         /**
          * Picks the best default audio track on stream load according to [preferredLanguage]:
-         * Defaults to Hindi ("hi", "hin", "Hindi", "हिंदी") with English fallback when unavailable,
-         * or matches any explicit language restored from Continue Watching (e.g. English/Tamil/Japanese).
+         * Defaults to Hindi ("hi", "hin", "Hindi", "हिंदी"), falling back cleanly to the title's
+         * official/original language ([originalLanguage]) and then English when Hindi is unavailable.
          */
         fun pickPreferredAudioCandidate(
             candidates: List<AudioTrackCandidate>,
             preferredLanguage: String = "Hindi",
+            originalLanguage: String = "",
         ): AudioTrackCandidate? {
             if (candidates.size <= 1) return candidates.firstOrNull()
             val cleanPref = preferredLanguage.trim().ifBlank { "Hindi" }
-            val prefCodes = preferredAudioCodesForLanguage(cleanPref).take(2)
+            val prefCodes = preferredAudioCodesForLanguage(cleanPref, originalLanguage).take(2)
             val prefRegex = Regex(
                 """\b(${(listOf(Regex.escape(cleanPref)) + prefCodes.map { Regex.escape(it) }).distinct().joinToString("|")})\b""",
                 RegexOption.IGNORE_CASE,
             )
+            val origCodes = expandOfficialLanguageCodes(originalLanguage)
+            val origRegex = if (origCodes.isNotEmpty()) {
+                Regex("""\b(${origCodes.joinToString("|") { Regex.escape(it) }})\b""", RegexOption.IGNORE_CASE)
+            } else {
+                null
+            }
             val preferHindiDefault = cleanPref.equals("Hindi", ignoreCase = true) ||
                 cleanPref.equals("hi", ignoreCase = true) ||
                 cleanPref.equals("hin", ignoreCase = true)
@@ -154,13 +184,16 @@ class OttVodPlayerManager(
                 val combined = "${c.language} ${c.label}".trim()
                 val matchesExplicitPref = prefRegex.containsMatchIn(combined)
                 val isHindi = HINDI_TRACK_REGEX.containsMatchIn(combined)
+                val matchesOfficial = origRegex?.containsMatchIn(combined) == true
                 val isEnglish = !isHindi && ENGLISH_TRACK_REGEX.containsMatchIn(combined)
                 val isCommentary = COMMENTARY_REGEX.containsMatchIn(combined)
                 val langBase = when {
-                    preferHindiDefault && isHindi -> 1_000
+                    preferHindiDefault && isHindi -> 1_200
+                    preferHindiDefault && matchesOfficial -> 760
                     preferHindiDefault && isEnglish -> 500
                     !preferHindiDefault && matchesExplicitPref -> 1_200
-                    !preferHindiDefault && isHindi -> 600
+                    !preferHindiDefault && isHindi -> 700
+                    !preferHindiDefault && matchesOfficial -> 550
                     !preferHindiDefault && isEnglish -> 450
                     else -> 100
                 }
@@ -181,8 +214,8 @@ class OttVodPlayerManager(
     private val isTvDevice: Boolean = DeviceCapabilityDetector.detect(appContext).isTv
     private val tunedSharedHttpClient: OkHttpClient? by lazy {
         sharedHttpClient?.newBuilder()
-            ?.connectTimeout(15_000L, TimeUnit.MILLISECONDS)
-            ?.readTimeout(20_000L, TimeUnit.MILLISECONDS)
+            ?.connectTimeout(7_500L, TimeUnit.MILLISECONDS)
+            ?.readTimeout(12_000L, TimeUnit.MILLISECONDS)
             ?.followRedirects(true)
             ?.followSslRedirects(true)
             ?.retryOnConnectionFailure(true)
@@ -202,6 +235,7 @@ class OttVodPlayerManager(
     private var hasUserManuallySelectedAudio: Boolean = false
     private var hasUserEnabledSubtitles: Boolean = false
     private var preferredAudioLanguage: String = "Hindi"
+    private var activeOriginalLanguage: String = ""
     private var stallTickCount: Int = 0
     private var lastStallCheckedPos: Long = -1L
     private var lastStallCheckedBuf: Long = -1L
@@ -512,9 +546,9 @@ class OttVodPlayerManager(
                 }
             }
 
-            // Auto-select saved Continue Watching / default Hindi track even when track metadata only stores "und" + label
+            // Auto-select saved Continue Watching / default Hindi track, falling back to official original language
             if (!hasUserManuallySelectedAudio && audioCandidates.size > 1) {
-                val best = pickPreferredAudioCandidate(audioCandidates, preferredAudioLanguage)
+                val best = pickPreferredAudioCandidate(audioCandidates, preferredAudioLanguage, activeOriginalLanguage)
                 if (best != null && !best.isSelected) {
                     val selector = trackSelector
                     val bestGroup = tracks.groups.getOrNull(best.groupIndex)
@@ -649,8 +683,8 @@ class OttVodPlayerManager(
             .setBufferDurationsMs(
                 /* minBufferMs = */ minBufMs,
                 /* maxBufferMs = */ maxBufMs,
-                /* bufferForPlaybackMs = */ 1_500,
-                /* bufferForPlaybackAfterRebufferMs = */ 2_500,
+                /* bufferForPlaybackMs = */ 1_200,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_000,
             )
             .setTargetBufferBytes(targetBufferBytes)
             .setBackBuffer(/* backBufferDurationMs = */ 30_000, /* retainBackBufferFromKeyframe = */ true)
@@ -685,7 +719,7 @@ class OttVodPlayerManager(
 
         val selector = DefaultTrackSelector(appContext, abrFactory).apply {
             parameters = buildUponParameters()
-                .setPreferredAudioLanguages(*preferredAudioCodesForLanguage(preferredAudioLanguage))
+                .setPreferredAudioLanguages(*preferredAudioCodesForLanguage(preferredAudioLanguage, activeOriginalLanguage))
                 .setPreferredAudioRoleFlags(C.ROLE_FLAG_MAIN)
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !hasUserEnabledSubtitles)
                 .setSelectUndeterminedTextLanguage(false)
@@ -741,9 +775,11 @@ class OttVodPlayerManager(
         stream: ResolvedMediaStream,
         resumePositionMs: Long = lastSavedPositionMs,
         preferredAudioLanguage: String = this.preferredAudioLanguage,
+        originalLanguage: String = this.activeOriginalLanguage,
     ) {
         activeStream = stream
         this.preferredAudioLanguage = preferredAudioLanguage.ifBlank { "Hindi" }
+        this.activeOriginalLanguage = originalLanguage.trim()
         hasUserManuallySelectedAudio = false
         val safeResume = resumePositionMs.coerceAtLeast(0L)
         lastSavedPositionMs = safeResume
@@ -752,7 +788,7 @@ class OttVodPlayerManager(
         trackSelector?.let { selector ->
             selector.parameters = selector.buildUponParameters()
                 .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
-                .setPreferredAudioLanguages(*preferredAudioCodesForLanguage(this.preferredAudioLanguage))
+                .setPreferredAudioLanguages(*preferredAudioCodesForLanguage(this.preferredAudioLanguage, this.activeOriginalLanguage))
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !hasUserEnabledSubtitles)
                 .setSelectUndeterminedTextLanguage(false)
                 .apply {
@@ -789,8 +825,8 @@ class OttVodPlayerManager(
             DefaultHttpDataSource.Factory()
                 .setUserAgent(userAgent)
                 .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(15_000)
-                .setReadTimeoutMs(20_000)
+                .setConnectTimeoutMs(7_500)
+                .setReadTimeoutMs(12_000)
                 .apply {
                     if (extraHeaders.isNotEmpty()) {
                         setDefaultRequestProperties(extraHeaders)
@@ -833,7 +869,7 @@ class OttVodPlayerManager(
             .build()
 
         val mediaSource = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
-            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(5))
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(2))
             .createMediaSource(mediaItem)
 
         _telemetry.update {

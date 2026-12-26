@@ -764,9 +764,8 @@ private fun MoviePlayerScreenContent(
                     }
                 }
 
-                // Mid-left Lock Toggle + Optional Skip Recap Pill matching Reference Image 2
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                // Mid-left Screen Lock Toggle
+                Box(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(start = 4.dp, bottom = 78.dp),
@@ -778,46 +777,6 @@ private fun MoviePlayerScreenContent(
                         transparentBg = true,
                         onClick = { isLocked = true },
                     )
-                    if (state.isSeriesContent && telemetry.positionMs in 1_000L..180_000L) {
-                        val skipInteraction = remember { MutableInteractionSource() }
-                        val skipFocused by skipInteraction.collectIsFocusedAsState()
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0xB8181A22))
-                                .border(
-                                    width = if (skipFocused) 2.dp else 1.dp,
-                                    color = if (skipFocused) Color.White else Color.White.copy(alpha = 0.14f),
-                                    shape = RoundedCornerShape(12.dp),
-                                )
-                                .focusable(interactionSource = skipInteraction)
-                                .clickable(
-                                    interactionSource = skipInteraction,
-                                    indication = null,
-                                ) {
-                                    interactionTick = System.currentTimeMillis()
-                                    onSeekBy(85_000L)
-                                    gestureBadgeText = "Skipped Recap"
-                                    gestureBadgeTimestamp = System.currentTimeMillis()
-                                }
-                                .padding(horizontal = 14.dp, vertical = 9.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.SkipNext,
-                                contentDescription = "Skip Recap",
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text(
-                                text = "Skip Recap",
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
                 }
 
                 // Clean Center Transport Row: -10s | Spinner or Large Play/Pause | +10s + "Connecting to..."
@@ -1626,18 +1585,29 @@ private fun FullscreenSourcesOverlay(
         )
 
         if (languageTabs.size > 1) {
+            val effectiveLanguage = if (selectedLanguage in languageTabs) selectedLanguage else "All"
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 items(languageTabs, key = { "sl_$it" }) { lang ->
-                    val active = selectedLanguage == lang
+                    val active = effectiveLanguage == lang
+                    val langInteraction = remember { MutableInteractionSource() }
+                    val langFocused by langInteraction.collectIsFocusedAsState()
                     Box(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(if (active) Color.White else Color.White.copy(alpha = 0.08f))
-                            .border(1.dp, Color.White.copy(alpha = if (active) 0.8f else 0.12f), CircleShape)
-                            .clickable { selectedLanguage = lang }
+                            .border(
+                                width = if (langFocused) 2.dp else 1.dp,
+                                color = if (langFocused) Color.White else Color.White.copy(alpha = if (active) 0.8f else 0.12f),
+                                shape = CircleShape,
+                            )
+                            .focusable(interactionSource = langInteraction)
+                            .clickable(
+                                interactionSource = langInteraction,
+                                indication = null,
+                            ) { selectedLanguage = lang }
                             .padding(horizontal = 11.dp, vertical = 5.dp),
                     ) {
                         Text(
@@ -1653,18 +1623,30 @@ private fun FullscreenSourcesOverlay(
         }
 
         if (providerGroups.size > 2) {
+            val validProvKeys = providerGroups.map { it.first }
+            val effectiveProvider = if (selectedProvider in validProvKeys) selectedProvider else "All"
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 items(providerGroups, key = { "sp_${it.first}" }) { (prov, count) ->
-                    val active = selectedProvider == prov
+                    val active = effectiveProvider == prov
+                    val provInteraction = remember { MutableInteractionSource() }
+                    val provFocused by provInteraction.collectIsFocusedAsState()
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (active) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f))
-                            .border(1.dp, Color.White.copy(alpha = if (active) 0.45f else 0.10f), RoundedCornerShape(8.dp))
-                            .clickable { selectedProvider = prov }
+                            .border(
+                                width = if (provFocused) 1.5.dp else 1.dp,
+                                color = if (provFocused) Color.White else Color.White.copy(alpha = if (active) 0.45f else 0.10f),
+                                shape = RoundedCornerShape(8.dp),
+                            )
+                            .focusable(interactionSource = provInteraction)
+                            .clickable(
+                                interactionSource = provInteraction,
+                                indication = null,
+                            ) { selectedProvider = prov }
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                     ) {
                         Text(
